@@ -2,6 +2,7 @@ package dnsservice
 
 import (
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"strings"
@@ -16,9 +17,10 @@ import (
 const QueryLogLimit = 64 << 20
 
 type QueryLogger struct {
-	Path     string
-	mu       sync.Mutex
-	sequence atomic.Uint64
+	Path           string
+	mu             sync.Mutex
+	sequence       atomic.Uint64
+	droppedBatches uint64
 }
 
 // AnswerAddresses follows only this query's answer CNAME chain. Authority and
@@ -101,17 +103,38 @@ func (l *QueryLogger) Write(q, m *dns.Msg, client string, cached bool, elapsed t
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	f, info, err := l.open()
+	f, _, err := l.open()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	// Stop growth even if the observer is unavailable. Once its reader catches
-	// up it compacts the existing log; at most one bounded batch crosses 64 MiB.
-	if info.Size() >= QueryLogLimit {
+	// The observer holds this same lock only while verifying EOF and resetting
+	// its file cursor. A batch cannot be erased between that check and truncate.
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	text := batch.String()
+	if l.droppedBatches > 0 {
+		text = fmt.Sprintf("%s network-dns[%d]: log_gap reason=capacity dropped_batches=%d\n", time.Now().UTC().Format(time.RFC3339Nano), os.Getpid(), l.droppedBatches) + text
+	}
+	// Keep the hard cap if the observer falls behind. Report capacity omissions
+	// in the first successful batch after space becomes available.
+	if info.Size()+int64(len(text)) > QueryLogLimit {
+		l.droppedBatches++
 		return nil
 	}
-	_, err = f.WriteString(batch.String())
+	n, err := f.WriteString(text)
+	if err == nil && n != len(text) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		l.droppedBatches = 0
+	}
 	return err
 }
 

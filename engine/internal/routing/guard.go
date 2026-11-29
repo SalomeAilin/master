@@ -91,12 +91,13 @@ type Guard struct {
 	Lookup  func(context.Context, string) ([]netip.Addr, error)
 	HasIPv4 func(string, string) bool
 	Sleep   func(context.Context, time.Duration) error
+	Now     func() time.Time
 	Log     func(string, ...any)
 	Policy  interface{ Allowed(string) bool }
 }
 
 func New(c Config) *Guard {
-	g := &Guard{Config: c, Run: runtimecheck.Run, Policy: policy.New(c.ChinaList, c.ExtraList)}
+	g := &Guard{Config: c, Run: runtimecheck.Run, Now: time.Now, Policy: policy.New(c.ChinaList, c.ExtraList)}
 	g.HasIPv4 = func(iface, expected string) bool {
 		device, err := net.InterfaceByName(iface)
 		if err != nil || device.Flags&net.FlagUp == 0 {
@@ -310,7 +311,7 @@ func ReadLines(path string) ([]string, error) {
 	return lines, nil
 }
 
-func (g *Guard) domains(ctx context.Context) error {
+func (g *Guard) domains(ctx context.Context, afterLookup func()) error {
 	domains, err := ReadLines(g.DomainList)
 	if err != nil {
 		return err
@@ -321,6 +322,12 @@ func (g *Guard) domains(ctx context.Context) error {
 			return err
 		}
 		ips, err := g.Lookup(ctx, domain)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if afterLookup != nil {
+			afterLookup()
+		}
 		if err != nil || len(ips) == 0 {
 			g.Log("domain lookup unavailable domain=%s", domain)
 			continue
@@ -467,7 +474,18 @@ func (g *Guard) RunOnce(ctx context.Context) error {
 	if !g.matches("163.181.253.200", g.WiredGateway, g.WiredInterface) {
 		bad = true
 	}
-	if err := g.domains(ctx); err != nil {
+	// A slow DNS scan must not defer recovery until every domain has timed out.
+	// These checks use local interface/route state and add no network probes.
+	lastForeignCheck := g.Now()
+	if err := g.domains(ctx, func() {
+		if g.Now().Sub(lastForeignCheck) < 2*time.Second {
+			return
+		}
+		if _, err := g.Foreign(); err != nil {
+			g.Log("foreign route repair during domain scan failed: %v", err)
+		}
+		lastForeignCheck = g.Now()
+	}); err != nil {
 		bad = true
 		g.Log("domestic scan incomplete: %v", err)
 	}
@@ -539,7 +557,7 @@ func (g *Guard) Rebuild(ctx context.Context) error {
 		return forceErr
 	}
 	if forceErr != nil && g.fixedRoutesHealthy() {
-		return g.domains(ctx)
+		return g.domains(ctx, nil)
 	}
 	if forceErr == nil {
 		if err := os.Remove(g.ForceRebuild); err != nil {
@@ -561,7 +579,7 @@ func (g *Guard) Rebuild(ctx context.Context) error {
 			failed++
 		}
 	}
-	if err := g.domains(ctx); err != nil {
+	if err := g.domains(ctx, nil); err != nil {
 		return err
 	}
 	g.Log("domestic rebuild completed prefixes=%d failures=%d", len(prefixes), failed)

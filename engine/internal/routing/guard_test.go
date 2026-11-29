@@ -221,7 +221,7 @@ func TestFailedDNSDoesNotStopLaterDomains(t *testing.T) {
 		}
 		return []netip.Addr{netip.MustParseAddr("223.5.5.5")}, nil
 	}
-	if err := g.domains(context.Background()); err != nil {
+	if err := g.domains(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(names, []string{"one.test", "two.test"}) || !g.matches("223.5.5.5", g.WiredGateway, g.WiredInterface) {
@@ -323,6 +323,73 @@ func TestGuardReconcilesRecoveryAfterDomainScanWithoutFalseRebuild(t *testing.T)
 	}
 }
 
+func TestGuardRechecksWiFiBetweenSlowLookups(t *testing.T) {
+	for _, change := range []string{"recover", "disconnect", "repair-fails"} {
+		t.Run(change, func(t *testing.T) {
+			g, k := fixture(t)
+			for _, ip := range append(append([]string(nil), HealthTargets...), "163.181.253.200") {
+				k.hosts[ip] = Route{Gateway: g.WiredGateway, Interface: g.WiredInterface}
+			}
+			base := g.Run
+			g.Run = func(args ...string) (string, error) {
+				switch args[0] {
+				case "/usr/sbin/networksetup":
+					return "", nil
+				case "/usr/bin/dig":
+					return ";; flags: qr ra; QUERY: 1", nil
+				case "/bin/launchctl":
+					t.Fatal("transient lookup failure caused a restart or rebuild", args)
+				}
+				return base(args...)
+			}
+			if change == "disconnect" {
+				k.wifi = true
+				k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+			}
+			now := time.Unix(100, 0)
+			g.Now = func() time.Time { return now }
+			calls := 0
+			g.Lookup = func(context.Context, string) ([]netip.Addr, error) {
+				calls++
+				now = now.Add(6 * time.Second)
+				if calls == 1 {
+					k.wifi = change != "disconnect"
+					if change == "repair-fails" {
+						k.fault = "repair"
+					}
+				} else if change == "recover" {
+					if k.blocks != [2]bool{} || k.defaultRoute.Interface != g.WiFiInterface {
+						t.Fatal("recovery still waits for the whole domain scan", k.blocks, k.defaultRoute)
+					}
+				} else if k.blocks != [2]bool{true, true} || k.defaultRoute.Interface != g.WiredInterface {
+					t.Fatal("fallback became available without verified blocks", k.blocks, k.defaultRoute)
+				}
+				return nil, errors.New("upstream temporarily unavailable")
+			}
+			err := g.RunOnce(context.Background())
+			if calls != 2 || (err != nil) != (change == "repair-fails") {
+				t.Fatal(calls, err)
+			}
+		})
+	}
+}
+
+func TestCancelledDomainScanDoesNotRecheckOrBind(t *testing.T) {
+	g, k := fixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g.Lookup = func(context.Context, string) ([]netip.Addr, error) {
+		cancel()
+		return []netip.Addr{netip.MustParseAddr("223.5.5.5")}, nil
+	}
+	if err := g.domains(ctx, func() { t.Fatal("recheck after cancellation") }); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if len(k.calls) != 0 {
+		t.Fatal("route commands after cancellation", k.calls)
+	}
+}
+
 func TestRebuildRetainsHealthyStaticRoutes(t *testing.T) {
 	g, k := fixture(t)
 	if err := g.Rebuild(context.Background()); err != nil {
@@ -338,7 +405,7 @@ func TestMixedDNSAnswersAndUnavailablePolicyStayFailClosed(t *testing.T) {
 	g.Lookup = func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("223.5.5.5"), netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("119.29.29.29")}, nil
 	}
-	if err := g.domains(context.Background()); err != nil {
+	if err := g.domains(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range k.calls {
@@ -348,7 +415,7 @@ func TestMixedDNSAnswersAndUnavailablePolicyStayFailClosed(t *testing.T) {
 	}
 	os.Remove(g.ChinaList)
 	k.calls = nil
-	if err := g.domains(context.Background()); err != nil {
+	if err := g.domains(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(k.calls) != 0 {

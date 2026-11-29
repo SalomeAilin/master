@@ -1,0 +1,266 @@
+package dnsobserver
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+	"network-owned-engine/internal/dnsservice"
+)
+
+func step(t *testing.T, f *Follower) {
+	t.Helper()
+	if _, err := f.Step(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFollowerReadsAppendImmediatelyAfterReclaim(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	f.MaxBytes = 64
+	step(t, f)
+	info, err := os.Stat(path)
+	if err != nil || info.Size() != 0 {
+		t.Fatalf("initial reclaim: %v %v", info, err)
+	}
+	appendLine(t, path, "network-dns[7]: 2 c query[TYPE1] video.cn from c\nnetwork-dns[7]: 2 c reply shared.example is 223.5.5.5\n")
+	for range 4 {
+		step(t, f)
+	}
+	if !reflect.DeepEqual(*bound, []binding{{"video.cn", "223.5.5.5"}}) {
+		t.Fatal("append between reclaim and the next read was lost or replayed", *bound)
+	}
+}
+
+func TestFollowerKeepsPartialLineUntilItCompletes(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	step(t, f)
+	f.MaxBytes = 128
+	appendLine(t, path, "network-dns[7]: 2 c query[TYPE1] video.cn from c\nnetwork-dns[7]: 2 c reply shared.example is 223.5.5.")
+	for range 4 {
+		step(t, f)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < f.MaxBytes {
+		t.Fatalf("unterminated record was removed: %v %v", info, err)
+	}
+	appendLine(t, path, "5\n")
+	step(t, f)
+	step(t, f)
+	if !reflect.DeepEqual(*bound, []binding{{"video.cn", "223.5.5.5"}}) {
+		t.Fatal("partial response lost its query", *bound)
+	}
+}
+
+func TestFollowerKeepsQueryIdentityAcrossOwnReclaim(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	step(t, f)
+	f.MaxBytes = 100
+	appendLine(t, path, "network-dns[7]: 2 c query[TYPE1] video.cn from c\n")
+	step(t, f)
+	step(t, f)
+	appendLine(t, path, "network-dns[7]: 2 c reply shared.example is 223.5.5.5\n")
+	for range 3 {
+		step(t, f)
+	}
+	if !reflect.DeepEqual(*bound, []binding{{"video.cn", "223.5.5.5"}}) {
+		t.Fatal("own reclaim broke an in-flight CNAME query", *bound)
+	}
+}
+
+func TestFollowerExternalTruncateDropsOldPartialAndIdentity(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	step(t, f)
+	appendLine(t, path, "network-dns[7]: 2 c query[TYPE1] video.cn from c\nnetwork-dns[7]: 2 c reply shared.example is 223.5.5.")
+	for range 3 {
+		step(t, f)
+	}
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	step(t, f)
+	appendLine(t, path, "5\nnetwork-dns[7]: 2 c reply shared.example is 223.5.5.5\nnetwork-dns[7]: 3 c reply fresh.cn is 119.29.29.29\n")
+	for range 5 {
+		step(t, f)
+	}
+	if !reflect.DeepEqual(*bound, []binding{{"fresh.cn", "119.29.29.29"}}) {
+		t.Fatal("external truncation inherited old query state", *bound)
+	}
+}
+
+func TestFollowerDoesNotReclaimBelowHighWater(t *testing.T) {
+	f, _, path, _ := follower(t)
+	step(t, f)
+	f.MaxBytes = 1024
+	appendLine(t, path, strings.Repeat("#", 400)+"\n")
+	step(t, f)
+	step(t, f)
+	info, err := os.Stat(path)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("small log was reclaimed: %v %v", info, err)
+	}
+}
+
+func TestFollowerReclaimsAtHighWaterBeforeHardLimit(t *testing.T) {
+	f, _, path, _ := follower(t)
+	step(t, f)
+	f.MaxBytes = 1024
+	appendLine(t, path, strings.Repeat("#", 700)+"\n")
+	step(t, f)
+	info, err := os.Stat(path)
+	if err != nil || info.Size() < 768 || info.Size() >= 1024 {
+		t.Fatalf("invalid high-water fixture: %v %v", info, err)
+	}
+	step(t, f)
+	info, err = os.Stat(path)
+	if err != nil || info.Size() != 0 {
+		t.Fatalf("consumed log was not reclaimed at high water: %v %v", info, err)
+	}
+}
+
+func TestFollowerRechecksUnreadAppendBeforeReclaim(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	step(t, f)
+	appendLine(t, path, "network-dns[7]: 2 c query[TYPE1] video.cn from c\nnetwork-dns[7]: 2 c reply shared.example is 223.5.5.5\n")
+	if freed, err := f.reclaim(); err != nil || freed != 0 {
+		t.Fatal("append after EOF was reclaimed", freed, err)
+	}
+	for range 3 {
+		step(t, f)
+	}
+	if !reflect.DeepEqual(*bound, []binding{{"video.cn", "223.5.5.5"}}) {
+		t.Fatal(*bound)
+	}
+}
+
+func TestFollowerDefersReclaimWhileWriterHoldsLock(t *testing.T) {
+	f, _, path, _ := follower(t)
+	step(t, f)
+	writer, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if freed, err := f.reclaim(); err != nil || freed != 0 {
+		t.Fatal("reclaim overlapped an active writer", freed, err)
+	}
+	if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if freed, err := f.reclaim(); err != nil || freed == 0 {
+		t.Fatal("reclaim did not resume after writer released lock", freed, err)
+	}
+}
+
+func TestFollowerNeverReclaimsAReplacementOrLinkedFile(t *testing.T) {
+	for _, kind := range []string{"replacement", "symlink", "hardlink"} {
+		t.Run(kind, func(t *testing.T) {
+			f, _, path, _ := follower(t)
+			step(t, f)
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path, path+".old"); err != nil {
+				t.Fatal(err)
+			}
+			switch kind {
+			case "replacement":
+				err = os.WriteFile(path, original, 0o600)
+			case "symlink":
+				err = os.Symlink(path+".old", path)
+			case "hardlink":
+				err = os.Link(path+".old", path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if freed, _ := f.reclaim(); freed != 0 {
+				t.Fatal("unverified path was reclaimed", freed)
+			}
+			for _, name := range []string{path, path + ".old"} {
+				data, err := os.ReadFile(name)
+				if err != nil || string(data) != string(original) {
+					t.Fatalf("%s changed: %q %v", name, data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeWriterAndFollowerKeepQueriesAcrossRepeatedReclaims(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	step(t, f)
+	f.MaxBytes = 2048
+	l := &dnsservice.QueryLogger{Path: path}
+	var writers sync.WaitGroup
+	defer writers.Wait()
+	for round := range 10 {
+		done := make(chan error, 1)
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for i := range 50 {
+				name := fmt.Sprintf("video-%d.cn.", round*50+i)
+				q := new(dns.Msg)
+				q.SetQuestion(name, dns.TypeA)
+				m := new(dns.Msg)
+				m.SetReply(q)
+				m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("223.5.5.5")}}
+				if err := l.Write(q, m, "127.0.0.1:123", false, 0, nil); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}()
+		finished := false
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			step(t, f)
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+				finished = true
+			default:
+			}
+			if finished && len(*bound) == (round+1)*50 {
+				// The next EOF may reclaim this batch; the next producer can append
+				// before the reader runs again, as it does in the real service.
+				step(t, f)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("queries were lost or replayed: round=%d bindings=%d", round, len(*bound))
+			}
+			runtime.Gosched()
+		}
+	}
+	seen := map[string]bool{}
+	for _, b := range *bound {
+		if seen[b.domain] || b.ip != "223.5.5.5" {
+			t.Fatal("duplicate or incorrect binding", b)
+		}
+		seen[b.domain] = true
+	}
+	data, err := os.ReadFile(f.Log.path)
+	if err != nil || strings.Count(string(data), "query log reclaimed") < 2 {
+		t.Fatalf("test did not exercise repeated reclaim: %q %v", data, err)
+	}
+}

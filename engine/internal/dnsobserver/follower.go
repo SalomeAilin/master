@@ -17,9 +17,9 @@ const (
 	maxPartialLine   = 64 << 10
 )
 
-// Follower tails dnsmasq's query log from its end, reopening it after rotation
-// or truncation, and compacts it once it has been read past MaxBytes. The
-// suffix list is reloaded whenever the dnsmasq configuration changes.
+// Follower starts at the query log's end and reclaims consumed data at a high
+// water mark. External rotation starts a new stream; our own reclaim keeps
+// the reader and pending query identities. Configuration changes reload suffixes.
 type Follower struct {
 	LogPath, ConfigPath string
 	MaxBytes            int64
@@ -105,15 +105,68 @@ func (f *Follower) Step() (time.Duration, error) {
 	if f.partial = append(f.partial, chunk...); len(f.partial) > maxPartialLine {
 		f.partial = nil // never let an unterminated writer grow memory
 	}
-	if chunk == "" && f.position >= f.MaxBytes {
-		f.closeLog()
-		if err := os.Truncate(f.LogPath, 0); err != nil {
+	limit := f.MaxBytes
+	if limit <= 0 {
+		limit = MaxQueryLogBytes
+	}
+	highWater := limit - limit/4
+	if chunk == "" && len(f.partial) == 0 && f.position >= highWater {
+		reclaimed, err := f.reclaim()
+		if err != nil {
 			return 0, err
 		}
-		f.Log.Info("query log compacted limit_bytes=%d", f.MaxBytes)
-		return 0, nil
+		if reclaimed > 0 {
+			f.Log.Info("query log reclaimed bytes=%d high_water_bytes=%d limit_bytes=%d", reclaimed, highWater, limit)
+			return 0, nil
+		}
 	}
 	return 50 * time.Millisecond, nil
+}
+
+// Recheck the opened file under the writer's lock. An append since EOF must be
+// consumed first; truncating by path could instead erase a replacement file.
+func (f *Follower) reclaim() (int64, error) {
+	fd, err := syscall.Open(f.LogPath, syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+	writer := os.NewFile(uintptr(fd), f.LogPath)
+	defer writer.Close()
+	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	defer syscall.Flock(fd, syscall.LOCK_UN)
+	opened, err := writer.Stat()
+	if err != nil {
+		return 0, err
+	}
+	read, err := f.file.Stat()
+	if err != nil {
+		return 0, err
+	}
+	current, err := os.Lstat(f.LogPath)
+	if err != nil {
+		return 0, err
+	}
+	if !opened.Mode().IsRegular() || opened.Sys().(*syscall.Stat_t).Nlink != 1 ||
+		!os.SameFile(opened, read) || !os.SameFile(opened, current) ||
+		opened.Size() != f.position || f.reader.Buffered() != 0 || len(f.partial) != 0 {
+		return 0, nil
+	}
+	if err := writer.Truncate(0); err != nil {
+		return 0, err
+	}
+	reclaimed := f.position
+	f.position = 0
+	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
+		f.closeLog()
+		return 0, err
+	}
+	f.reader.Reset(f.file)
+	return reclaimed, nil
 }
 
 func (f *Follower) openAtEnd() error {

@@ -316,7 +316,7 @@ func TestFollowerCompactsAndReloadsConfiguration(t *testing.T) {
 	}
 	f.Log.Close()
 	data, _ := os.ReadFile(f.Log.path)
-	if !strings.Contains(string(data), "INFO query log compacted limit_bytes=64") || !strings.Contains(string(data), "INFO reloaded suffixes=2") {
+	if !strings.Contains(string(data), "INFO query log reclaimed bytes=") || !strings.Contains(string(data), "high_water_bytes=48 limit_bytes=64") || !strings.Contains(string(data), "INFO reloaded suffixes=2") {
 		t.Fatalf("%q", data)
 	}
 }
