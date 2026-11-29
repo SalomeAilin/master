@@ -392,8 +392,9 @@ func mapTestDial(e *engine, address string) {
 	e.foreign = func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
 	}
-	e.dial = func(ctx context.Context, _ string, _ []netip.Addr, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp4", address)
+	e.dial = func(ctx context.Context, _ plan) (net.Conn, dialMetrics, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", address)
+		return conn, dialMetrics{}, err
 	}
 }
 

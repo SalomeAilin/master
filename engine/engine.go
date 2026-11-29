@@ -18,7 +18,7 @@ type plan struct {
 	host, port, kind, iface string
 	ips                     []netip.Addr
 }
-type dialFunc func(context.Context, string, []netip.Addr, string) (net.Conn, error)
+type dialFunc func(context.Context, plan) (net.Conn, dialMetrics, error)
 
 type engine struct {
 	config                  Config
@@ -26,6 +26,7 @@ type engine struct {
 	log                     *eventLog
 	domestic, foreign       lookupFunc
 	dial                    dialFunc
+	nodes                   *nodeSelector
 	dnsDomestic, dnsForeign *dohResolver
 	transports              map[string]*http.Transport
 	ids                     atomic.Uint64
@@ -46,7 +47,8 @@ func newEngine(c Config, logger *eventLog) (*engine, error) {
 	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("rule cache must be a private directory")
 	}
-	e := &engine{config: c, rules: rules, log: logger, dial: dialAddresses, connections: map[*trackedConn]bool{}, transports: map[string]*http.Transport{}}
+	e := &engine{config: c, rules: rules, log: logger, nodes: newNodeSelector(), connections: map[*trackedConn]bool{}, transports: map[string]*http.Transport{}}
+	e.dial = e.nodes.connect
 	e.dnsDomestic = newResolver(c.Domestic)
 	e.dnsForeign = newResolver(c.Foreign)
 	e.domestic = e.dnsDomestic.lookup
@@ -154,6 +156,10 @@ func dialAddresses(ctx context.Context, iface string, ips []netip.Addr, port str
 // stall the rest. The last, often the only, address keeps the remaining budget
 // for SYN retransmissions on a lossy hotspot.
 func dialEach(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), iface string, ips []netip.Addr, port string) (net.Conn, error) {
+	return dialMeasured(ctx, dial, iface, ips, port, time.Now, nil)
+}
+
+func dialMeasured(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), iface string, ips []netip.Addr, port string, now func() time.Time, observe func(netip.Addr, time.Time, time.Duration, error, bool)) (net.Conn, error) {
 	if len(ips) == 0 {
 		return nil, errors.New("empty destination address list")
 	}
@@ -161,11 +167,19 @@ func dialEach(ctx context.Context, dial func(context.Context, string, string) (n
 	defer cancel()
 	var last error
 	for index, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		attempt, stop := ctx, context.CancelFunc(func() {})
 		if index < len(ips)-1 {
 			attempt, stop = context.WithTimeout(ctx, dialAttempt)
 		}
+		started := now()
 		connection, err := dial(attempt, iface, net.JoinHostPort(ip.String(), port))
+		elapsed := max(now().Sub(started), 0)
+		if observe != nil {
+			observe(ip, started, elapsed, err, ctx.Err() == nil && !errors.Is(err, context.Canceled))
+		}
 		stop()
 		if err == nil {
 			return connection, nil
@@ -180,7 +194,7 @@ func dialEach(ctx context.Context, dial func(context.Context, string, string) (n
 
 func (e *engine) connect(ctx context.Context, p plan, id uint64) (net.Conn, error) {
 	e.log.write("route", id, map[string]any{"target": net.JoinHostPort(p.host, p.port), "outbound": p.kind, "interface": p.iface})
-	conn, err := e.dial(ctx, p.iface, p.ips, p.port)
+	conn, metrics, err := e.dial(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +203,9 @@ func (e *engine) connect(ctx context.Context, p plan, id uint64) (net.Conn, erro
 		conn.Close()
 		return nil, err
 	}
-	e.log.write("connected", id, map[string]any{"source": conn.LocalAddr().String(), "destination": conn.RemoteAddr().String(), "outbound": p.kind})
+	e.log.write("connected", id, map[string]any{"source": conn.LocalAddr().String(), "destination": conn.RemoteAddr().String(), "outbound": p.kind,
+		"tcp_connect_ms": float64(metrics.connect) / float64(time.Millisecond), "dial_total_ms": float64(metrics.total) / float64(time.Millisecond),
+		"dial_attempts": metrics.attempts, "node_selection": metrics.selection})
 	return tracked, nil
 }
 
