@@ -18,6 +18,7 @@ type privateLog struct {
 	archives int
 	file     *os.File
 	size     int64
+	closed   bool
 }
 
 func openPrivateLog(path string, limit int64, archives int) (*privateLog, error) {
@@ -72,26 +73,36 @@ func (l *privateLog) open() error {
 	return nil
 }
 func (l *privateLog) rotate() error {
+	// Each rename leaves an empty slot. On retry, fill the nearest one so
+	// archives that already moved keep their place, even after a restart.
+	slot := l.archives
 	for i := 0; i <= l.archives; i++ {
 		info, err := os.Lstat(l.name(i))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) {
+			slot = min(slot, i)
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		if err == nil && !info.Mode().IsRegular() {
+		if !info.Mode().IsRegular() {
 			return errors.New("unsafe log archive")
 		}
 	}
 	if l.file != nil {
-		if err := l.file.Close(); err != nil {
+		err := l.file.Close()
+		l.file = nil
+		if err != nil {
 			return err
 		}
-		l.file = nil
 	}
-	if err := os.Remove(l.name(l.archives)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	if l.archives == 0 {
+		if err := os.Remove(l.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
-	for i := l.archives - 1; i >= 0; i-- {
-		if err := os.Rename(l.name(i), l.name(i+1)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	for i := slot; i > 0; i-- {
+		if err := os.Rename(l.name(i-1), l.name(i)); err != nil {
 			return err
 		}
 	}
@@ -101,14 +112,14 @@ func (l *privateLog) Write(data []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	original := len(data)
-	if l.file == nil {
+	if l.closed {
 		return 0, os.ErrClosed
 	}
 	if int64(len(data)) > l.limit {
 		marker := []byte(" [entry truncated]\n")
 		data = append(append([]byte{}, data[:int(l.limit)-len(marker)]...), marker...)
 	}
-	if l.size+int64(len(data)) > l.limit {
+	if l.file == nil || l.size+int64(len(data)) > l.limit {
 		if err := l.rotate(); err != nil {
 			return 0, err
 		}
@@ -123,6 +134,7 @@ func (l *privateLog) Write(data []byte) (int, error) {
 func (l *privateLog) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.closed = true
 	if l.file == nil {
 		return nil
 	}

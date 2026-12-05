@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -805,6 +806,60 @@ func TestNativeLogBoundsAndSymlinks(t *testing.T) {
 	os.Symlink(filepath.Join(dir, "service.log.1"), path)
 	if _, err := openPrivateLog(path, 1024, 3); err == nil {
 		t.Fatal("symlink accepted")
+	}
+}
+
+func TestPrivateLogResumesAfterRotationFailure(t *testing.T) {
+	for _, archives := range []int{0, 2} {
+		t.Run(fmt.Sprint(archives), func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "logs")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "service.log")
+			log, err := openPrivateLog(path, 1024, archives)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { log.Close() })
+			first := strings.Repeat("a", 800)
+			second := strings.Repeat("b", 800)
+			for _, data := range []string{first, second} {
+				if _, err := io.WriteString(log, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			parked := filepath.Join(root, "offline")
+			if err := os.Rename(dir, parked); err != nil {
+				t.Fatal(err)
+			}
+			next := strings.Repeat("c", 300)
+			for range 2 {
+				if n, err := io.WriteString(log, next); err == nil || n != 0 {
+					t.Fatalf("write while directory is missing: n=%d, err=%v", n, err)
+				}
+			}
+			if err := os.Rename(parked, dir); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := io.WriteString(log, next); err != nil || n != len(next) {
+				t.Fatalf("write after recovery: n=%d, err=%v", n, err)
+			}
+			want := []string{next, second, first}
+			for i := 0; i <= archives; i++ {
+				data, err := os.ReadFile(log.name(i))
+				if err != nil || string(data) != want[i] {
+					t.Fatalf("log %d after rotation: size=%d, err=%v", i, len(data), err)
+				}
+			}
+			if err := log.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(log, "after close"); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("write after explicit close: %v", err)
+			}
+		})
 	}
 }
 

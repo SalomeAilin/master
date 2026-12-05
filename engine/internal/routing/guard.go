@@ -33,7 +33,13 @@ type Route struct {
 }
 
 func ParseRoute(raw string) Route {
+	r, _ := parseRoute(raw)
+	return r
+}
+
+func parseRoute(raw string) (Route, bool) {
 	r := Route{}
+	var hasFlags, needsGateway bool
 	for _, line := range strings.Split(raw, "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
@@ -45,10 +51,14 @@ func ParseRoute(raw string) Route {
 		case "interface":
 			r.Interface = strings.TrimSpace(value)
 		case "flags":
-			r.Reject = slices.Contains(strings.Split(strings.Trim(value, "<> "), ","), "REJECT")
+			value = strings.TrimSpace(value)
+			flags := strings.FieldsFunc(strings.Trim(value, "<>"), func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
+			hasFlags = len(flags) > 0 && strings.HasPrefix(value, "<") && strings.HasSuffix(value, ">")
+			r.Reject = slices.Contains(flags, "REJECT")
+			needsGateway = r.Reject || slices.Contains(flags, "GATEWAY")
 		}
 	}
-	return r
+	return r, r.Interface != "" && hasFlags && (!needsGateway || r.Gateway != "")
 }
 
 type Config struct {
@@ -143,22 +153,43 @@ func New(c Config) *Guard {
 	return g
 }
 
-func (g *Guard) route(target string) Route {
+func (g *Guard) readRoute(target string) (Route, error) {
 	out, err := g.Run("/sbin/route", "-n", "get", target)
 	if err != nil {
-		return Route{}
+		return Route{}, fmt.Errorf("read route for %s: %w", target, err)
 	}
-	return ParseRoute(out)
+	r, complete := parseRoute(out)
+	if !complete {
+		return Route{}, fmt.Errorf("incomplete route for %s", target)
+	}
+	return r, nil
+}
+
+func (g *Guard) route(target string) Route {
+	r, _ := g.readRoute(target)
+	return r
 }
 func (g *Guard) matches(target, gateway, iface string) bool {
 	r := g.route(target)
 	return !r.Reject && r.Gateway == gateway && r.Interface == iface
 }
-func (g *Guard) blocked(target string) bool {
-	r := g.route(target)
-	return r.Reject && r.Gateway == "127.0.0.1" && r.Interface == "lo0"
+func (g *Guard) fallbackBlocks() ([]string, error) {
+	var installed []string
+	for i, target := range blockSamples {
+		r, err := g.readRoute(target)
+		if err != nil {
+			return nil, err
+		}
+		if r.Reject && r.Gateway == "127.0.0.1" && r.Interface == "lo0" {
+			installed = append(installed, blockNetworks[i])
+		}
+	}
+	return installed, nil
 }
-func (g *Guard) blocksActive() bool { return g.blocked(blockSamples[0]) && g.blocked(blockSamples[1]) }
+func (g *Guard) blocksActive() bool {
+	installed, err := g.fallbackBlocks()
+	return err == nil && len(installed) == len(blockNetworks)
+}
 
 // These must remain gateway reject routes: scoped inbound replies can bypass
 // them. An interface route to lo0 would change the remote-access behavior.
@@ -176,17 +207,21 @@ func (g *Guard) block() error {
 	return nil
 }
 func (g *Guard) unblock() error {
-	changed := false
-	for i, target := range blockSamples {
-		if g.blocked(target) {
-			changed = true
-			g.Run("/sbin/route", "-n", "delete", "-net", blockNetworks[i], "127.0.0.1")
-		}
+	installed, err := g.fallbackBlocks()
+	if err != nil {
+		return err
 	}
-	if g.blocked(blockSamples[0]) || g.blocked(blockSamples[1]) {
+	for _, network := range installed {
+		g.Run("/sbin/route", "-n", "delete", "-net", network, "127.0.0.1")
+	}
+	remaining, err := g.fallbackBlocks()
+	if err != nil {
+		return err
+	}
+	if len(remaining) > 0 {
 		return errors.New("could not remove foreign fallback blocks")
 	}
-	if changed {
+	if len(installed) > 0 {
 		g.Log("foreign fallback blocks removed after Wi-Fi recovered")
 	}
 	return nil
@@ -244,8 +279,8 @@ func (g *Guard) rebuildDefault(gateway, iface string) error {
 	return nil
 }
 
-// Foreign applies blocks before any fallback and removes them only after a
-// verified Wi-Fi default. Its false result means domestic fallback mode.
+// Foreign reports Wi-Fi online only after verifying its default route and
+// clearing the fallback blocks. A successful wired fallback returns false.
 func (g *Guard) Foreign() (bool, error) {
 	gateway := g.wifiGateway()
 	if gateway == "" {
@@ -265,7 +300,10 @@ func (g *Guard) Foreign() (bool, error) {
 			return false, err
 		}
 	}
-	return true, g.unblock()
+	if err := g.unblock(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (g *Guard) Bind(domain, ip string) error {
@@ -421,6 +459,43 @@ func (g *Guard) restartDNS() error {
 	return err
 }
 
+func markRebuild(path string) error {
+	fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Sys().(*syscall.Stat_t).Nlink != 1 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("unsafe rebuild marker")
+	}
+	return nil
+}
+
+func (g *Guard) rebuildInProgress() string { return g.ForceRebuild + ".in-progress" }
+
+func (g *Guard) rebuildPending() (bool, error) {
+	pending := false
+	for _, path := range []string{g.ForceRebuild, g.rebuildInProgress()} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("not a regular rebuild marker: %s", path)
+		}
+		pending = true
+	}
+	return pending, nil
+}
+
 func (g *Guard) RunOnce(ctx context.Context) error {
 	if err := g.Config.Validate(); err != nil {
 		return err
@@ -497,16 +572,15 @@ func (g *Guard) RunOnce(ctx context.Context) error {
 		return err
 	}
 	if bad {
-		marker, err := syscall.Open(g.ForceRebuild, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
-		if err != nil {
+		if err := markRebuild(g.ForceRebuild); err != nil {
 			return err
 		}
-		file := os.NewFile(uintptr(marker), g.ForceRebuild)
-		info, statErr := file.Stat()
-		file.Close()
-		if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Sys().(*syscall.Stat_t).Nlink != 1 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-			return errors.New("unsafe rebuild marker")
-		}
+	}
+	pending, err := g.rebuildPending()
+	if err != nil {
+		return err
+	}
+	if pending {
 		details, _ := g.Run("/bin/launchctl", "print", ChinaLabel)
 		if !strings.Contains(details, "state = running") {
 			if _, err := g.Run("/bin/launchctl", "kickstart", ChinaLabel); err != nil {
@@ -552,18 +626,31 @@ func (g *Guard) Rebuild(ctx context.Context) error {
 			return err
 		}
 	}
-	_, forceErr := os.Lstat(g.ForceRebuild)
-	if forceErr != nil && !os.IsNotExist(forceErr) {
-		return forceErr
+	pending, err := g.rebuildPending()
+	if err != nil {
+		return err
 	}
-	if forceErr != nil && g.fixedRoutesHealthy() {
+	if !pending && g.fixedRoutesHealthy() {
 		return g.domains(ctx, nil)
 	}
-	if forceErr == nil {
-		if err := os.Remove(g.ForceRebuild); err != nil {
+	// Claim this pass before changing routes. A later request can then use
+	// ForceRebuild while the in-progress marker survives a worker restart.
+	active := g.rebuildInProgress()
+	if err := os.Rename(g.ForceRebuild, active); err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := markRebuild(active); err != nil {
 			return err
 		}
 	}
+	if err := g.rebuildPrefixes(ctx, prefixes); err != nil {
+		return errors.Join(err, os.Rename(active, g.ForceRebuild))
+	}
+	return os.Remove(active)
+}
+
+func (g *Guard) rebuildPrefixes(ctx context.Context, prefixes []netip.Prefix) error {
 	failed := 0
 	for _, prefix := range prefixes {
 		if err := ctx.Err(); err != nil {
@@ -586,5 +673,5 @@ func (g *Guard) Rebuild(ctx context.Context) error {
 	if failed > 0 {
 		return fmt.Errorf("%d domestic route additions failed", failed)
 	}
-	return nil
+	return ctx.Err()
 }

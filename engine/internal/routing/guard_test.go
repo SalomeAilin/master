@@ -400,6 +400,184 @@ func TestRebuildRetainsHealthyStaticRoutes(t *testing.T) {
 	}
 }
 
+func TestRebuildRetriesIncompleteRoutes(t *testing.T) {
+	for _, cause := range []string{"requested", "unhealthy sample", "cancelled", "interrupted worker"} {
+		t.Run(cause, func(t *testing.T) {
+			g, k := fixture(t)
+			const prefix = "203.0.113.0/24"
+			const destination = "203.0.113.7"
+			if err := os.WriteFile(g.ChinaList, []byte(prefix+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			wired := Route{Gateway: g.WiredGateway, Interface: g.WiredInterface}
+			k.wifi = true
+			k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+			for _, sample := range HealthTargets {
+				k.hosts[sample] = wired
+			}
+			switch cause {
+			case "unhealthy sample":
+				delete(k.hosts, HealthTargets[0])
+			case "interrupted worker":
+				if err := os.WriteFile(g.rebuildInProgress(), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := os.WriteFile(g.ForceRebuild, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			attempts := 0
+			run := g.Run
+			g.Run = func(args ...string) (string, error) {
+				if len(args) > 4 && args[2] == "add" && args[4] == prefix {
+					attempts++
+					if attempts == 1 {
+						if cause == "cancelled" {
+							cancel()
+						}
+						return "", errors.New("temporary route error")
+					}
+					k.hosts[destination] = wired
+				}
+				return run(args...)
+			}
+			if err := g.Rebuild(ctx); err == nil || attempts != 1 {
+				t.Fatalf("first rebuild: attempts=%d, err=%v", attempts, err)
+			} else if cause == "cancelled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled rebuild returned %v", err)
+			}
+			k.hosts[HealthTargets[0]] = wired
+			for range 2 {
+				if err := g.Rebuild(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if route := g.route(destination); attempts != 2 || route != wired {
+					t.Fatalf("expected one successful retry on wired, got attempts=%d route=%+v", attempts, route)
+				}
+			}
+		})
+	}
+}
+
+func TestRebuildKeepsRequestMadeDuringPass(t *testing.T) {
+	g, _ := fixture(t)
+	if err := os.WriteFile(g.ForceRebuild, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := g.Run
+	adds := 0
+	g.Run = func(args ...string) (string, error) {
+		if len(args) > 4 && args[2] == "add" && args[4] == "119.29.29.0/24" {
+			adds++
+			if adds == 1 {
+				if err := os.WriteFile(g.ForceRebuild, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return run(args...)
+	}
+	for _, want := range []int{1, 2, 2} {
+		if err := g.Rebuild(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if adds != want {
+			t.Fatalf("expected %d full passes, got %d", want, adds)
+		}
+	}
+}
+
+func TestGuardSchedulesPendingRebuildWithHealthySamples(t *testing.T) {
+	g, _ := fixture(t)
+	if err := os.WriteFile(g.ForceRebuild, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := g.Run
+	running, kicks := true, 0
+	g.Run = func(args ...string) (string, error) {
+		switch args[0] {
+		case "/usr/sbin/networksetup":
+			return "", nil
+		case "/usr/bin/dig":
+			return ";; flags: qr ra; QUERY: 1", nil
+		case "/bin/launchctl":
+			if slices.Equal(args[1:], []string{"print", ChinaLabel}) {
+				if running {
+					return "state = running", nil
+				}
+				return "state = waiting", nil
+			}
+			if slices.Equal(args[1:], []string{"kickstart", ChinaLabel}) {
+				kicks++
+				return "", nil
+			}
+			t.Fatal(args)
+		}
+		return run(args...)
+	}
+	for _, active := range []bool{true, false} {
+		running = active
+		if err := g.RunOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if active && kicks != 0 {
+			t.Fatal("guard restarted an active rebuild")
+		}
+	}
+	if kicks != 1 {
+		t.Fatalf("guard started the pending rebuild %d times", kicks)
+	}
+}
+
+func TestUnblockRequiresReadableRoutes(t *testing.T) {
+	for _, failure := range []string{"lookup", "verification", "missing interface", "missing flags", "missing gateway"} {
+		t.Run(failure, func(t *testing.T) {
+			g, k := fixture(t)
+			k.wifi = true
+			k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+			k.blocks = [2]bool{true, true}
+			loggedRecovery := false
+			g.Log = func(format string, _ ...any) {
+				if strings.Contains(format, "blocks removed") {
+					loggedRecovery = true
+				}
+			}
+			run := g.Run
+			reads := 0
+			g.Run = func(args ...string) (string, error) {
+				if slices.Equal(args, []string{"/sbin/route", "-n", "get", blockSamples[1]}) {
+					reads++
+					switch failure {
+					case "missing interface":
+						return "flags: <UP,GATEWAY,REJECT>\ngateway: 127.0.0.1\n", nil
+					case "missing flags":
+						return "interface: lo0\ngateway: 127.0.0.1\n", nil
+					case "missing gateway":
+						return "interface: lo0\nflags: <UP, GATEWAY, REJECT>\n", nil
+					}
+					if failure == "lookup" || reads > 1 {
+						return "", errors.New("route table unavailable")
+					}
+				}
+				return run(args...)
+			}
+			if online, err := g.Foreign(); online || err == nil || loggedRecovery {
+				t.Fatalf("unverified recovery: online=%t, err=%v, logged=%t", online, err, loggedRecovery)
+			}
+			if failure != "verification" && k.blocks != [2]bool{true, true} {
+				t.Fatalf("changed blocks after an incomplete initial lookup: %v", k.blocks)
+			}
+			g.Run = run
+			if online, err := g.Foreign(); !online || err != nil || k.blocks != [2]bool{} {
+				t.Fatalf("retry: online=%t, err=%v, blocks=%v", online, err, k.blocks)
+			}
+		})
+	}
+}
+
 func TestMixedDNSAnswersAndUnavailablePolicyStayFailClosed(t *testing.T) {
 	g, k := fixture(t)
 	g.Lookup = func(context.Context, string) ([]netip.Addr, error) {
