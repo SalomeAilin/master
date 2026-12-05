@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"network-owned-engine/internal/netbind"
 )
 
 // CommandFunc runs a program and returns its output and exit status. Its error
@@ -63,6 +65,7 @@ func (r *Router) Bind(domain, ip string) {
 }
 
 func (r *Router) ethernet(ip string) bool {
-	stdout, _, _, err := r.Command(time.Second, "/sbin/route", "-n", "get", ip)
-	return err == nil && strings.Contains(stdout, "gateway: "+r.Gateway) && strings.Contains(stdout, "interface: "+r.Interface)
+	stdout, _, code, err := r.Command(time.Second, "/sbin/route", "-n", "get", ip)
+	route, complete := netbind.ParseRoute(stdout)
+	return err == nil && code == 0 && complete && route.Matches(netbind.Route{Gateway: r.Gateway, Interface: r.Interface})
 }

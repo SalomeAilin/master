@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -82,6 +83,8 @@ func (f *fakeSystem) LaunchApp(_ context.Context, s *State) (Identity, error) {
 	s.Launcher = &launcher
 	return appIdentity(), nil
 }
+func (f *fakeSystem) CheckProxy(State) error { return f.step("check-proxy") }
+
 func (f *fakeSystem) StopProxy(context.Context, Identity) error { return f.step("stop-proxy") }
 func (f *fakeSystem) Clear(context.Context, State) error {
 	if err := f.step("clear"); err != nil {
@@ -184,6 +187,46 @@ func TestApplicationAppearingBetweenPreflightAndLaunchIsRefused(t *testing.T) {
 	}
 	if slices.Contains(f.events, "app") || !f.barrier {
 		t.Fatal(f.events)
+	}
+}
+
+func TestRecoverHeldSessionRestoresSupervision(t *testing.T) {
+	for _, fault := range []string{"", "missing launcher", "proxy unready", "save failed"} {
+		t.Run(fault, func(t *testing.T) {
+			s, identity, snap := reusableFixture()
+			s.Phase, s.LastError = "held", "previous inspection failed"
+			f := &fakeSystem{barrier: true, token: true, snapshot: snap}
+			switch fault {
+			case "missing launcher":
+				f.snapshot.Processes = f.snapshot.Processes[:2]
+			case "proxy unready":
+				f.fail = "check-proxy"
+			case "save failed":
+				f.fail = "save-active"
+			}
+			c := Controller{System: f}
+			err := c.Recover(context.Background(), &s)
+			if fault != "" {
+				if err == nil || s.Phase != "held" || !f.barrier || !f.token || f.removed {
+					t.Fatal(err, s, f.events)
+				}
+				return
+			}
+			if err != nil || f.saved.Phase != "active" || f.saved.LastError != "" || reusableSession(s, s.UID, identity, snap) != nil {
+				t.Fatal(err, f.saved)
+			}
+			passes := 0
+			err = c.supervise(context.Background(), &s, func(context.Context, time.Duration) error {
+				passes++
+				if passes == 2 {
+					return context.Canceled
+				}
+				return nil
+			})
+			if err == nil || passes != 2 || s.Phase != "held" || !f.barrier || !f.token || !slices.Contains(f.events, "stop-proxy") {
+				t.Fatal(err, f.events)
+			}
+		})
 	}
 }
 

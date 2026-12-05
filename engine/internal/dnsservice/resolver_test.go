@@ -170,6 +170,86 @@ func resolverFixture(t *testing.T) *Resolver {
 	return r
 }
 
+type pendingWaitContext struct {
+	context.Context
+	waiting, resume chan struct{}
+}
+
+func (c pendingWaitContext) Done() <-chan struct{} {
+	close(c.waiting)
+	select {
+	case <-c.resume:
+	case <-c.Context.Done():
+	}
+	return c.Context.Done()
+}
+
+type udpReply struct {
+	dns.ResponseWriter
+	msg chan *dns.Msg
+}
+
+func (w udpReply) RemoteAddr() net.Addr      { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 40000} }
+func (w udpReply) WriteMsg(m *dns.Msg) error { w.msg <- m; return nil }
+
+func TestUDPTruncationLeavesConcurrentAnswerIntact(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	r := resolverFixture(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	r.Exchange = func(ctx context.Context, q *dns.Msg, _ netip.Addr, _, _ string) (*dns.Msg, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		m := responseFor(q, 0)
+		for i := range 16 {
+			m.Answer = append(m.Answer, &dns.TXT{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60}, Txt: []string{fmt.Sprintf("%02d%s", i, strings.Repeat("q", 100))}})
+		}
+		return m, nil
+	}
+	s := Server{Resolver: r, Allowed: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}, ctx: ctx, busy: make(chan struct{}, 2)}
+	writer := udpReply{msg: make(chan *dns.Msg, 1)}
+	lead := question("large.example.cn.", dns.TypeTXT)
+	follower := lead.Copy()
+	follower.Id++
+	go s.ServeDNS(writer, lead)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// Hold the waiter after it joins the in-flight lookup until UDP has sent its reply.
+	gate := pendingWaitContext{ctx, make(chan struct{}), make(chan struct{})}
+	result := make(chan *dns.Msg, 1)
+	go func() { m, _, _ := r.Resolve(gate, follower); result <- m }()
+	select {
+	case <-gate.waiting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	close(release)
+	select {
+	case m := <-writer.msg:
+		if !m.Truncated || len(m.Answer) >= 16 {
+			t.Fatal(m)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	close(gate.resume)
+	select {
+	case m := <-result:
+		if m == nil || m.Truncated || len(m.Answer) != 16 || m.Id != follower.Id {
+			t.Fatal(m)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
 func TestResolverCacheTTLAndClientIdentity(t *testing.T) {
 	r := resolverFixture(t)
 	now := time.Now()

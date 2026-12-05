@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -217,6 +218,21 @@ func TestPrivateRebindingAndAddressValidation(t *testing.T) {
 	}
 }
 
+func TestIPv6OnlyUpdateRetainsLastUsableChinaRules(t *testing.T) {
+	e := fixtureEngine(t)
+	previous := []byte(`{"version":2,"rules":[{"ip_cidr":["203.0.113.0/24","2001:db8::/32"]}]}`)
+	if err := e.rules.apply("china", previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.rules.apply("china", []byte(`{"version":2,"rules":[{"ip_cidr":["2001:db8::/32"]}]}`)); err == nil {
+		t.Fatal("accepted empty IPv4 update")
+	}
+	data, err := os.ReadFile(filepath.Join(e.rules.cache, "china.json"))
+	if err != nil || !bytes.Equal(data, previous) || !e.rules.sets["china"].ip(netip.MustParseAddr("203.0.113.9")) {
+		t.Fatal("active or cached rules changed", err, string(data))
+	}
+}
+
 func TestCorruptUpdateRetainsRulesAndCachedRestart(t *testing.T) {
 	c := fixtureConfig(t)
 	rules, err := newRules(c)
@@ -396,6 +412,93 @@ func mapTestDial(e *engine, address string) {
 	e.dial = func(ctx context.Context, _ plan) (net.Conn, dialMetrics, error) {
 		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp4", address)
 		return conn, dialMetrics{}, err
+	}
+}
+
+func TestHTTPProxySignalsInterruptedChunkedBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, b, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		payload := strings.Repeat("x", 16384)
+		fmt.Fprintf(b, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%x\r\n%s\r\n", len(payload), payload)
+		if err = b.Flush(); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer upstream.Close()
+	e := fixtureEngine(t)
+	mapTestDial(e, upstream.Listener.Addr().String())
+	tr := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: proxyFixture(t, e)})}
+	defer tr.CloseIdleConnections()
+	res, err := (&http.Client{Transport: tr, Timeout: 3 * time.Second}).Get("http://video.douyin.com/partial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if len(body) == 0 || err == nil {
+		t.Fatalf("truncated body appears complete: bytes=%d err=%v", len(body), err)
+	}
+}
+func TestHTTPRequestsTraceTheirAssignedSocket(t *testing.T) {
+	clientAddresses := make(chan string, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { clientAddresses <- r.RemoteAddr; fmt.Fprint(w, "ok") }))
+	defer upstream.Close()
+	e := fixtureEngine(t)
+	var logs bytes.Buffer
+	e.log = &eventLog{writer: &logs}
+	mapTestDial(e, upstream.Listener.Addr().String())
+	tr := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: proxyFixture(t, e)})}
+	defer tr.CloseIdleConnections()
+	client := http.Client{Transport: tr, Timeout: 3 * time.Second}
+	for range 2 {
+		r, err := client.Get("http://video.douyin.com/data")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.log.mu.Lock()
+	text := logs.String()
+	e.log.mu.Unlock()
+	var incoming, routes, connected int
+	for _, line := range strings.Split(strings.TrimSpace(text), "\n") {
+		var ev struct {
+			Event, Source, Destination, Target string
+			ID                                 uint64
+			Reused                             bool
+		}
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatal(err)
+		}
+		switch ev.Event {
+		case "incoming":
+			incoming++
+			if ev.ID != uint64(incoming) {
+				t.Fatal(ev)
+			}
+		case "route":
+			routes++
+			if ev.ID != uint64(routes) || ev.Target != "video.douyin.com:80" {
+				t.Fatal(ev)
+			}
+		case "connected":
+			connected++
+			if ev.ID != uint64(connected) || ev.Source != <-clientAddresses || ev.Destination != upstream.Listener.Addr().String() || ev.Reused != (connected == 2) {
+				t.Fatal(ev)
+			}
+		}
+	}
+	if incoming != 2 || routes != 2 || connected != 2 {
+		t.Fatal(text)
 	}
 }
 
@@ -762,6 +865,32 @@ func TestRelayClosesIdleAndLingeringTunnels(t *testing.T) {
 	client.SetReadDeadline(time.Now().Add(3 * time.Second))
 	if _, err := client.Read(make([]byte, 1)); err != io.EOF || time.Since(started) > 2*time.Second {
 		t.Fatalf("silent side not closed after the linger limit: %v", err)
+	}
+}
+
+func TestPrivateLogSeparatesPartialLineAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "service.log")
+	old := []byte(`{"event":"incoming"`)
+	if err := os.WriteFile(path, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	log, err := openPrivateLog(path, 1024, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := eventLog{writer: log}
+	events.write("route", 1, nil)
+	events.write("connected", 1, nil)
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if len(lines) != 3 || !bytes.Equal(lines[0], old) || !json.Valid(lines[1]) || !json.Valid(lines[2]) {
+		t.Fatal(string(data))
 	}
 }
 

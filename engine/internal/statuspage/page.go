@@ -104,6 +104,7 @@ func appendLog(path, line string) error {
 	if len(line) > 8192 {
 		return errors.New("status log entry too large")
 	}
+	slot := 3
 	for i := 0; i <= 3; i++ {
 		name := path
 		if i > 0 {
@@ -112,21 +113,26 @@ func appendLog(path, line string) error {
 		if err := writableFile(name); err != nil {
 			return err
 		}
-		if info, err := os.Stat(name); err == nil && info.Size() > logLimit {
+		info, err := os.Stat(name)
+		switch {
+		case os.IsNotExist(err):
+			slot = min(slot, i)
+		case err != nil:
+			return err
+		case info.Size() > logLimit:
 			return errors.New("preexisting status log exceeds limit; review before migration")
 		}
 	}
 	if info, err := os.Stat(path); err == nil && info.Size()+int64(len(line)) > logLimit {
-		if err := os.Remove(path + ".3"); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		for i := 2; i >= 0; i-- {
+		// A partial rotation leaves an empty slot. Resume there to preserve archives
+		// that moved successfully on the previous attempt.
+		for i := slot - 1; i >= 0; i-- {
 			from := path
 			if i > 0 {
 				from = fmt.Sprintf("%s.%d", path, i)
 			}
 			to := fmt.Sprintf("%s.%d", path, i+1)
-			if err := os.Rename(from, to); err != nil && !os.IsNotExist(err) {
+			if err := os.Rename(from, to); err != nil {
 				return err
 			}
 		}

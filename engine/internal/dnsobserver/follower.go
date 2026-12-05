@@ -27,7 +27,7 @@ type Follower struct {
 	Log                 *Logger
 	Sleep               func(time.Duration)
 
-	configTime time.Time
+	configInfo os.FileInfo
 	file       *os.File
 	reader     *bufio.Reader
 	inode      uint64
@@ -38,15 +38,11 @@ type Follower struct {
 // Run returns only on context cancellation or when the configuration cannot
 // be read at startup; later errors are logged and retried.
 func (f *Follower) Run(ctx context.Context) error {
-	suffixes, err := LoadSuffixes(f.ConfigPath)
+	suffixes, info, err := loadSuffixes(f.ConfigPath)
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(f.ConfigPath)
-	if err != nil {
-		return err
-	}
-	f.Correlator.Suffixes, f.configTime = suffixes, info.ModTime()
+	f.Correlator.Suffixes, f.configInfo = suffixes, info
 	f.Log.Info("started suffixes=%d", len(suffixes))
 	defer f.closeLog()
 	for ctx.Err() == nil {
@@ -71,12 +67,12 @@ func (f *Follower) Step() (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	if !info.ModTime().Equal(f.configTime) {
-		suffixes, err := LoadSuffixes(f.ConfigPath)
+	if f.configInfo == nil || !os.SameFile(info, f.configInfo) || info.Size() != f.configInfo.Size() || !info.ModTime().Equal(f.configInfo.ModTime()) || info.Sys().(*syscall.Stat_t).Ctimespec != f.configInfo.Sys().(*syscall.Stat_t).Ctimespec {
+		suffixes, loaded, err := loadSuffixes(f.ConfigPath)
 		if err != nil {
 			return 0, err
 		}
-		f.Correlator.Suffixes, f.configTime = suffixes, info.ModTime()
+		f.Correlator.Suffixes, f.configInfo = suffixes, loaded
 		f.Correlator.Clear()
 		f.Log.Info("reloaded suffixes=%d", len(suffixes))
 	}

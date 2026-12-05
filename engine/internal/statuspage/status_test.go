@@ -76,6 +76,7 @@ func fixture(t *testing.T, scenario string) *Collector {
 	wired := "gateway: 192.0.2.1\ninterface: wired-test\nflags: <UP,GATEWAY>\n"
 	wifi := "gateway: 198.51.100.1\ninterface: wifi-test\nflags: <UP,GATEWAY>\n"
 	fallback := strings.HasPrefix(scenario, "fallback")
+	c.ReadBlocks = func() ([2]bool, error) { return [2]bool{fallback, fallback}, nil }
 	wifiDown := fallback || strings.HasPrefix(scenario, "unblocked-down")
 	c.Run = func(_ context.Context, args ...string) (string, error) {
 		switch args[0] {
@@ -219,6 +220,29 @@ func TestFailureUsesExistingBoundedPrivateUserLog(t *testing.T) {
 	}
 	if err := RecordFailure(state, state, errors.New("bad path")); err == nil {
 		t.Fatal("shared state and log accepted")
+	}
+}
+
+func TestIncompleteRoutesAndHiddenBlocksCannotReportOK(t *testing.T) {
+	for _, kind := range []string{"flags missing", "hidden block", "table unavailable"} {
+		c := fixture(t, "healthy")
+		base := c.Run
+		c.Run = func(ctx context.Context, args ...string) (string, error) {
+			out, err := base(ctx, args...)
+			if kind == "flags missing" && args[0] == "/sbin/route" {
+				out, _, _ = strings.Cut(out, "flags:")
+			}
+			return out, err
+		}
+		if kind == "hidden block" {
+			c.ReadBlocks = func() ([2]bool, error) { return [2]bool{true, false}, nil }
+		}
+		if kind == "table unavailable" {
+			c.ReadBlocks = func() ([2]bool, error) { return [2]bool{}, errors.New("unavailable") }
+		}
+		if r := c.Collect(context.Background()); r.State != "BAD" {
+			t.Fatal(kind, r.State)
+		}
 	}
 }
 

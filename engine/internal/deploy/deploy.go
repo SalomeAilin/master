@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"network-owned-engine/internal/runtimecheck"
+	"network-owned-engine/internal/service"
 )
 
 const (
@@ -159,12 +160,15 @@ func (d *Deployer) settings() (proxySettings, error) {
 			}
 			values := map[string]string{}
 			for _, line := range strings.Split(raw, "\n") {
-				if key, value, ok := strings.Cut(line, ": "); ok {
-					values[key] = value
+				if key, value, ok := strings.Cut(line, ":"); ok {
+					values[strings.TrimSpace(key)] = strings.TrimSpace(value)
 				}
 			}
 			if values["Authenticated Proxy Enabled"] != "0" {
 				return nil, errors.New("authenticated proxy present; refusing to overwrite")
+			}
+			if err := validateProxy(values); err != nil {
+				return nil, fmt.Errorf("%s %s: %w", service, kind, err)
 			}
 			saved[service][kind] = values
 		}
@@ -190,38 +194,46 @@ func orderedKeys[V any](m map[string]V, preferred []string) []string {
 }
 
 func (d *Deployer) restoreSettings(saved proxySettings) error {
+	var failures []error
 	for _, service := range orderedKeys(saved, Services) {
 		for _, kind := range orderedKeys(saved[service], Kinds) {
-			values := saved[service][kind]
-			server, ok := values["Server"]
-			if !ok {
-				return fmt.Errorf("saved %s %s settings lack a server", service, kind)
-			}
-			if server != "" {
-				port, err := strconv.Atoi(strings.TrimSpace(values["Port"]))
-				if err != nil {
-					return err
-				}
-				if port > 0 {
-					if _, err := d.Run("/usr/sbin/networksetup", "-set"+kind, service, server, values["Port"]); err != nil {
-						return err
-					}
-				}
-			}
-			enabled, ok := values["Enabled"]
-			if !ok {
-				return fmt.Errorf("saved %s %s settings lack a state", service, kind)
-			}
-			state := "off"
-			if enabled == "Yes" {
-				state = "on"
-			}
-			if _, err := d.Run("/usr/sbin/networksetup", "-set"+kind+"state", service, state); err != nil {
-				return err
+			if err := d.restoreProxy(service, kind, saved[service][kind]); err != nil {
+				failures = append(failures, fmt.Errorf("%s %s: %w", service, kind, err))
 			}
 		}
 	}
+	return errors.Join(failures...)
+}
+
+func validateProxy(values map[string]string) error {
+	server, hasServer := values["Server"]
+	enabled := values["Enabled"]
+	if !hasServer || (enabled != "Yes" && enabled != "No") || (enabled == "Yes" && server == "") {
+		return errors.New("incomplete saved proxy settings")
+	}
+	if server != "" {
+		port, err := strconv.ParseUint(strings.TrimSpace(values["Port"]), 10, 16)
+		if err != nil || port == 0 {
+			return errors.New("invalid saved proxy port")
+		}
+	}
 	return nil
+}
+
+func (d *Deployer) restoreProxy(service, kind string, values map[string]string) error {
+	if err := validateProxy(values); err != nil {
+		return err
+	}
+	var addressErr error
+	if server := values["Server"]; server != "" {
+		_, addressErr = d.Run("/usr/sbin/networksetup", "-set"+kind, service, server, values["Port"])
+	}
+	state := "off"
+	if values["Enabled"] == "Yes" {
+		state = "on"
+	}
+	_, stateErr := d.Run("/usr/sbin/networksetup", "-set"+kind+"state", service, state)
+	return errors.Join(addressErr, stateErr)
 }
 
 // InstallFile atomically replaces target with a root-owned copy of source.
@@ -563,27 +575,32 @@ func (d *Deployer) Enable() error {
 	if err != nil {
 		return err
 	}
-	state, err := os.OpenFile(d.State, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	if err := service.WriteNew(d.State, data); err != nil {
 		return err
 	}
-	_, err = state.Write(data)
-	if closeErr := state.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	for _, service := range Services {
+	touched := proxySettings{}
+	for _, name := range Services {
+		touched[name] = map[string]map[string]string{}
 		for _, kind := range Kinds {
-			if _, err := d.Run("/usr/sbin/networksetup", "-set"+kind, service, "127.0.0.1", strconv.Itoa(ProxyPort)); err == nil {
-				_, err = d.Run("/usr/sbin/networksetup", "-set"+kind+"state", service, "on")
+			touched[name][kind] = saved[name][kind]
+			_, err = d.Run("/usr/sbin/networksetup", "-set"+kind, name, "127.0.0.1", strconv.Itoa(ProxyPort))
+			if err == nil {
+				_, err = d.Run("/usr/sbin/networksetup", "-set"+kind+"state", name, "on")
 			}
 			if err != nil {
-				if restoreErr := d.restoreSettings(saved); restoreErr != nil {
-					return fmt.Errorf("%w; restoring previous settings failed: %v", err, restoreErr)
-				}
-				return err
+				return errors.Join(err, d.restoreSettings(touched))
+			}
+		}
+	}
+	applied, err := d.settings()
+	if err != nil {
+		return errors.Join(err, d.restoreSettings(touched))
+	}
+	for _, name := range Services {
+		for _, kind := range Kinds {
+			v := applied[name][kind]
+			if v["Enabled"] != "Yes" || v["Server"] != "127.0.0.1" || v["Port"] != strconv.Itoa(ProxyPort) {
+				return errors.Join(fmt.Errorf("%s %s did not apply the local proxy", name, kind), d.restoreSettings(touched))
 			}
 		}
 	}

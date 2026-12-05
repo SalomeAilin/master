@@ -12,13 +12,14 @@ import (
 )
 
 type privateLog struct {
-	mu       sync.Mutex
-	path     string
-	limit    int64
-	archives int
-	file     *os.File
-	size     int64
-	closed   bool
+	mu           sync.Mutex
+	path         string
+	limit        int64
+	archives     int
+	file         *os.File
+	size         int64
+	closed       bool
+	needsNewline bool
 }
 
 func openPrivateLog(path string, limit int64, archives int) (*privateLog, error) {
@@ -54,7 +55,7 @@ func (l *privateLog) name(index int) string {
 	return fmt.Sprintf("%s.%d", l.path, index)
 }
 func (l *privateLog) open() error {
-	fd, err := syscall.Open(l.path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW, 0600)
+	fd, err := syscall.Open(l.path, syscall.O_CREAT|syscall.O_RDWR|syscall.O_APPEND|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
 	}
@@ -67,6 +68,15 @@ func (l *privateLog) open() error {
 	if err = f.Chmod(0600); err != nil {
 		f.Close()
 		return err
+	}
+	l.needsNewline = false
+	if info.Size() > 0 {
+		var tail [1]byte
+		if _, err := f.ReadAt(tail[:], info.Size()-1); err != nil {
+			f.Close()
+			return err
+		}
+		l.needsNewline = tail[0] != '\n'
 	}
 	l.file = f
 	l.size = info.Size()
@@ -119,14 +129,29 @@ func (l *privateLog) Write(data []byte) (int, error) {
 		marker := []byte(" [entry truncated]\n")
 		data = append(append([]byte{}, data[:int(l.limit)-len(marker)]...), marker...)
 	}
-	if l.file == nil || l.size+int64(len(data)) > l.limit {
+	size := int64(len(data))
+	if l.needsNewline {
+		size++
+	}
+	if l.file == nil || l.size+size > l.limit {
 		if err := l.rotate(); err != nil {
 			return 0, err
 		}
 	}
+	if l.needsNewline && len(data) > 0 {
+		n, err := l.file.Write([]byte{'\n'})
+		l.size += int64(n)
+		if err != nil {
+			return 0, err
+		}
+		l.needsNewline = false
+	}
 	n, err := l.file.Write(data)
 	l.size += int64(n)
 	if err != nil {
+		if n > 0 {
+			l.needsNewline = data[n-1] != '\n'
+		}
 		return n, err
 	}
 	return original, nil

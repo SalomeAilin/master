@@ -60,7 +60,7 @@ func newEngine(c Config, logger *eventLog) (*engine, error) {
 				if !ok || net.JoinHostPort(p.host, p.port) != address || p.kind != kind {
 					return nil, errors.New("forwarding plan mismatch")
 				}
-				return e.connect(ctx, p, 0)
+				return e.dialTracked(ctx, p)
 			}}
 	}
 	return e, nil
@@ -192,8 +192,11 @@ func dialMeasured(ctx context.Context, dial func(context.Context, string, string
 	return nil, last
 }
 
-func (e *engine) connect(ctx context.Context, p plan, id uint64) (net.Conn, error) {
+func (e *engine) logRoute(id uint64, p plan) {
 	e.log.write("route", id, map[string]any{"target": net.JoinHostPort(p.host, p.port), "outbound": p.kind, "interface": p.iface})
+}
+
+func (e *engine) dialTracked(ctx context.Context, p plan) (net.Conn, error) {
 	conn, metrics, err := e.dial(ctx, p)
 	if err != nil {
 		return nil, err
@@ -203,14 +206,34 @@ func (e *engine) connect(ctx context.Context, p plan, id uint64) (net.Conn, erro
 		conn.Close()
 		return nil, err
 	}
-	e.log.write("connected", id, map[string]any{"source": conn.LocalAddr().String(), "destination": conn.RemoteAddr().String(), "outbound": p.kind,
-		"tcp_connect_ms": float64(metrics.connect) / float64(time.Millisecond), "dial_total_ms": float64(metrics.total) / float64(time.Millisecond),
-		"dial_attempts": metrics.attempts, "node_selection": metrics.selection})
+	tracked.metrics = metrics
 	return tracked, nil
+}
+
+func (e *engine) logConnected(id uint64, p plan, conn net.Conn, reused bool) {
+	fields := map[string]any{"source": conn.LocalAddr().String(), "destination": conn.RemoteAddr().String(), "outbound": p.kind, "reused": reused}
+	if tracked, ok := conn.(*trackedConn); ok && !reused {
+		m := tracked.metrics
+		fields["tcp_connect_ms"] = float64(m.connect) / float64(time.Millisecond)
+		fields["dial_total_ms"] = float64(m.total) / float64(time.Millisecond)
+		fields["dial_attempts"] = m.attempts
+		fields["node_selection"] = m.selection
+	}
+	e.log.write("connected", id, fields)
+}
+
+func (e *engine) connect(ctx context.Context, p plan, id uint64) (net.Conn, error) {
+	e.logRoute(id, p)
+	conn, err := e.dialTracked(ctx, p)
+	if err == nil {
+		e.logConnected(id, p, conn, false)
+	}
+	return conn, err
 }
 
 type trackedConn struct {
 	net.Conn
+	metrics dialMetrics
 	owner   *engine
 	once    sync.Once
 	release func()

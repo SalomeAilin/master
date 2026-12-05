@@ -103,12 +103,14 @@ func Prepare(account *user.User, run func(...string) (string, error)) (Config, e
 }
 
 func WriteNew(path string, data []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// Publish only a fully written file. Linking within the destination directory
+	// preserves exclusive creation even if two commands finish together.
+	file, err := os.CreateTemp(filepath.Dir(path), ".network-new-*")
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(data)
-	if err == nil {
+	defer os.Remove(file.Name())
+	if _, err = file.Write(data); err == nil {
 		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {
@@ -117,5 +119,5 @@ func WriteNew(path string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("could not finish %s: %w", path, err)
 	}
-	return nil
+	return os.Link(file.Name(), path)
 }

@@ -17,17 +17,19 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"network-owned-engine/internal/netbind"
 )
 
 const ProbeURL = "https://live.douyin.com/"
 const GuardService = "system/com.local.network-split-guard"
 
 type Result struct {
-	Status            int
-	ElapsedMS         int64
-	RemoteIP, LocalIP string
-	Phase             string
-	Err               error
+	Status                            int
+	ElapsedMS                         int64
+	RemoteIP, LocalIP, LocalInterface string
+	Phase                             string
+	Err                               error
 }
 
 type Outcome struct {
@@ -41,7 +43,7 @@ type Runner struct {
 	Now                            func() time.Time
 	Run                            func(...string) (string, error)
 	Probe                          func(context.Context) Result
-	Route                          func(string) (bool, error)
+	Route                          func(string, string) (bool, error)
 }
 
 func Probe(ctx context.Context, target string) Result {
@@ -63,6 +65,7 @@ func Probe(ctx context.Context, target string) Result {
 			result.Phase = "response_headers"
 			result.RemoteIP, _, _ = net.SplitHostPort(info.Conn.RemoteAddr().String())
 			result.LocalIP, _, _ = net.SplitHostPort(info.Conn.LocalAddr().String())
+			result.LocalInterface = sourceInterface(result.LocalIP)
 		}}
 	ctx, cancel := context.WithTimeout(httptrace.WithClientTrace(ctx, trace), 10*time.Second)
 	defer cancel()
@@ -103,7 +106,39 @@ func Probe(ctx context.Context, target string) Result {
 	return result
 }
 
-func (r *Runner) wiredRoute(ip string) (bool, error) {
+// Record the interface owning the socket's source address while it is in use.
+func sourceInterface(ip string) string {
+	source, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ""
+	}
+	devices, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	name := ""
+	for _, device := range devices {
+		if device.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := device.Addrs()
+		if err != nil {
+			return ""
+		}
+		for _, addr := range addrs {
+			p, err := netip.ParsePrefix(addr.String())
+			if err == nil && p.Addr().Unmap() == source.Unmap() {
+				if name != "" && name != device.Name {
+					return ""
+				}
+				name = device.Name
+			}
+		}
+	}
+	return name
+}
+
+func (r *Runner) wiredRoute(ip, source string) (bool, error) {
 	address, err := netip.ParseAddr(ip)
 	if err != nil || !address.Is4() {
 		return false, errors.New("invalid probe address")
@@ -125,39 +160,29 @@ func (r *Runner) wiredRoute(ip string) (bool, error) {
 	if iface == "" || strings.ContainsAny(iface, " \t\r\n") {
 		return false, errors.New("missing domestic interface")
 	}
+	if source == "" {
+		return false, errors.New("probe source interface is unknown")
+	}
+	if source != iface {
+		return false, nil
+	}
 	expected, err := r.Run("/sbin/route", "-n", "get", "-ifscope", iface, "default")
 	if err != nil {
 		return false, err
 	}
-	gateway, expectedInterface := routeFields(expected)
-	if gateway == "" || expectedInterface != iface {
+	wanted, complete := netbind.ParseRoute(expected)
+	if !complete || wanted.Reject || wanted.Gateway == "" || wanted.Interface != iface {
 		return false, errors.New("wired gateway is unavailable")
 	}
 	actual, err := r.Run("/sbin/route", "-n", "get", address.String())
 	if err != nil {
 		return false, err
 	}
-	actualGateway, actualInterface := routeFields(actual)
-	if actualGateway == "" || actualInterface == "" {
+	observed, complete := netbind.ParseRoute(actual)
+	if !complete {
 		return false, errors.New("incomplete route evidence")
 	}
-	return actualGateway == gateway && actualInterface == iface, nil
-}
-
-func routeFields(raw string) (gateway, iface string) {
-	for _, line := range strings.Split(raw, "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "gateway":
-			gateway = strings.TrimSpace(value)
-		case "interface":
-			iface = strings.TrimSpace(value)
-		}
-	}
-	return
+	return observed.Matches(wanted), nil
 }
 
 func (r *Runner) Check(ctx context.Context) Outcome {
@@ -172,7 +197,7 @@ func (r *Runner) Check(ctx context.Context) Outcome {
 		if route == nil {
 			route = r.wiredRoute
 		}
-		ok, err := route(result.RemoteIP)
+		ok, err := route(result.RemoteIP, result.LocalInterface)
 		if err != nil {
 			outcome.Reason = "route_check_failed"
 			outcome.Err = err

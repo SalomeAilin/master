@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -190,47 +191,7 @@ func Run(ctx context.Context, args []string) error {
 		if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"session": "started", "state": state, "unresolved_paths": native.lastUnresolvedPaths, "download_verified": false, "instruction": "set Baidu's HTTP proxy to 127.0.0.1:17891; verify controlled helpers and an actual download before claiming wired-only operation"}); err != nil {
 			return err
 		}
-		for {
-			if err = wait(ctx, 5*time.Second); err != nil {
-				stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				if state.Proxy != nil {
-					_ = native.StopProxy(stopCtx, *state.Proxy)
-				}
-				cancel()
-				return controller.hold(&state, errors.New("controller stopped; PF retained until the controlled app and socket handles are gone"))
-			}
-			if err = native.Verify(ctx, state); err != nil {
-				stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				if state.Proxy != nil {
-					_ = native.StopProxy(stopCtx, *state.Proxy)
-				}
-				cancel()
-				return controller.hold(&state, err)
-			}
-			snap, err = native.Inspect(ctx, &state)
-			if err != nil {
-				return controller.hold(&state, err)
-			}
-			if err = controller.Observe(&state, snap); err != nil {
-				return controller.hold(&state, err)
-			}
-			processes, sockets, err := Ownership(state, snap)
-			if err != nil {
-				return controller.hold(&state, err)
-			}
-			proxyAlive := false
-			for _, p := range snap.Processes {
-				if state.Proxy != nil && SameProcess(p, *state.Proxy) {
-					proxyAlive = true
-				}
-			}
-			if !proxyAlive {
-				return controller.hold(&state, errors.New("temporary proxy exited; PF remains installed"))
-			}
-			if processes == 0 && sockets == 0 {
-				return controller.Release(ctx, &state)
-			}
-		}
+		return controller.supervise(ctx, &state, wait)
 	}
 	if err != nil {
 		return err
@@ -248,9 +209,53 @@ func Run(ctx context.Context, args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"session": "archived", "record": archive, "pf_changed": false, "cache_removed": false})
 	}
 	if action == "recover" {
-		return controller.Recover(ctx, &state)
+		if err := controller.Recover(ctx, &state); err != nil {
+			return err
+		}
+		if state.Phase == "released" {
+			return nil
+		}
+		// This process holds the same session lock as start. Keep it while it
+		// supervises the recovered session so open can verify the controller.
+		return controller.supervise(ctx, &state, wait)
 	}
 	return controller.Release(ctx, &state)
+}
+
+func (c Controller) supervise(ctx context.Context, s *State, pause func(context.Context, time.Duration) error) error {
+	for {
+		err := pause(ctx, 5*time.Second)
+		if err != nil {
+			err = errors.New("controller stopped; PF retained until the controlled app and socket handles are gone")
+		} else {
+			err = c.System.Verify(ctx, *s)
+		}
+		if err != nil {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if s.Proxy != nil {
+				_ = c.System.StopProxy(stopCtx, *s.Proxy)
+			}
+			cancel()
+			return c.hold(s, err)
+		}
+		snap, err := c.System.Inspect(ctx, s)
+		if err != nil {
+			return c.hold(s, err)
+		}
+		if err = c.Observe(s, snap); err != nil {
+			return c.hold(s, err)
+		}
+		processes, sockets, err := Ownership(*s, snap)
+		if err != nil {
+			return c.hold(s, err)
+		}
+		if s.Proxy == nil || !slices.ContainsFunc(snap.Processes, func(p Identity) bool { return SameProcess(p, *s.Proxy) }) {
+			return c.hold(s, errors.New("temporary proxy exited; PF remains installed"))
+		}
+		if processes == 0 && sockets == 0 {
+			return c.Release(ctx, s)
+		}
+	}
 }
 
 func errorText(err error) string {

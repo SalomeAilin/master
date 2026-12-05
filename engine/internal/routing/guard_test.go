@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"network-owned-engine/internal/runtimecheck"
 )
 
 type kernel struct {
@@ -34,11 +36,12 @@ func fixture(t *testing.T) (*Guard, *kernel) {
 	}
 	g := New(c)
 	k := &kernel{defaultRoute: Route{Gateway: c.WiredGateway, Interface: c.WiredInterface}, hosts: map[string]Route{}}
-	g.HasIPv4 = func(iface, expected string) bool {
+	g.ReadBlocks = func() ([2]bool, error) { return k.blocks, nil }
+	g.HasIPv4 = func(iface, expected string) (bool, error) {
 		if iface == c.WiFiInterface {
-			return k.wifi
+			return k.wifi, nil
 		}
-		return iface == c.WiredInterface
+		return iface == c.WiredInterface, nil
 	}
 	g.Log = func(string, ...any) {}
 	g.Sleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
@@ -116,6 +119,11 @@ func fixture(t *testing.T) (*Guard, *kernel) {
 	return g, k
 }
 
+func (g *Guard) blocksActive() bool {
+	b, err := g.ReadBlocks()
+	return err == nil && b == [2]bool{true, true}
+}
+
 func actions(k *kernel) []string {
 	var out []string
 	for _, args := range k.calls {
@@ -176,6 +184,162 @@ func TestForeignTransitionOrder(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUnreadableDefaultNeverTriggersRepair(t *testing.T) {
+	for _, stage := range []string{"initial timeout", "initial partial", "initial missing gateway", "after change", "change timeout"} {
+		t.Run(stage, func(t *testing.T) {
+			g, k := fixture(t)
+			k.wifi = true
+			if strings.HasPrefix(stage, "initial") {
+				k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+			}
+			base := g.Run
+			changeCalled := false
+			g.Run = func(args ...string) (string, error) {
+				if len(args) > 3 && args[2] == "change" && args[3] == "default" {
+					changeCalled = true
+					if stage == "change timeout" {
+						return "", context.DeadlineExceeded
+					}
+				}
+				if slices.Equal(args, []string{"/sbin/route", "-n", "get", "default"}) {
+					if stage == "initial missing gateway" {
+						return "interface: en1\nflags: <UP,STATIC>\n", nil
+					}
+					if stage == "initial partial" {
+						return "interface: en1\n", nil
+					}
+					if stage == "initial timeout" || (stage == "after change" && changeCalled) {
+						return "", context.DeadlineExceeded
+					}
+				}
+				return base(args...)
+			}
+			online, err := g.Foreign()
+			a := actions(k)
+			if online || err == nil || slices.Contains(a, "default:delete") || slices.Contains(a, "default:add") || (strings.HasPrefix(stage, "initial") && len(a) > 0) || (!strings.HasPrefix(stage, "initial") && !changeCalled) {
+				t.Fatal(online, err, a)
+			}
+			g.Run = base
+			if online, err := g.Foreign(); !online || err != nil || k.blocks != [2]bool{} {
+				t.Fatal("retry", online, err, k.blocks)
+			}
+		})
+	}
+}
+
+func TestWiFiObservationAndBarrierOrder(t *testing.T) {
+	t.Run("interface inspection failed", func(t *testing.T) {
+		g, k := fixture(t)
+		g.HasIPv4 = func(string, string) (bool, error) { return false, context.DeadlineExceeded }
+		if online, err := g.Foreign(); online || !errors.Is(err, context.DeadlineExceeded) || len(actions(k)) > 0 {
+			t.Fatal(online, err, actions(k))
+		}
+	})
+	t.Run("disconnected before default is readable", func(t *testing.T) {
+		g, k := fixture(t)
+		base := g.Run
+		g.Run = func(args ...string) (string, error) {
+			if slices.Equal(args, []string{"/sbin/route", "-n", "get", "default"}) {
+				if k.blocks != [2]bool{true, true} {
+					t.Fatal("default inspected before installing fallback protection")
+				}
+				return "", context.DeadlineExceeded
+			}
+			return base(args...)
+		}
+		if online, err := g.Foreign(); online || !errors.Is(err, context.DeadlineExceeded) || !slices.Equal(actions(k), []string{"block:add", "block:add"}) {
+			t.Fatal(online, err, actions(k))
+		}
+	})
+	t.Run("sample bypasses Wi-Fi", func(t *testing.T) {
+		g, k := fixture(t)
+		k.wifi = true
+		k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+		base := g.Run
+		g.Run = func(args ...string) (string, error) {
+			if slices.Equal(args, []string{"/sbin/route", "-n", "get", blockSamples[0]}) {
+				return "gateway: 192.0.2.1\ninterface: en0\nflags: <UP,GATEWAY,HOST>\n", nil
+			}
+			return base(args...)
+		}
+		for _, blocks := range [][2]bool{{true, true}, {}} {
+			k.blocks = blocks
+			if ok, err := g.Foreign(); ok || err == nil || len(actions(k)) > 0 {
+				t.Fatal(ok, err, actions(k))
+			}
+		}
+	})
+	for _, stage := range []string{"before removal", "after removal"} {
+		t.Run(stage, func(t *testing.T) {
+			g, k := fixture(t)
+			k.wifi = true
+			k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+			k.blocks = [2]bool{true, true}
+			base := g.Run
+			reads := 0
+			g.Run = func(args ...string) (string, error) {
+				if slices.Equal(args, []string{"/sbin/route", "-n", "get", "default"}) {
+					reads++
+					if (stage == "before removal" && reads == 2) || (stage == "after removal" && reads == 3) {
+						k.defaultRoute = Route{Gateway: g.WiredGateway, Interface: g.WiredInterface}
+					}
+				}
+				return base(args...)
+			}
+			online, err := g.Foreign()
+			if online || err == nil || k.blocks != [2]bool{true, true} || (stage == "before removal" && len(actions(k)) > 0) {
+				t.Fatal(online, err, k.blocks, actions(k))
+			}
+		})
+	}
+}
+
+func TestConfirmedMissingDefaultIsAdded(t *testing.T) {
+	g, k := fixture(t)
+	k.wifi = true
+	missing := true
+	base := g.Run
+	g.Run = func(args ...string) (string, error) {
+		if slices.Equal(args, []string{"/sbin/route", "-n", "get", "default"}) && missing {
+			return "", &runtimecheck.CommandError{Args: args, Code: 1, Output: "route: writing to routing socket: not in table"}
+		}
+		if len(args) > 3 && args[2] == "add" && args[3] == "default" {
+			missing = false
+		}
+		return base(args...)
+	}
+	if online, err := g.Foreign(); !online || err != nil || missing || slices.Contains(actions(k), "default:delete") {
+		t.Fatal(online, err, actions(k))
+	}
+}
+
+func TestUnblockUsesExactEntriesWithShadowedSamples(t *testing.T) {
+	g, k := fixture(t)
+	k.wifi = true
+	k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+	k.blocks = [2]bool{true, true}
+	base := g.Run
+	g.Run = func(args ...string) (string, error) {
+		if slices.Equal(args, []string{"/sbin/route", "-n", "get", blockSamples[0]}) {
+			return "gateway: 198.51.100.1\ninterface: en1\nflags: <UP,GATEWAY,HOST>\n", nil
+		}
+		return base(args...)
+	}
+	k.fault = "unblock"
+	if ok, err := g.Foreign(); ok || err == nil || k.blocks != [2]bool{true, true} {
+		t.Fatal(ok, err, k.blocks)
+	}
+	k.fault = ""
+	if ok, err := g.Foreign(); !ok || err != nil || k.blocks != [2]bool{} {
+		t.Fatal(ok, err, k.blocks)
+	}
+	g.ReadBlocks = func() ([2]bool, error) { return [2]bool{}, errors.New("unavailable") }
+	k.calls = nil
+	if ok, err := g.Foreign(); ok || err == nil || len(actions(k)) > 0 {
+		t.Fatal(ok, err, actions(k))
 	}
 }
 

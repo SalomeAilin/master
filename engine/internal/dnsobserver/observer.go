@@ -5,6 +5,7 @@ package dnsobserver
 
 import (
 	"container/list"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -29,9 +30,23 @@ func Normalize(name string) string { return strings.ToLower(strings.TrimRight(na
 // LoadSuffixes reads the domains the DNS policy forwards to specific servers; every
 // such domain, and "cn", counts as domestic.
 func LoadSuffixes(path string) (map[string]bool, error) {
-	data, err := os.ReadFile(path)
+	suffixes, _, err := loadSuffixes(path)
+	return suffixes, err
+}
+
+func loadSuffixes(path string) (map[string]bool, os.FileInfo, error) {
+	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, nil, err
 	}
 	suffixes := map[string]bool{"cn": true}
 	for _, line := range strings.Split(string(data), "\n") {
@@ -43,7 +58,7 @@ func LoadSuffixes(path string) (map[string]bool, error) {
 			suffixes[Normalize(parts[1])] = true
 		}
 	}
-	return suffixes, nil
+	return suffixes, info, nil
 }
 
 type queryKey struct{ pid, id, client string }

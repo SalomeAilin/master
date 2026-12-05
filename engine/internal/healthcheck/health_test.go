@@ -146,12 +146,12 @@ func runnerFixture(t *testing.T) (*Runner, *int64, *Result, *int, *int) {
 	t.Helper()
 	dir := t.TempDir()
 	now := int64(1000)
-	result := Result{Status: 200, ElapsedMS: 100, RemoteIP: "192.0.2.10", LocalIP: "192.0.2.20"}
+	result := Result{Status: 200, ElapsedMS: 100, RemoteIP: "192.0.2.10", LocalIP: "192.0.2.20", LocalInterface: "en-test"}
 	probes, repairs := 0, 0
 	r := &Runner{StatePath: filepath.Join(dir, "state"), LogPath: filepath.Join(dir, "health.log"),
 		Now:   func() time.Time { return time.Unix(now, 0) },
 		Probe: func(context.Context) Result { probes++; return result },
-		Route: func(string) (bool, error) { return true, nil },
+		Route: func(string, string) (bool, error) { return true, nil },
 		Run: func(args ...string) (string, error) {
 			if !reflect.DeepEqual(args, []string{"/bin/launchctl", "kickstart", GuardService}) {
 				t.Fatal("unexpected mutation", args)
@@ -275,7 +275,7 @@ func TestOneHourReplayAndFailureRecovery(t *testing.T) {
 	*now = 5530
 	result.Status = 200
 	result.ElapsedMS = 100
-	r.Route = func(string) (bool, error) { return false, nil }
+	r.Route = func(string, string) (bool, error) { return false, nil }
 	if err := r.RunOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +283,7 @@ func TestOneHourReplayAndFailureRecovery(t *testing.T) {
 		t.Fatal("confirmed drift did not request exactly one recovery", *repairs)
 	}
 	*now = 5560
-	r.Route = func(string) (bool, error) { return false, errors.New("route query failed") }
+	r.Route = func(string, string) (bool, error) { return false, errors.New("route query failed") }
 	if err := r.RunOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestOneHourReplayAndFailureRecovery(t *testing.T) {
 		t.Fatal("unknown route state triggered repair")
 	}
 	*now = 5590
-	r.Route = func(string) (bool, error) { return true, nil }
+	r.Route = func(string, string) (bool, error) { return true, nil }
 	result.ElapsedMS = -1
 	if err := r.RunOnce(context.Background()); err != nil {
 		t.Fatal(err)
@@ -342,7 +342,7 @@ func TestNativeHTTPProbeUsesDirectIPv4AndBoundsBody(t *testing.T) {
 			defer server.Close()
 			t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
 			result := Probe(context.Background(), server.URL)
-			if result.Status != 200 || result.RemoteIP != "127.0.0.1" || result.LocalIP != "127.0.0.1" || (result.Err != nil) != oversized {
+			if result.Status != 200 || result.RemoteIP != "127.0.0.1" || result.LocalIP != "127.0.0.1" || result.LocalInterface != "lo0" || (result.Err != nil) != oversized {
 				t.Fatal(result)
 			}
 		})
@@ -372,9 +372,19 @@ func TestRouteCheckUsesConfiguredInterfaceAndScopedGateway(t *testing.T) {
 		if calls == 2 && !reflect.DeepEqual(args, []string{"/sbin/route", "-n", "get", "192.0.2.10"}) {
 			t.Fatal(args)
 		}
-		return "gateway: 192.0.2.1\ninterface: en-test\n", nil
+		return "gateway: 192.0.2.1\ninterface: en-test\nflags: <UP,GATEWAY>\n", nil
 	}
-	if ok, err := r.wiredRoute("192.0.2.10"); err != nil || !ok || calls != 2 {
+	if ok, err := r.wiredRoute("192.0.2.10", "en-test"); err != nil || !ok || calls != 2 {
 		t.Fatal(ok, err, calls)
+	}
+	r.Route = nil
+	for _, source := range []string{"wifi-test", ""} {
+		r.Probe = func(context.Context) Result {
+			return Result{RemoteIP: "192.0.2.10", LocalIP: "198.51.100.10", LocalInterface: source, Status: 200}
+		}
+		got := r.Check(context.Background())
+		if got.Healthy || got.SampleOK || got.Drift != (source != "") || calls != 2 {
+			t.Fatal(source, got, calls)
+		}
 	}
 }

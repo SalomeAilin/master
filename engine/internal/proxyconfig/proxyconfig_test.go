@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"network-owned-engine/internal/dnsservice"
 )
 
 const repositoryPolicy = "../../../config"
@@ -39,6 +41,35 @@ func TestMediaAndForeignCDNKeepDomainClassification(t *testing.T) {
 		if !domestic(c, name) {
 			t.Error("not domestic:", name)
 		}
+	}
+}
+
+func TestFormattedDomainRulesMatchDNSPolicy(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"domestic_proxy_hosts.conf", "dnsmasq-network-split.conf", "domestic_domains.conf", "china_ip_list.txt", "domestic_extra_routes.txt"} {
+		data, err := os.ReadFile(filepath.Join(repositoryPolicy, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "dnsmasq-network-split.conf" {
+			data = append(data, []byte("\n  server=/indent.example/223.5.5.5\nserver=/comment.example/119.29.29.29 # domestic\n")...)
+			p, err := dnsservice.Parse(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, domain := range []string{"indent.example", "comment.example"} {
+				if _, ok := p.Select(domain); !ok {
+					t.Fatal(domain)
+				}
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, err := Build(dir, "", "")
+	if err != nil || !domestic(c, "indent.example") || !domestic(c, "comment.example") {
+		t.Fatal(err, c.Local.DomainSuffix)
 	}
 }
 

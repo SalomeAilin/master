@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"network-owned-engine/internal/dnsservice"
+	"network-owned-engine/internal/netbind"
 	"network-owned-engine/internal/policy"
 	"network-owned-engine/internal/runtimecheck"
 )
@@ -36,36 +37,16 @@ type Report struct {
 	State           string
 	Checks, Domains []Row
 }
-type Route struct {
-	Gateway, Interface string
-	Reject             bool
-}
+type Route = netbind.Route
 
-func (r Route) String() string { return r.Gateway + "/" + r.Interface }
-func (r Route) Matches(other Route) bool {
-	return !r.Reject && !other.Reject && r.Gateway != "" && r.Interface != "" && r.Gateway == other.Gateway && r.Interface == other.Interface
-}
 func ParseRoute(raw string) Route {
-	r := Route{}
-	for _, line := range strings.Split(raw, "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "gateway":
-			r.Gateway = strings.TrimSpace(value)
-		case "interface":
-			r.Interface = strings.TrimSpace(value)
-		case "flags":
-			r.Reject = slices.Contains(strings.Split(strings.Trim(value, "<> "), ","), "REJECT")
-		}
-	}
+	r, _ := netbind.ParseRoute(raw)
 	return r
 }
 
 type Collector struct {
 	Etc, Sbin, Launchd string
+	ReadBlocks         func() ([2]bool, error)
 	ObserverProgram    string
 	NativeDNSProgram   string
 	Run                func(context.Context, ...string) (string, error)
@@ -76,7 +57,7 @@ type Collector struct {
 }
 
 func New() *Collector {
-	return &Collector{Etc: "/usr/local/etc", Sbin: "/usr/local/sbin", Launchd: "/Library/LaunchDaemons", Now: time.Now,
+	return &Collector{ReadBlocks: netbind.FallbackBlocks, Etc: "/usr/local/etc", Sbin: "/usr/local/sbin", Launchd: "/Library/LaunchDaemons", Now: time.Now,
 		Run: func(ctx context.Context, args ...string) (string, error) {
 			ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			defer cancel()
@@ -234,11 +215,12 @@ func (c *Collector) Collect(ctx context.Context) Report {
 	defaultRoute := route("default")
 	foreign := route("1.1.1.1")
 	upper := route("208.67.222.222")
-	blocked := foreign.Reject && upper.Reject && foreign.Interface == "lo0" && upper.Interface == "lo0"
+	blocks, blockErr := c.ReadBlocks()
+	blocked := blockErr == nil && blocks == [2]bool{true, true} && foreign.Reject && upper.Reject && foreign.Interface == "lo0" && upper.Interface == "lo0" && foreign.Gateway == "127.0.0.1" && upper.Gateway == "127.0.0.1"
 	foreignDown := wifi.Gateway == "" || wifi.Interface != cfg.Foreign.Interface
 	fallback := foreignDown && blocked && defaultRoute.Matches(wired)
 	add("default-route", defaultRoute.String(), defaultRoute.Matches(wifi) || fallback)
-	add("foreign-route", foreign.String(), foreign.Matches(wifi) || fallback)
+	add("foreign-route", foreign.String(), blockErr == nil && blocks == [2]bool{} && foreign.Matches(wifi) && upper.Matches(wifi) || fallback)
 	domestic := route("223.5.5.5")
 	add("domestic-route", domestic.String(), wired.Interface == cfg.Domestic.Interface && domestic.Matches(wired))
 	dnsLabel := "homebrew.mxcl.dnsmasq"

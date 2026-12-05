@@ -3,9 +3,11 @@ package dnsservice
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -14,11 +16,12 @@ import (
 const maxConcurrent = 64
 
 type Server struct {
-	Resolver *Resolver
-	Logger   *QueryLogger
-	Allowed  []netip.Prefix
-	ctx      context.Context
-	busy     chan struct{}
+	Resolver  *Resolver
+	Logger    *QueryLogger
+	Allowed   []netip.Prefix
+	ctx       context.Context
+	busy      chan struct{}
+	logFailed atomic.Bool
 }
 
 func LocalNetworks() ([]netip.Prefix, error) {
@@ -107,7 +110,13 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 		m = responseFor(q, dns.RcodeServerFailure)
 	}
 	if s.Logger != nil {
-		s.Logger.Write(q, m, w.RemoteAddr().String(), cached, time.Since(started), err)
+		if logErr := s.Logger.Write(q, m, w.RemoteAddr().String(), cached, time.Since(started), err); logErr != nil {
+			if !s.logFailed.Swap(true) {
+				log.Printf("DNS query log write failed: %v", logErr)
+			}
+		} else {
+			s.logFailed.Store(false)
+		}
 	}
 	if _, udp := w.RemoteAddr().(*net.UDPAddr); udp {
 		size := 512

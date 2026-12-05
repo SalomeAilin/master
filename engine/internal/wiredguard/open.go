@@ -66,13 +66,20 @@ func reusableSession(s State, uid uint32, controller Identity, snap Snapshot) er
 	if controller.PID <= 0 || controller.Started <= 0 || controller.Path != Binary || controller.UID != 0 || controller.GID != 0 || controller.RealGID != 0 || controller.SavedGID != 0 {
 		return errors.New("wired session lock has no verified privileged controller")
 	}
+	if err := sessionMembers(s, snap); err != nil {
+		return err
+	}
+	_, _, err := Ownership(s, snap)
+	return err
+}
+
+func sessionMembers(s State, snap Snapshot) error {
 	for _, known := range []*Identity{s.App, s.Proxy, s.Launcher} {
 		if known == nil || !slices.ContainsFunc(snap.Processes, func(p Identity) bool { return SameProcess(p, *known) }) {
 			return errors.New("recorded wired application, proxy or GUI producer is no longer present")
 		}
 	}
-	_, _, err := Ownership(s, snap)
-	return err
+	return nil
 }
 
 // Socket observations can grow while reopening; stable launch identities and

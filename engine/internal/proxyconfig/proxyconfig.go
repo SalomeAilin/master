@@ -138,6 +138,7 @@ func loadPolicy(root string) (Local, []string, error) {
 		return local, nil, err
 	}
 	for _, line := range dnsmasqLines {
+		line = uncomment(line)
 		if !strings.HasPrefix(line, "server=/") {
 			continue
 		}

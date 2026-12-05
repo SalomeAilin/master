@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,13 +64,25 @@ func command(args ...string) (string, error) {
 	return runtimecheck.RunContext(context.Background(), 10*time.Second, args...)
 }
 
-func collect() (map[string]any, error) {
-	pids, err := command("/usr/bin/pgrep", "-f", "^/usr/local/libexec/network-domain-engine run( |$)")
-	fields := strings.Fields(pids)
-	if err != nil || len(fields) != 1 {
-		return nil, errors.New("expected exactly one production proxy engine")
+func productionPID(run func(...string) (string, error)) (string, error) {
+	out, err := run("/bin/launchctl", "print", runtimecheck.ProxyLabel)
+	if err != nil {
+		return "", err
 	}
-	pid := fields[0]
+	info := service.ParseLaunch(out)
+	args := info.Arguments
+	if info.State != "running" || info.PID <= 0 || info.Program != runtimecheck.Production.Binary || len(args) < 4 || args[0] != info.Program || args[1] != "run" || !slices.Equal(args[len(args)-2:], []string{"-c", runtimecheck.Production.Config}) {
+		return "", errors.New("production proxy job has no verified running engine")
+	}
+	return strconv.Itoa(info.PID), nil
+}
+
+func collect() (map[string]any, error) {
+	pid, err := productionPID(command)
+	if err != nil {
+		return nil, err
+	}
+	allCorrelated := true
 	report := map[string]any{"time": time.Now().Format(time.RFC3339), "engine_pid": pid}
 	var probes []map[string]any
 	for _, host := range []string{"www.douyin.com", "www.csdn.net", "github.com"} {
@@ -84,21 +97,23 @@ func collect() (map[string]any, error) {
 				break
 			}
 		}
+		if attempts[len(attempts)-1].Attribution != "unique" {
+			allCorrelated = false
+		}
 		probes = append(probes, map[string]any{"host": host, "attempts": attempts})
 	}
 	report["probes"] = probes
-	report["engine_log_correlated"] = readable(engineLog)
+	current, err := productionPID(command)
+	if err != nil {
+		return nil, err
+	}
+	if current != pid {
+		return nil, errors.New("production proxy restarted during sampling")
+	}
+	report["engine_log_correlated"] = allCorrelated
 	report["limitations"] = []string{"Short live sample, not a video playback test",
 		"Concurrent browser connections can make socket attribution ambiguous"}
 	return report, nil
-}
-
-func readable(path string) bool {
-	file, err := os.Open(path)
-	if err == nil {
-		file.Close()
-	}
-	return err == nil
 }
 
 // sockets lists the engine's established external TCP connections as
@@ -198,29 +213,38 @@ func probe(pid, host string) (probeResult, error) {
 	}
 	result := probeResult{Host: host, CertificateVerified: true, Status: strings.TrimSpace(response),
 		Seconds: float64(time.Since(started).Milliseconds()) / 1000, NewSockets: candidates}
-	if decisions, exact, ok := logDecisions(localPort); ok {
-		result.OutboundLog = decisions
-		candidates = slices.DeleteFunc(candidates, func(s string) bool { return !exact[s] })
-		result.NewSockets = candidates
-	}
-	result.Attribution = "ambiguous; do not treat candidates as exact attribution"
-	if len(candidates) == 1 {
-		result.Attribution = "unique"
-	}
+	decisions, exact := logDecisions(engineLog, localPort, net.JoinHostPort(host, "443"), started)
+	result.correlate(decisions, exact)
 	return result, nil
 }
 
-// logDecisions returns the route and connection events of the engine request
-// that came from localPort, when the private log is readable.
-func logDecisions(localPort int) ([]map[string]any, map[string]bool, bool) {
-	data, err := os.ReadFile(engineLog)
+func (r *probeResult) correlate(decisions []map[string]any, exact map[string]bool) {
+	r.OutboundLog = decisions
+	if len(exact) == 0 {
+		r.Attribution = "unverified; missing matching proxy connection log"
+		return
+	}
+	r.NewSockets = slices.DeleteFunc(r.NewSockets, func(s string) bool { return !exact[s] })
+	r.Attribution = "ambiguous; do not treat candidates as exact attribution"
+	if len(exact) == 1 && len(r.NewSockets) == 1 {
+		r.Attribution = "unique"
+	}
+}
+
+func logDecisions(path string, localPort int, target string, started time.Time) ([]map[string]any, map[string]bool) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, false
+		return nil, nil
 	}
 	var events []map[string]any
 	for _, line := range strings.Split(string(data), "\n") {
 		var event map[string]any
-		if json.Unmarshal([]byte(line), &event) == nil {
+		if json.Unmarshal([]byte(line), &event) != nil {
+			continue
+		}
+		stamp, _ := event["time"].(string)
+		when, err := time.Parse(time.RFC3339Nano, stamp)
+		if err == nil && !when.Before(started) {
 			events = append(events, event)
 		}
 	}
@@ -233,13 +257,26 @@ func logDecisions(localPort int) ([]map[string]any, map[string]bool, bool) {
 		}
 	}
 	if start < 0 {
-		return nil, map[string]bool{}, true
+		return nil, nil
 	}
-	id := events[start]["id"]
+	id, ok := events[start]["id"].(float64)
+	if !ok || id <= 0 {
+		return nil, nil
+	}
+	matchingRoute := false
 	var decisions []map[string]any
 	exact := map[string]bool{}
 	for _, event := range events[start+1:] {
+		if event["event"] == "started" {
+			return nil, nil
+		}
 		if event["id"] != id || (event["event"] != "route" && event["event"] != "connected") {
+			continue
+		}
+		if event["event"] == "route" {
+			matchingRoute = event["target"] == target
+		}
+		if !matchingRoute {
 			continue
 		}
 		decisions = append(decisions, event)
@@ -247,7 +284,7 @@ func logDecisions(localPort int) ([]map[string]any, map[string]bool, bool) {
 			exact[fmt.Sprint(event["source"])+"->"+fmt.Sprint(event["destination"])] = true
 		}
 	}
-	return decisions, exact, true
+	return decisions, exact
 }
 
 type bufferedConn struct {

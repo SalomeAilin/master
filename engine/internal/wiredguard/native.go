@@ -499,6 +499,19 @@ func (n *Native) LaunchProxy(ctx context.Context, s *State) (Identity, error) {
 	return zero, errors.New("temporary proxy did not become ready; barrier and private cache retained")
 }
 
+func (n *Native) CheckProxy(s State) error {
+	if s.BootID != "" {
+		id, _, err := bootIdentity()
+		if err != nil {
+			return err
+		}
+		if id != s.BootID {
+			return errors.New("wired session belongs to a different boot")
+		}
+	}
+	return proxyReady(fmt.Sprintf("127.0.0.1:%d", Port))
+}
+
 func proxyReady(address string) error {
 	connection, err := net.DialTimeout("tcp4", address, 200*time.Millisecond)
 	if err != nil {

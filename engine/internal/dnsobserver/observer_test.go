@@ -149,8 +149,8 @@ func router(t *testing.T, rec *recorder) *Router {
 		Command: rec.command, Log: NewLogger(filepath.Join(t.TempDir(), "agent.log")), Gateway: "192.168.1.1", Interface: "en0"}
 }
 
-const wired = "gateway: 192.168.1.1\ninterface: en0\n"
-const wifi = "gateway: 172.20.10.1\ninterface: en1\n"
+const wired = "gateway: 192.168.1.1\ninterface: en0\nflags: <UP,GATEWAY>\n"
+const wifi = "gateway: 172.20.10.1\ninterface: en1\nflags: <UP,GATEWAY>\n"
 
 func TestHostileDNSAndAliasDoNotTouchRoutes(t *testing.T) {
 	rec := &recorder{}
@@ -164,6 +164,49 @@ func TestHostileDNSAndAliasDoNotTouchRoutes(t *testing.T) {
 	}
 }
 
+func TestEthernetMatchesWholeFieldsAndUsableRoute(t *testing.T) {
+	for _, test := range []struct {
+		raw  string
+		code int
+		want bool
+	}{
+		{wired, 0, true}, {wired, 1, false},
+		{strings.Replace(wired, "en0", "en01", 1), 0, false},
+		{strings.Replace(wired, "192.168.1.1", "192.168.1.11", 1), 0, false},
+		{strings.Replace(wired, "UP,GATEWAY", "UP,GATEWAY,REJECT", 1), 0, false},
+		{"gateway: 192.168.1.1\ninterface: en0\n", 0, false},
+	} {
+		r := router(t, &recorder{})
+		r.Command = func(time.Duration, string, ...string) (string, string, int, error) {
+			return test.raw, "", test.code, nil
+		}
+		if got := r.ethernet("223.5.5.5"); got != test.want {
+			t.Fatalf("exit %d, route %q: got %t", test.code, test.raw, got)
+		}
+	}
+}
+func TestSuffixReloadWithPreservedModificationTime(t *testing.T) {
+	f, _, _, path := follower(t)
+	step(t, f)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := path + ".new"
+	if err := os.WriteFile(replacement, []byte("server=/news.example/223.5.5.5\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(replacement, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	step(t, f)
+	if !f.Correlator.Domestic("news.example") || f.Correlator.Domestic("douyin.com") {
+		t.Fatal(f.Correlator.Suffixes)
+	}
+}
 func TestEventSinkEnforcesPolicyBeforeRouteLookup(t *testing.T) {
 	for _, ip := range []string{"8.8.8.8", "127.0.0.1", "999.1.1.1"} {
 		rec := &recorder{}
@@ -266,7 +309,7 @@ func TestFollowerStartsAtEndAndHandlesRotationAndPartialLines(t *testing.T) {
 	f, bound, queryLog, config := follower(t)
 	suffixes, _ := LoadSuffixes(config)
 	info, _ := os.Stat(config)
-	f.Correlator.Suffixes, f.configTime = suffixes, info.ModTime()
+	f.Correlator.Suffixes, f.configInfo = suffixes, info
 	drain(f)
 	if len(*bound) != 0 {
 		t.Fatal("history before startup was replayed", *bound)
@@ -296,7 +339,7 @@ func TestFollowerCompactsAndReloadsConfiguration(t *testing.T) {
 	f.MaxBytes = 64
 	suffixes, _ := LoadSuffixes(config)
 	info, _ := os.Stat(config)
-	f.Correlator.Suffixes, f.configTime = suffixes, info.ModTime()
+	f.Correlator.Suffixes, f.configInfo = suffixes, info
 	drain(f)
 	if info, _ := os.Stat(queryLog); info.Size() != 0 {
 		t.Fatal("query log read past the limit was not compacted", info.Size())

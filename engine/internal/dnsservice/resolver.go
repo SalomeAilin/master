@@ -322,7 +322,11 @@ func (r *Resolver) Resolve(ctx context.Context, q *dns.Msg) (*dns.Msg, bool, err
 		r.mu.Unlock()
 		defer func() { r.mu.Lock(); delete(r.flights, key); close(pending.done); r.mu.Unlock() }()
 		m, err := r.forward(ctx, q)
-		pending.response, pending.err = m, err
+		pending.err = err
+		// Each caller owns its response. UDP formatting may truncate the leader's message.
+		if m != nil {
+			pending.response = m.Copy()
+		}
 		if err == nil {
 			r.cache.put(key, m, r.Config.CacheTTL, r.Now())
 		}

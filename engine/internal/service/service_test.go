@@ -1,22 +1,69 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"network-owned-engine/internal/dnsservice"
 	"network-owned-engine/internal/runtimecheck"
 )
+
+func TestWriteNewFailureIsRetryable(t *testing.T) {
+	const destEnv = "NETWORK_TEST_WRITE_NEW_DEST"
+	if path := os.Getenv(destEnv); path != "" {
+		// Limit only this child process so the real write fails after 32 bytes.
+		var original syscall.Rlimit
+		if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &original); err != nil {
+			t.Fatal(err)
+		}
+		limited := original
+		limited.Cur = 32
+		signal.Ignore(syscall.SIGXFSZ)
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited); err != nil {
+			t.Fatal(err)
+		}
+		err := WriteNew(path, bytes.Repeat([]byte("x"), 256))
+		if restore := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &original); restore != nil {
+			t.Fatal(restore)
+		}
+		if err == nil {
+			t.Fatal("short write published successfully")
+		}
+		return
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWriteNewFailureIsRetryable$")
+	cmd.Env = append(os.Environ(), destEnv+"="+path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child: %v %s", err, out)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatal("partial output or staging file retained", files, err)
+	}
+	if err := WriteNew(path, []byte("complete")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteNew(path, []byte("replacement")); !errors.Is(err, os.ErrExist) {
+		t.Fatal("overwrote existing output", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "complete" {
+		t.Fatal(string(data), err)
+	}
+}
 
 func testConfig(t *testing.T) Config {
 	t.Helper()

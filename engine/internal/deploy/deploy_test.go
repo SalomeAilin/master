@@ -3,7 +3,9 @@ package deploy
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -170,6 +172,76 @@ func TestSnapshotRefusesSymlinks(t *testing.T) {
 	}
 }
 
+func TestEnableRestoresTouchedProxiesOnCommandOrReadbackFailure(t *testing.T) {
+	t.Run("incomplete original settings", func(t *testing.T) {
+		dir := t.TempDir()
+		d := New(Paths{State: filepath.Join(dir, "snapshot")}, dir, io.Discard)
+		d.Dial = func(string, time.Duration) (io.Closer, error) { return closer{}, nil }
+		d.Run = func(args ...string) (string, error) {
+			if args[0] == "/usr/sbin/networksetup" && strings.HasPrefix(args[1], "-set") {
+				t.Fatal("changed a setting before capturing its original value")
+			}
+			return "Enabled: Yes\nPort: 3128\nAuthenticated Proxy Enabled: 0\n", nil
+		}
+		if err := d.Enable(); err == nil {
+			t.Fatal("accepted incomplete proxy snapshot")
+		}
+		if _, err := os.Stat(d.State); !os.IsNotExist(err) {
+			t.Fatal("published incomplete snapshot", err)
+		}
+	})
+	for _, fault := range []string{"address", "state", "silent"} {
+		t.Run(fault, func(t *testing.T) {
+			dir := t.TempDir()
+			d := New(Paths{State: filepath.Join(dir, "snapshot")}, dir, io.Discard)
+			d.Dial = func(string, time.Duration) (io.Closer, error) { return closer{}, nil }
+			type proxy struct{ server, port, enabled string }
+			settings := map[string]proxy{}
+			for _, name := range Services {
+				for _, kind := range Kinds {
+					settings[name+kind] = proxy{"old.example", "3128", "No"}
+				}
+			}
+			before := maps.Clone(settings)
+			triggered := false
+			d.Run = func(args ...string) (string, error) {
+				if args[0] != "/usr/sbin/networksetup" {
+					return "", nil
+				}
+				op, name := args[1], args[2]
+				if kind, ok := strings.CutPrefix(op, "-get"); ok {
+					v := settings[name+kind]
+					return fmt.Sprintf("Enabled: %s\nServer: %s\nPort: %s\nAuthenticated Proxy Enabled: 0\n", v.enabled, v.server, v.port), nil
+				}
+				kind, state := strings.CutSuffix(strings.TrimPrefix(op, "-set"), "state")
+				key := name + kind
+				v := settings[key]
+				if state {
+					v.enabled = map[string]string{"on": "Yes", "off": "No"}[args[3]]
+				} else {
+					v.server, v.port = args[3], args[4]
+				}
+				if !triggered && name == Services[1] && kind == Kinds[1] && (fault == "address" && !state || fault != "address" && state) {
+					triggered = true
+					if fault == "silent" {
+						return "", nil
+					}
+					settings[key] = v
+					return "", errors.New("injected setting failure")
+				}
+				settings[key] = v
+				return "", nil
+			}
+			if err := d.Enable(); err == nil || !triggered || !maps.Equal(before, settings) {
+				t.Fatal(err, triggered, settings)
+			}
+			if _, err := os.Stat(d.State); err != nil {
+				t.Fatal("rollback snapshot unavailable", err)
+			}
+		})
+	}
+}
+
 func TestEnableSavesSettingsOnceAndRollbackRestoresThem(t *testing.T) {
 	root := t.TempDir()
 	d := New(Paths{State: filepath.Join(root, "previous.json")}, root, io.Discard)
@@ -177,6 +249,9 @@ func TestEnableSavesSettingsOnceAndRollbackRestoresThem(t *testing.T) {
 	var sets [][]string
 	d.Run = func(args ...string) (string, error) {
 		if args[0] == "/usr/sbin/networksetup" && strings.HasPrefix(args[1], "-get") {
+			if len(sets) >= 8 {
+				return "Enabled: Yes\nServer: 127.0.0.1\nPort: 17890\nAuthenticated Proxy Enabled: 0\n", nil
+			}
 			if args[2] == "Wi-Fi" {
 				return "Enabled: Yes\nServer: 10.0.0.2\nPort: 3128\nAuthenticated Proxy Enabled: 0\n", nil
 			}

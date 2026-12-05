@@ -21,6 +21,7 @@ type QueryLogger struct {
 	mu             sync.Mutex
 	sequence       atomic.Uint64
 	droppedBatches uint64
+	writeFailures  uint64
 }
 
 // AnswerAddresses follows only this query's answer CNAME chain. Authority and
@@ -98,44 +99,56 @@ func (l *QueryLogger) Write(q, m *dns.Msg, client string, cached bool, elapsed t
 	if elapsed >= slowAnswer {
 		fmt.Fprintf(&batch, "%selapsed %dms\n", prefix, elapsed.Milliseconds())
 	}
-	if batch.Len() > 8192 {
-		return nil
-	}
+	// AnswerAddresses bounds the number of records. Keep the complete batch so
+	// the observer can bind every eligible address, including for long names.
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	written, err := l.appendBatch(batch.String())
+	if err != nil {
+		l.writeFailures++
+	} else if written {
+		l.droppedBatches = 0
+		l.writeFailures = 0
+	}
+	return err
+}
+
+func (l *QueryLogger) appendBatch(text string) (written bool, resultErr error) {
 	f, _, err := l.open()
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); resultErr == nil {
+			resultErr = err
+		}
+	}()
 	// The observer holds this same lock only while verifying EOF and resetting
 	// its file cursor. A batch cannot be erased between that check and truncate.
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return err
+		return false, err
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		return false, err
 	}
-	text := batch.String()
 	if l.droppedBatches > 0 {
 		text = fmt.Sprintf("%s network-dns[%d]: log_gap reason=capacity dropped_batches=%d\n", time.Now().UTC().Format(time.RFC3339Nano), os.Getpid(), l.droppedBatches) + text
 	}
-	// Keep the hard cap if the observer falls behind. Report capacity omissions
-	// in the first successful batch after space becomes available.
+	if l.writeFailures > 0 {
+		// A failed write can leave an incomplete line before both summaries.
+		text = fmt.Sprintf("\n%s network-dns[%d]: log_gap reason=write_error dropped_batches=%d\n", time.Now().UTC().Format(time.RFC3339Nano), os.Getpid(), l.writeFailures) + text
+	}
 	if info.Size()+int64(len(text)) > QueryLogLimit {
 		l.droppedBatches++
-		return nil
+		return false, nil
 	}
 	n, err := f.WriteString(text)
 	if err == nil && n != len(text) {
 		err = io.ErrShortWrite
 	}
-	if err == nil {
-		l.droppedBatches = 0
-	}
-	return err
+	return err == nil, err
 }
 
 func (l *QueryLogger) Check() error {

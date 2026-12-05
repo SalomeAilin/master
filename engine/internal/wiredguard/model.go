@@ -246,6 +246,7 @@ type System interface {
 	Enable(context.Context) (string, error)
 	Load(context.Context, State) (string, error)
 	Verify(context.Context, State) error
+	CheckProxy(State) error
 	ReleaseBarrier(context.Context, State) (bool, error)
 	LaunchProxy(context.Context, *State) (Identity, error)
 	LaunchApp(context.Context, *State) (Identity, error)
@@ -436,14 +437,22 @@ func (c Controller) Recover(ctx context.Context, s *State) error {
 	if err != nil {
 		return c.hold(s, err)
 	}
-	if s.Proxy != nil {
-		for _, p := range snap.Processes {
-			if SameProcess(p, *s.Proxy) {
-				return nil
-			}
-		}
+	if s.Phase != "held" && s.Phase != "active" || s.Token == "" || s.LaunchPending {
+		return c.hold(s, errors.New("incomplete wired session; inspect before releasing"))
 	}
-	return c.hold(s, errors.New("proxy absent; barrier retained, close the controlled app and release before a new start"))
+	if err := sessionMembers(*s, snap); err != nil {
+		return c.hold(s, err)
+	}
+	if err := c.System.CheckProxy(*s); err != nil {
+		return c.hold(s, err)
+	}
+	next := *s
+	next.Phase, next.LastError = "active", ""
+	if err := c.System.Save(next); err != nil {
+		return c.hold(s, err)
+	}
+	*s = next
+	return nil
 }
 
 func (c Controller) Release(ctx context.Context, s *State) error {

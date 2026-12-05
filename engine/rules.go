@@ -137,7 +137,14 @@ func parseRuleData(data []byte, kind string) (*matcher, error) {
 	if len(merged.Domain)+len(merged.Suffix)+len(merged.Keyword)+len(merged.Regex)+len(merged.CIDR) == 0 {
 		return nil, errors.New("empty rule update rejected")
 	}
-	return compileRules(merged)
+	set, err := compileRules(merged)
+	if err != nil {
+		return nil, err
+	}
+	if kind == "china" && len(set.networks) == 0 {
+		return nil, errors.New("China address update contains no usable IPv4 prefixes")
+	}
+	return set, nil
 }
 
 type ruleStore struct {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,7 +137,11 @@ func (e *engine) http(w http.ResponseWriter, request *http.Request) {
 		http.Error(w, "destination unavailable", http.StatusBadGateway)
 		return
 	}
-	request = request.Clone(context.WithValue(request.Context(), planKey{}, p))
+	e.logRoute(id, p)
+	// A pooled transport can assign this request a connection dialed for another request.
+	trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { e.logConnected(id, p, info.Conn, info.Reused) }}
+	ctx := httptrace.WithClientTrace(request.Context(), trace)
+	request = request.Clone(context.WithValue(ctx, planKey{}, p))
 	request.RequestURI = ""
 	request.Host = request.URL.Host
 	request.URL.Host = net.JoinHostPort(p.host, p.port)
@@ -189,7 +194,11 @@ func (e *engine) http(w http.ResponseWriter, request *http.Request) {
 		w.Header()[key] = values
 	}
 	w.WriteHeader(response.StatusCode)
-	io.Copy(w, response.Body)
+	if _, err := io.Copy(w, response.Body); err != nil {
+		e.failure(id, err)
+		// Headers are committed. Aborting preserves the incomplete body on the client connection.
+		panic(http.ErrAbortHandler)
+	}
 }
 
 func headerToken(headers http.Header, name, token string) bool {
