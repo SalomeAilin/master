@@ -76,6 +76,58 @@ func TestFollowerKeepsQueryIdentityAcrossOwnReclaim(t *testing.T) {
 	}
 }
 
+func TestFollowerSkipsOversizedRecordThroughNewline(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	step(t, f)
+	f.MaxBytes = 128
+	start := f.position
+	prefix := strings.Repeat("x", 2*maxPartialLine+1)
+	appendLine(t, path, prefix)
+	for f.position-start < int64(len(prefix)) {
+		before := f.position
+		step(t, f)
+		if read := f.position - before; read <= 0 || read > int64(f.reader.Size()) || len(f.partial) > maxPartialLine {
+			t.Fatalf("oversized record read in %d bytes, retained %d", read, len(f.partial))
+		}
+	}
+	step(t, f)
+	if f.lineBytes != int64(len(prefix)) || len(f.partial) != 0 || f.position <= start {
+		t.Fatalf("unterminated legacy record: counted %d, retained %d, position %d", f.lineBytes, len(f.partial), f.position)
+	}
+	const tail = "network-dns[7]: 2 c reply stale.cn is 223.5.5.5"
+	appendLine(t, path, tail+"\nnetwork-dns[7]: 3 c reply fresh.cn is 119.29.29.29\n")
+	for range 3 {
+		step(t, f)
+	}
+	if !reflect.DeepEqual(*bound, []binding{{"fresh.cn", "119.29.29.29"}}) || f.lineBytes != 0 {
+		t.Fatal("did not resume at the next record", *bound, f.lineBytes)
+	}
+	log, err := os.ReadFile(f.Log.path)
+	if err != nil || !strings.Contains(string(log), fmt.Sprintf("skipped oversized record bytes=%d", len(prefix)+len(tail))) {
+		t.Fatal("missing length of skipped record", err, string(log))
+	}
+}
+
+func TestNativeFollowerReclaimsAnOversizedFragmentAtEOF(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	step(t, f)
+	f.NativeWriter = true
+	f.MaxBytes = 128
+	const size = maxPartialLine + 1
+	appendLine(t, path, strings.Repeat("x", size))
+	for range size/f.reader.Size() + 2 {
+		step(t, f)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Size() != 0 || f.lineBytes != 0 || len(*bound) != 0 {
+		t.Fatal("could not reclaim native fragment", info, f.lineBytes, *bound, err)
+	}
+	log, err := os.ReadFile(f.Log.path)
+	if err != nil || !strings.Contains(string(log), fmt.Sprintf("discarded incomplete native record bytes=%d", size)) {
+		t.Fatal("missing count of discarded bytes", err, string(log))
+	}
+}
+
 func TestFollowerExternalTruncateDropsOldPartialAndIdentity(t *testing.T) {
 	f, bound, path, _ := follower(t)
 	step(t, f)

@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -34,6 +33,7 @@ type Follower struct {
 	inode      uint64
 	position   int64
 	partial    []byte
+	lineBytes  int64
 }
 
 // Run returns only on context cancellation or when the configuration cannot
@@ -87,28 +87,27 @@ func (f *Follower) Step() (time.Duration, error) {
 			return 0, err
 		}
 	}
-	chunk, err := f.reader.ReadString('\n')
+	chunk, err := f.reader.ReadSlice('\n')
 	f.position += int64(len(chunk))
-	if err != nil && err != io.EOF {
+	if err != nil && err != io.EOF && err != bufio.ErrBufferFull {
 		f.closeLog()
 		return 0, err
 	}
-	if strings.HasSuffix(chunk, "\n") {
-		line := string(f.partial) + chunk
-		f.partial = nil
-		f.Correlator.ProcessLine(line)
+	if len(chunk) != 0 {
+		complete := err == nil
+		if complete {
+			chunk = chunk[:len(chunk)-1]
+		}
+		f.consume(chunk, complete)
 		return 0, nil
-	}
-	if f.partial = append(f.partial, chunk...); len(f.partial) > maxPartialLine {
-		f.partial = nil // never let an unterminated writer grow memory
 	}
 	limit := f.MaxBytes
 	if limit <= 0 {
 		limit = MaxQueryLogBytes
 	}
 	highWater := limit - limit/4
-	if chunk == "" && f.position >= highWater && (len(f.partial) == 0 || f.NativeWriter) {
-		partial := len(f.partial)
+	if f.position >= highWater && (f.lineBytes == 0 || f.NativeWriter) {
+		partial := f.lineBytes
 		reclaimed, err := f.reclaim()
 		if err != nil {
 			return 0, err
@@ -122,6 +121,26 @@ func (f *Follower) Step() (time.Duration, error) {
 		}
 	}
 	return 50 * time.Millisecond, nil
+}
+
+// Count an oversized record through its newline without retaining it. A
+// fragment from its tail must never be interpreted as a separate DNS reply.
+func (f *Follower) consume(chunk []byte, complete bool) {
+	f.lineBytes += int64(len(chunk))
+	if f.lineBytes > maxPartialLine {
+		f.partial = nil
+	} else if !complete || len(f.partial) != 0 {
+		f.partial = append(f.partial, chunk...)
+		chunk = f.partial
+	}
+	if complete {
+		if f.lineBytes > maxPartialLine {
+			f.Log.Error("query log skipped oversized record bytes=%d", f.lineBytes)
+		} else {
+			f.Correlator.ProcessLine(string(chunk))
+		}
+		f.partial, f.lineBytes = nil, 0
+	}
 }
 
 // Recheck the opened file under the writer's lock. An append since EOF must be
@@ -154,7 +173,7 @@ func (f *Follower) reclaim() (int64, error) {
 	}
 	if !opened.Mode().IsRegular() || opened.Sys().(*syscall.Stat_t).Nlink != 1 ||
 		!os.SameFile(opened, read) || !os.SameFile(opened, current) ||
-		opened.Size() != f.position || f.reader.Buffered() != 0 || (len(f.partial) != 0 && !f.NativeWriter) {
+		opened.Size() != f.position || f.reader.Buffered() != 0 || (f.lineBytes != 0 && !f.NativeWriter) {
 		return 0, nil
 	}
 	if err := writer.Truncate(0); err != nil {
@@ -164,7 +183,7 @@ func (f *Follower) reclaim() (int64, error) {
 	f.position = 0
 	// A native writer holds this lock for the whole newline-terminated batch.
 	// A fragment at verified EOF cannot still be in flight.
-	f.partial = nil
+	f.partial, f.lineBytes = nil, 0
 	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
 		f.closeLog()
 		return 0, err
@@ -197,5 +216,5 @@ func (f *Follower) closeLog() {
 	if f.file != nil {
 		f.file.Close()
 	}
-	f.file, f.reader, f.inode, f.position, f.partial = nil, nil, 0, 0, nil
+	f.file, f.reader, f.inode, f.position, f.partial, f.lineBytes = nil, nil, 0, 0, nil, 0
 }

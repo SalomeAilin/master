@@ -3,13 +3,11 @@
 package policy
 
 import (
-	"cmp"
 	"encoding/binary"
 	"errors"
 	"net/netip"
 	"os"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,10 +48,10 @@ type fileSignature struct {
 // Policy caches the merged ranges of its files and reloads them whenever a
 // file's identity, timestamps or size change. It is safe for concurrent use.
 type Policy struct {
-	files        []string
-	mu           sync.Mutex
-	signature    []fileSignature
-	starts, ends []uint32
+	files     []string
+	mu        sync.Mutex
+	signature []fileSignature
+	ranges    IPv4Ranges
 }
 
 func New(files ...string) *Policy {
@@ -71,19 +69,17 @@ func (p *Policy) Allowed(ip string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.refresh(); err != nil {
-		p.signature, p.starts, p.ends = nil, nil, nil
+		p.signature, p.ranges = nil, nil
 		return false
 	}
-	value := toUint32(address)
-	index := sort.Search(len(p.starts), func(i int) bool { return p.starts[i] > value }) - 1
-	return index >= 0 && value <= p.ends[index]
+	return p.ranges.Contains(address)
 }
 
 // Ranges returns the number of merged ranges currently loaded, for tests.
 func (p *Policy) Ranges() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.starts)
+	return len(p.ranges)
 }
 
 func (p *Policy) refresh() error {
@@ -99,7 +95,7 @@ func (p *Policy) refresh() error {
 	if p.signature != nil && slices.Equal(signature, p.signature) {
 		return nil
 	}
-	var ranges [][2]uint32
+	var ranges IPv4Ranges
 	for _, path := range p.files {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -121,19 +117,7 @@ func (p *Policy) refresh() error {
 			ranges = append(ranges, [2]uint32{first, last})
 		}
 	}
-	slices.SortFunc(ranges, func(a, b [2]uint32) int {
-		return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]))
-	})
-	// Merge only overlapping or adjacent ranges; gaps remain unauthorized.
-	var starts, ends []uint32
-	for _, r := range ranges {
-		if n := len(ends); n > 0 && uint64(r[0]) <= uint64(ends[n-1])+1 {
-			ends[n-1] = max(ends[n-1], r[1])
-			continue
-		}
-		starts, ends = append(starts, r[0]), append(ends, r[1])
-	}
-	p.signature, p.starts, p.ends = signature, starts, ends
+	p.signature, p.ranges = signature, ranges.Merge()
 	return nil
 }
 

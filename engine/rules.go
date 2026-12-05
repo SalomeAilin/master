@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"network-owned-engine/internal/policy"
 )
 
 const maxRuleBytes = 16 << 20
@@ -23,11 +25,11 @@ type matcher struct {
 	suffix   map[string]bool
 	keywords []string
 	patterns []*regexp.Regexp
-	networks map[int]map[netip.Prefix]bool
+	networks policy.IPv4Ranges
 }
 
 func compileRules(rules DomainRules) (*matcher, error) {
-	m := &matcher{exact: map[string]bool{}, suffix: map[string]bool{}, networks: map[int]map[netip.Prefix]bool{}}
+	m := &matcher{exact: map[string]bool{}, suffix: map[string]bool{}}
 	for _, item := range []struct {
 		values []string
 		target map[string]bool
@@ -58,15 +60,9 @@ func compileRules(rules DomainRules) (*matcher, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !prefix.Addr().Is4() {
-			continue
-		}
-		prefix = prefix.Masked()
-		if m.networks[prefix.Bits()] == nil {
-			m.networks[prefix.Bits()] = map[netip.Prefix]bool{}
-		}
-		m.networks[prefix.Bits()][prefix] = true
+		m.networks.AddPrefix(prefix)
 	}
+	m.networks = m.networks.Merge()
 	return m, nil
 }
 
@@ -98,12 +94,7 @@ func (m *matcher) domain(host string) bool {
 }
 
 func (m *matcher) ip(ip netip.Addr) bool {
-	for bits, networks := range m.networks {
-		if networks[netip.PrefixFrom(ip, bits).Masked()] {
-			return true
-		}
-	}
-	return false
+	return m.networks.Contains(ip)
 }
 
 func parseRuleData(data []byte, kind string) (*matcher, error) {
@@ -121,12 +112,16 @@ func parseRuleData(data []byte, kind string) (*matcher, error) {
 		return nil, errors.New("invalid rule document")
 	}
 	var merged DomainRules
-	for _, rule := range document.Rules {
+	for i, rule := range document.Rules {
 		if kind == "china" && len(rule.Domain)+len(rule.Suffix)+len(rule.Keyword)+len(rule.Regex) > 0 {
 			return nil, errors.New("domain data in China address set")
 		}
 		if kind != "china" && len(rule.CIDR) > 0 {
 			return nil, errors.New("address data in domain set")
+		}
+		if i == 0 {
+			merged = rule
+			continue
 		}
 		merged.Domain = append(merged.Domain, rule.Domain...)
 		merged.Suffix = append(merged.Suffix, rule.Suffix...)

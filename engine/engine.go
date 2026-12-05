@@ -47,6 +47,8 @@ func newEngine(c Config, logger *eventLog) (*engine, error) {
 	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("rule cache must be a private directory")
 	}
+	// Connections only use the compiled rules. Release the decoded input lists.
+	c.Protected, c.Local, c.ChinaCIDR = DomainRules{}, DomainRules{}, nil
 	e := &engine{config: c, rules: rules, log: logger, nodes: newNodeSelector(), connections: map[*trackedConn]bool{}, transports: map[string]*http.Transport{}}
 	e.dial = e.nodes.connect
 	e.dnsDomestic = newResolver(c.Domestic)

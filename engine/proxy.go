@@ -95,7 +95,9 @@ func (e *engine) serve(ctx context.Context, listener net.Listener) error {
 		go func() {
 			defer workers.Done()
 			tracked.SetReadDeadline(time.Now().Add(10 * time.Second))
-			reader := bufio.NewReaderSize(tracked, 8192)
+			// Only the first byte selects the protocol. Large tunnel reads pass
+			// directly through this reader once its prefetched bytes are consumed.
+			reader := bufio.NewReaderSize(tracked, 256)
 			first, err := reader.Peek(1)
 			if err != nil {
 				tracked.Close()
@@ -273,7 +275,7 @@ func relayWithLimits(client net.Conn, reader io.Reader, upstream io.ReadWriteClo
 	defer closeBoth()
 	ended := make(chan bool, 2)
 	pump := func(destination io.Writer, source io.Reader) {
-		_, err := io.Copy(destination, &activityReader{Reader: source, moved: moved})
+		err := moved.copyTo(destination, source)
 		if half, ok := destination.(interface{ CloseWrite() error }); ok && err == nil && half.CloseWrite() == nil {
 			ended <- true
 			return
@@ -321,17 +323,33 @@ type activity struct {
 
 func (a *activity) elapsed() time.Duration { return time.Since(a.start) }
 
-type activityReader struct {
-	io.Reader
-	moved *activity
-}
-
-func (r *activityReader) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	if n > 0 {
-		r.moved.last.Store(int64(r.moved.elapsed()))
+// Each direction starts small. Streams that fill the buffer switch to the
+// usual 32 KiB copy size, independently of traffic in the other direction.
+func (a *activity) copyTo(dst io.Writer, src io.Reader) error {
+	const streamBuffer = 32 << 10
+	buf := make([]byte, 4<<10)
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			a.last.Store(int64(a.elapsed()))
+			written, err := dst.Write(buf[:n])
+			if err != nil {
+				return err
+			}
+			if written != n {
+				return io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+		if n == len(buf) && n < streamBuffer {
+			buf = make([]byte, streamBuffer)
+		}
 	}
-	return n, err
 }
 
 func (e *engine) socks(ctx context.Context, client net.Conn) {
@@ -451,7 +469,7 @@ func startEngineListener(ctx context.Context, c Config, log *eventLog, listener 
 	defer cancel()
 	for _, source := range c.Sources {
 		updates.Add(1)
-		go func() { defer updates.Done(); e.rules.updater(ctx, source, c.Foreign, e.foreign, log) }()
+		go func() { defer updates.Done(); e.rules.updater(ctx, source, e.config.Foreign, e.foreign, log) }()
 	}
 	err = e.serve(ctx, listener)
 	if err != nil && !errors.Is(err, net.ErrClosed) {

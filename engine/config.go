@@ -184,13 +184,15 @@ func (c *Config) validate() error {
 
 func normalizeHost(host string) (string, error) {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Unmap().String(), nil
+	if strings.Contains(host, ":") || (len(host) > 0 && host[0] >= '0' && host[0] <= '9') {
+		if ip, err := netip.ParseAddr(host); err == nil {
+			return ip.Unmap().String(), nil
+		}
 	}
 	if len(host) == 0 || len(host) > 253 {
 		return "", errors.New("invalid hostname length")
 	}
-	for _, label := range strings.Split(host, ".") {
+	for label := range strings.SplitSeq(host, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return "", errors.New("invalid hostname label")
 		}

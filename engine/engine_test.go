@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -356,6 +357,35 @@ func TestStrictConfig(t *testing.T) {
 	var decoded Config
 	if decodeJSON([]byte(`{"version":1,"ignored":true}`), &decoded) == nil || decodeJSON([]byte(`{} {}`), &decoded) == nil {
 		t.Fatal("unrecognized JSON accepted")
+	}
+}
+
+func TestRulesAcrossGroupsKeepMembershipAndValidation(t *testing.T) {
+	document := []byte(`{"version":2,"rules":[{"domain":["EXACT.Test."]},{"domain_suffix":["123.test"],"domain_keyword":["needle"]}]}`)
+	m, err := parseRuleData(document, "domestic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{"exact.test", "a.123.test", "needle.test"} {
+		if !m.domain(host) {
+			t.Fatal("missing rule", host)
+		}
+	}
+	if m.domain("sub.exact.test") || m.domain("a123.test") {
+		t.Fatal("matched outside domain boundary")
+	}
+	for _, invalid := range []string{
+		`{"version":2,"rules":[{"ip_cidr":["1.0.0.0/24"]},{"domain":["ok.test"]}]}`,
+		`{"version":2,"rules":[{"domain":["ok.test"]},{"ip_cidr":["1.0.0.0/24"]}]}`,
+	} {
+		if _, err := parseRuleData([]byte(invalid), "domestic"); err == nil {
+			t.Fatal("accepted an address in a domain update")
+		}
+	}
+	for host, want := range map[string]string{"MiXeD.Test.": "mixed.test", "123.TESt": "123.test", "1.2.3.4": "1.2.3.4", "FE80::1": "fe80::1", "::ffff:1.2.3.4": "1.2.3.4"} {
+		if got, err := normalizeHost(host); err != nil || got != want {
+			t.Errorf("normalizeHost(%q) = %q, %v; want %q", host, got, err, want)
+		}
 	}
 }
 
@@ -786,6 +816,54 @@ func tcpPair(t *testing.T) (net.Conn, net.Conn) {
 	}
 	t.Cleanup(func() { dialed.Close(); peer.Close() })
 	return dialed, peer
+}
+
+type testReadFunc func([]byte) (int, error)
+
+func (f testReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+type testWriteFunc func([]byte) (int, error)
+
+func (f testWriteFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestRelayBufferGrowsOnlyAfterAFullRead(t *testing.T) {
+	for _, terminal := range []error{io.EOF, io.ErrUnexpectedEOF} {
+		payload := bytes.Repeat([]byte("abcdef"), 1600)
+		var received bytes.Buffer
+		var sizes []int
+		offset := 0
+		src := testReadFunc(func(p []byte) (int, error) {
+			sizes = append(sizes, len(p))
+			if len(sizes) == 1 {
+				p = p[:23]
+			}
+			n := copy(p, payload[offset:])
+			offset += n
+			if offset == len(payload) {
+				return n, terminal
+			}
+			return n, nil
+		})
+		moved := &activity{start: time.Now()}
+		err := moved.copyTo(&received, src)
+		wantErr := terminal
+		if terminal == io.EOF {
+			wantErr = nil
+		}
+		if err != wantErr || !bytes.Equal(received.Bytes(), payload) || !slices.Equal(sizes, []int{4096, 4096, 32768}) {
+			t.Fatalf("terminal=%v: got %v, %d bytes, buffer sizes %v", terminal, err, received.Len(), sizes)
+		}
+	}
+	for _, failure := range []error{nil, io.ErrClosedPipe} {
+		dst := testWriteFunc(func(p []byte) (int, error) { return len(p) - 1, failure })
+		want := failure
+		if want == nil {
+			want = io.ErrShortWrite
+		}
+		if err := (&activity{start: time.Now()}).copyTo(dst, strings.NewReader("abc")); err != want {
+			t.Fatalf("write error = %v, want %v", err, want)
+		}
+	}
 }
 
 func TestRelayQuietDirectionDoesNotEndActiveTransfer(t *testing.T) {
