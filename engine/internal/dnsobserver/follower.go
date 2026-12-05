@@ -23,6 +23,7 @@ const (
 type Follower struct {
 	LogPath, ConfigPath string
 	MaxBytes            int64
+	NativeWriter        bool
 	Correlator          *Correlator
 	Log                 *Logger
 	Sleep               func(time.Duration)
@@ -106,12 +107,16 @@ func (f *Follower) Step() (time.Duration, error) {
 		limit = MaxQueryLogBytes
 	}
 	highWater := limit - limit/4
-	if chunk == "" && len(f.partial) == 0 && f.position >= highWater {
+	if chunk == "" && f.position >= highWater && (len(f.partial) == 0 || f.NativeWriter) {
+		partial := len(f.partial)
 		reclaimed, err := f.reclaim()
 		if err != nil {
 			return 0, err
 		}
 		if reclaimed > 0 {
+			if partial != 0 {
+				f.Log.Error("query log discarded incomplete native record bytes=%d", partial)
+			}
 			f.Log.Info("query log reclaimed bytes=%d high_water_bytes=%d limit_bytes=%d", reclaimed, highWater, limit)
 			return 0, nil
 		}
@@ -149,7 +154,7 @@ func (f *Follower) reclaim() (int64, error) {
 	}
 	if !opened.Mode().IsRegular() || opened.Sys().(*syscall.Stat_t).Nlink != 1 ||
 		!os.SameFile(opened, read) || !os.SameFile(opened, current) ||
-		opened.Size() != f.position || f.reader.Buffered() != 0 || len(f.partial) != 0 {
+		opened.Size() != f.position || f.reader.Buffered() != 0 || (len(f.partial) != 0 && !f.NativeWriter) {
 		return 0, nil
 	}
 	if err := writer.Truncate(0); err != nil {
@@ -157,6 +162,9 @@ func (f *Follower) reclaim() (int64, error) {
 	}
 	reclaimed := f.position
 	f.position = 0
+	// A native writer holds this lock for the whole newline-terminated batch.
+	// A fragment at verified EOF cannot still be in flight.
+	f.partial = nil
 	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
 		f.closeLog()
 		return 0, err

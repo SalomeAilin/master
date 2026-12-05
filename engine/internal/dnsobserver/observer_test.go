@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"network-owned-engine/internal/netbind"
 	"network-owned-engine/internal/policy"
 )
 
@@ -180,7 +181,8 @@ func TestEthernetMatchesWholeFieldsAndUsableRoute(t *testing.T) {
 		r.Command = func(time.Duration, string, ...string) (string, string, int, error) {
 			return test.raw, "", test.code, nil
 		}
-		if got := r.ethernet("223.5.5.5"); got != test.want {
+		route, err := netbind.LookupRoute(r.run, "223.5.5.5")
+		if got := err == nil && route.Matches(netbind.Route{Gateway: r.Gateway, Interface: r.Interface}); got != test.want {
 			t.Fatalf("exit %d, route %q: got %t", test.code, test.raw, got)
 		}
 	}
@@ -250,7 +252,7 @@ func TestBindLogsFailedRouteChange(t *testing.T) {
 	r.Bind("good.cn", "223.5.5.5")
 	r.Log.Close()
 	data, _ := os.ReadFile(r.Log.path)
-	if !strings.Contains(string(data), " ERROR route bind failed domain=good.cn ip=223.5.5.5 exit=0 error=") {
+	if !strings.Contains(string(data), " ERROR route bind failed domain=good.cn ip=223.5.5.5 error=") {
 		t.Fatalf("%q", data)
 	}
 }
@@ -369,5 +371,33 @@ func TestRunFailsWhenConfigurationIsMissingAtStartup(t *testing.T) {
 	os.Remove(config)
 	if err := f.Run(context.Background()); err == nil {
 		t.Fatal("missing configuration accepted at startup")
+	}
+}
+
+func TestEventRouteReadFailureSkipsMutation(t *testing.T) {
+	for _, failure := range []string{"timeout", "incomplete", "exit error"} {
+		t.Run(failure, func(t *testing.T) {
+			r := router(t, &recorder{})
+			defer r.Log.Close()
+			calls := 0
+			r.Command = func(_ time.Duration, _ string, args ...string) (string, string, int, error) {
+				calls++
+				if len(args) != 3 || args[1] != "get" {
+					t.Fatalf("changed a route after %s: %v", failure, args)
+				}
+				switch failure {
+				case "timeout":
+					return "", "", -1, context.DeadlineExceeded
+				case "incomplete":
+					return "interface: en0\n", "", 0, nil
+				default:
+					return "", "permission denied", 1, nil
+				}
+			}
+			r.Bind("video.example", "223.5.5.5")
+			if calls != 1 {
+				t.Fatal(calls)
+			}
+		})
 	}
 }

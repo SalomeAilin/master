@@ -264,3 +264,90 @@ func TestNativeWriterAndFollowerKeepQueriesAcrossRepeatedReclaims(t *testing.T) 
 		t.Fatalf("test did not exercise repeated reclaim: %q %v", data, err)
 	}
 }
+
+func TestNativeLogRecoversFromPartialTailAtCapacity(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.NativeWriter = true
+	f.MaxBytes = dnsservice.QueryLogLimit
+	const tail = "network-dns[7]: 2 client reply stale.cn is 223.5.5.5"
+	if err := os.Truncate(path, f.MaxBytes-int64(len(tail))-4); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.openAtEnd(); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(t, path, tail)
+	step(t, f)
+	logger := dnsservice.QueryLogger{Path: path}
+	q := new(dns.Msg)
+	q.SetQuestion("video.douyin.com.", dns.TypeA)
+	msg := new(dns.Msg)
+	msg.SetReply(q)
+	rr, err := dns.NewRR("video.douyin.com. 60 IN A 223.5.5.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg.Answer = []dns.RR{rr}
+	write := func() {
+		t.Helper()
+		if err := logger.Write(q, msg, "client", false, time.Millisecond, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	step(t, f)
+	st, err := os.Stat(path)
+	if err != nil || st.Size() != 0 || len(f.partial) != 0 || len(*bound) != 0 {
+		t.Fatal("abandoned fragment not safely reclaimed", st, err, *bound)
+	}
+	write()
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "log_gap reason=capacity dropped_batches=1") {
+		t.Fatal(string(data), err)
+	}
+	for range 4 {
+		step(t, f)
+	}
+	if !reflect.DeepEqual(*bound, []binding{{"video.douyin.com", "223.5.5.5"}}) {
+		t.Fatal(*bound)
+	}
+}
+
+func TestNativeLogRetainsPartialWhileWriterHoldsLock(t *testing.T) {
+	f, bound, path, _ := follower(t)
+	step(t, f)
+	f.NativeWriter = true
+	f.MaxBytes = 64
+	writer, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteString("network-dns[7]: 2 c reply video.cn is 223.5.5."); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		step(t, f)
+	}
+	if len(f.partial) == 0 {
+		t.Fatal("in-flight line was discarded")
+	}
+	if _, err := writer.WriteString("5\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		step(t, f)
+	}
+	if !reflect.DeepEqual(*bound, []binding{{"video.cn", "223.5.5.5"}}) {
+		t.Fatal(*bound)
+	}
+}

@@ -282,6 +282,11 @@ func acceptStatusReport(c service.Config, since time.Time) error {
 	// The old state format is sufficient for a read-only preflight. Activation
 	// always supplies a cutoff and requires a receipt from the new worker.
 	if since.IsZero() {
+		if !snapshot.Published.IsZero() {
+			if err := snapshot.CheckCoverage(c.Version == 2, c.Routes.DomainList); err != nil {
+				return err
+			}
+		}
 		return statusAcceptance(snapshot)
 	}
 	digest, err := hex.DecodeString(snapshot.HTMLSHA256)
@@ -290,6 +295,9 @@ func acceptStatusReport(c service.Config, since time.Time) error {
 	}
 	if !info.ModTime().After(since) || !snapshot.Checked.After(since) || !snapshot.Published.After(since) {
 		return errStatusNotFresh
+	}
+	if err := snapshot.CheckCoverage(c.Version == 2, c.Routes.DomainList); err != nil {
+		return err
 	}
 	return statusAcceptance(snapshot)
 }
@@ -409,7 +417,7 @@ func (d *Deployer) Consolidate(configPath string) (backup string, resultErr erro
 	}
 	if d.preflightOnly {
 		if d.unifiedLayout == nil {
-			if err := acceptStatusReport(c, time.Time{}); err != nil {
+			if err := acceptStatusReport(previousConfig, time.Time{}); err != nil {
 				return "", err
 			}
 		}

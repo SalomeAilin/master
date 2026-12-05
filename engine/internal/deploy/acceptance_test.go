@@ -20,6 +20,17 @@ import (
 
 func retryable(err error) bool { var r *retryableAcceptance; return errors.As(err, &r) }
 
+func completeReportRows(t *testing.T, c *service.Config) ([]statuspage.Row, []statuspage.Row) {
+	t.Helper()
+	c.Routes.DomainList = filepath.Join(c.Status.Home, "domains.conf")
+	writeTestFile(t, c.Routes.DomainList, "media.example\n")
+	var checks []statuspage.Row
+	for _, name := range statuspage.RequiredChecks(c.Version == 2) {
+		checks = append(checks, statuspage.Row{Name: name, State: "ok"})
+	}
+	return checks, []statuspage.Row{{Name: "media.example", Address: "223.5.5.5", State: "wired"}}
+}
+
 func TestAcceptanceRetryLimitAndCancellation(t *testing.T) {
 	for _, kind := range []string{"recover", "exhaust", "fatal", "cancel"} {
 		t.Run(kind, func(t *testing.T) {
@@ -121,9 +132,10 @@ func TestEveryAcceptanceRetryRefreshesAndRepeatsAllChecks(t *testing.T) {
 			}
 			now := time.Now()
 			d.Now = func() time.Time { return now }
+			checks, domains := completeReportRows(t, &c)
 			publish := func() {
 				at := now.Add(time.Millisecond)
-				s := statuspage.Snapshot{State: "OK", Checked: at, Published: at, HTMLPath: c.Status.Output, HTMLBytes: 1, HTMLSHA256: strings.Repeat("a", 64), Checks: []statuspage.Row{{State: "ok"}}, Domains: []statuspage.Row{{State: "wired"}}}
+				s := statuspage.Snapshot{State: "OK", Checked: at, Published: at, HTMLPath: c.Status.Output, HTMLBytes: 1, HTMLSHA256: strings.Repeat("a", 64), Checks: checks, Domains: domains}
 				body, _ := json.Marshal(s)
 				writeTestFile(t, c.Status.State, string(body))
 				if err := os.Chtimes(c.Status.State, at, at); err != nil {
@@ -206,7 +218,8 @@ func TestFreshReceiptWaitNeverRetriesInvalidMetadata(t *testing.T) {
 	home := t.TempDir()
 	c := service.Config{Status: service.StatusConfig{Home: home, State: filepath.Join(home, "state"), Output: filepath.Join(home, "page")}}
 	start := time.Now()
-	s := statuspage.Snapshot{State: "OK", Checked: start.Add(-time.Second), Published: start.Add(-time.Second), HTMLPath: c.Status.Output, HTMLBytes: 1, HTMLSHA256: strings.Repeat("a", 64), Checks: []statuspage.Row{{State: "ok"}}, Domains: []statuspage.Row{{State: "wired"}}}
+	checks, domains := completeReportRows(t, &c)
+	s := statuspage.Snapshot{State: "OK", Checked: start.Add(-time.Second), Published: start.Add(-time.Second), HTMLPath: c.Status.Output, HTMLBytes: 1, HTMLSHA256: strings.Repeat("a", 64), Checks: checks, Domains: domains}
 	write := func() { b, _ := json.Marshal(s); writeTestFile(t, c.Status.State, string(b)) }
 	write()
 	waits := 0

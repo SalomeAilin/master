@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -101,7 +102,7 @@ func fixture(t *testing.T, scenario string) *Collector {
 				return wifi, nil
 			}
 			if fallback {
-				if target == "1.1.1.1" || target == "208.67.222.222" {
+				if target == "1.1.1.1" || target == "208.67.222.222" || target == "9.9.9.9" {
 					return "gateway: 127.0.0.1\ninterface: lo0\nflags: <UP,REJECT>\n", nil
 				}
 				if target == "default" {
@@ -158,8 +159,18 @@ func TestUnifiedObserverUsesTheSharedExecutable(t *testing.T) {
 		}
 		return base(ctx, args...)
 	}
-	if report := c.Collect(context.Background()); report.State != "OK" {
-		t.Fatal(report)
+	checkCompleteReport(t, c)
+}
+
+func checkCompleteReport(t *testing.T, c *Collector) {
+	t.Helper()
+	r := c.Collect(context.Background())
+	if r.State != "OK" {
+		t.Fatal(r)
+	}
+	s := Snapshot{Checks: r.Checks, Domains: r.Domains}
+	if err := s.CheckCoverage(c.NativeDNSProgram != "", filepath.Join(c.Etc, "domestic_domains.conf")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -197,9 +208,7 @@ func TestNativeDNSStatusChecksTheNewPrivilegeAndSocketBoundary(t *testing.T) {
 		}
 		return true
 	}
-	if report := c.Collect(context.Background()); report.State != "OK" {
-		t.Fatal(report)
-	}
+	checkCompleteReport(t, c)
 	for _, field := range []string{"UserName", "Sockets", "ProgramArguments"} {
 		before := definition[field]
 		definition[field] = nil
@@ -449,5 +458,51 @@ func TestDNSConfigurationArgumentForms(t *testing.T) {
 		if dnsArgumentsOK(args, "/binary", "/config") {
 			t.Fatal("unsafe arguments accepted", args)
 		}
+	}
+}
+
+func TestFallbackChecksEveryResolvedForeignAddress(t *testing.T) {
+	for _, mode := range []string{"both blocked", "wired host route", "route unreadable", "no answer"} {
+		t.Run(mode, func(t *testing.T) {
+			c := fixture(t, "fallback-blocked-dns")
+			lookup, run := c.Lookup, c.Run
+			const target = "8.8.4.4"
+			c.Lookup = func(ctx context.Context, name string) ([]netip.Addr, error) {
+				if name != "google.com" {
+					return lookup(ctx, name)
+				}
+				if mode == "no answer" {
+					return nil, &net.DNSError{Err: "unavailable"}
+				}
+				return []netip.Addr{netip.MustParseAddr("9.9.9.9"), netip.MustParseAddr(target)}, nil
+			}
+			reads := 0
+			c.Run = func(ctx context.Context, args ...string) (string, error) {
+				if slices.Equal(args, []string{"/sbin/route", "-n", "get", target}) {
+					reads++
+					switch mode {
+					case "wired host route":
+						return "gateway: 192.0.2.1\ninterface: wired-test\nflags: <UP,GATEWAY,HOST>\n", nil
+					case "route unreadable":
+						return "", context.DeadlineExceeded
+					default:
+						return "gateway: 127.0.0.1\ninterface: lo0\nflags: <UP,GATEWAY,REJECT>\n", nil
+					}
+				}
+				return run(ctx, args...)
+			}
+			report := c.Collect(context.Background())
+			wantState, wantRow, wantReads := "FALLBACK", "blocked", 1
+			switch mode {
+			case "wired host route", "route unreadable":
+				wantState, wantRow = "BAD", "bad"
+			case "no answer":
+				wantRow, wantReads = "unresolved", 0
+			}
+			i := slices.IndexFunc(report.Checks, func(r Row) bool { return r.Name == "google.com" })
+			if i < 0 || report.State != wantState || report.Checks[i].State != wantRow || reads != wantReads {
+				t.Fatal(report.State, report.Checks, reads)
+			}
+		})
 	}
 }

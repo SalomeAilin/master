@@ -1,6 +1,7 @@
 package netbind
 
 import (
+	"errors"
 	"slices"
 	"strings"
 )
@@ -27,8 +28,23 @@ func (r Route) Matches(other Route) bool {
 
 // ParseRoute requires the flags to distinguish a usable route from a rejection.
 func ParseRoute(raw string) (Route, bool) {
+	r, _, valid := parseLookup(raw)
+	return r, valid
+}
+
+// A gateway must have a direct link route, or already be the kernel's
+// selected next hop on this interface. A route via a different router fails.
+func GatewayReachable(raw string, candidate, current Route) (bool, error) {
+	r, viaRouter, valid := parseLookup(raw)
+	if !valid {
+		return false, errors.New("incomplete gateway route")
+	}
+	return !r.Reject && r.Interface == candidate.Interface && (!viaRouter || (current.Matches(candidate) && r.Matches(candidate))), nil
+}
+
+func parseLookup(raw string) (Route, bool, bool) {
 	var r Route
-	var validFlags, needsGateway bool
+	var validFlags, viaRouter bool
 	for _, line := range strings.Split(raw, "\n") {
 		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
@@ -44,11 +60,11 @@ func ParseRoute(raw string) (Route, bool) {
 			flags := strings.FieldsFunc(strings.Trim(value, "<>"), func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
 			validFlags = len(flags) > 0 && strings.HasPrefix(value, "<") && strings.HasSuffix(value, ">")
 			r.Reject = slices.Contains(flags, "REJECT")
-			needsGateway = r.Reject || slices.Contains(flags, "GATEWAY")
+			viaRouter = slices.Contains(flags, "GATEWAY")
 		}
 	}
-	if !validFlags || r.Interface == "" || needsGateway && r.Gateway == "" {
-		return Route{}, false
+	if !validFlags || r.Interface == "" || (r.Reject || viaRouter) && r.Gateway == "" {
+		return Route{}, false, false
 	}
-	return r, true
+	return r, viaRouter, true
 }

@@ -80,6 +80,41 @@ type Snapshot struct {
 	HTMLBytes            int64
 }
 
+// CheckCoverage compares a newly published report with the expected online checks
+// and the configured domain list. A domain may have several address rows.
+func (s Snapshot) CheckCoverage(nativeDNS bool, domainPath string) error {
+	seen := make(map[string]bool, len(s.Checks))
+	for _, row := range s.Checks {
+		if row.Name == "" || seen[row.Name] {
+			return fmt.Errorf("empty or duplicate status check %q", row.Name)
+		}
+		seen[row.Name] = true
+	}
+	for _, name := range RequiredChecks(nativeDNS) {
+		if !seen[name] {
+			return fmt.Errorf("status receipt missing check %q", name)
+		}
+	}
+	data, err := boundedRead(domainPath)
+	if err != nil {
+		return err
+	}
+	names := lines(data)
+	if len(names) == 0 || len(names) > 256 {
+		return errors.New("invalid domain list for status acceptance")
+	}
+	clear(seen)
+	for _, row := range s.Domains {
+		seen[row.Name] = true
+	}
+	for _, name := range names {
+		if !seen[name] {
+			return fmt.Errorf("status receipt missing domain %q", name)
+		}
+	}
+	return nil
+}
+
 // RecordFailure uses the existing user log when publication fails. The status
 // worker has no root-owned stdout/stderr files and must not need root to start.
 func RecordFailure(statePath, logPath string, cause error) error {

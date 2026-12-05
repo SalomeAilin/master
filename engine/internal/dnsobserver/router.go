@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 	"os/exec"
-	"strings"
 	"time"
 
 	"network-owned-engine/internal/netbind"
+	"network-owned-engine/internal/runtimecheck"
 )
 
 // CommandFunc runs a program and returns its output and exit status. Its error
@@ -45,27 +45,21 @@ type Router struct {
 
 // Bind enforces the address policy before any route lookup or change.
 func (r *Router) Bind(domain, ip string) {
-	if !r.Policy.Allowed(ip) || r.ethernet(ip) {
+	if !r.Policy.Allowed(ip) {
 		return
 	}
-	if _, _, _, err := r.Command(time.Second, "/sbin/route", "-n", "delete", "-host", ip); err != nil {
-		r.Log.Error("route command failed domain=%s ip=%s", domain, ip)
-		return
-	}
-	_, stderr, code, err := r.Command(time.Second, "/sbin/route", "-n", "add", "-host", ip, r.Gateway, "-ifp", r.Interface)
+	changed, err := netbind.EnsureHostRoute(r.run, ip, netbind.Route{Gateway: r.Gateway, Interface: r.Interface})
 	if err != nil {
-		r.Log.Error("route command failed domain=%s ip=%s", domain, ip)
-		return
-	}
-	if r.ethernet(ip) {
+		r.Log.Error("route bind failed domain=%s ip=%s error=%v", domain, ip, err)
+	} else if changed {
 		r.Log.Info("route bound domain=%s ip=%s", domain, ip)
-	} else {
-		r.Log.Error("route bind failed domain=%s ip=%s exit=%d error=%s", domain, ip, code, strings.TrimSpace(stderr))
 	}
 }
 
-func (r *Router) ethernet(ip string) bool {
-	stdout, _, code, err := r.Command(time.Second, "/sbin/route", "-n", "get", ip)
-	route, complete := netbind.ParseRoute(stdout)
-	return err == nil && code == 0 && complete && route.Matches(netbind.Route{Gateway: r.Gateway, Interface: r.Interface})
+func (r *Router) run(args ...string) (string, error) {
+	stdout, stderr, code, err := r.Command(time.Second, args[0], args[1:]...)
+	if err == nil && code != 0 {
+		err = &runtimecheck.CommandError{Args: args, Code: code, Output: stdout + stderr}
+	}
+	return stdout, err
 }

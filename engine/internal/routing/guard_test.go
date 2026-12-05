@@ -83,7 +83,7 @@ func fixture(t *testing.T) (*Guard, *kernel) {
 			switch target {
 			case c.WiFiGateway:
 				if k.wifi {
-					r = Route{Gateway: c.WiFiGateway, Interface: c.WiFiInterface}
+					return "interface: " + c.WiFiInterface + "\nflags: <UP,HOST,LLINFO>\n", nil
 				} else {
 					return "", errors.New("down")
 				}
@@ -787,5 +787,21 @@ func TestMixedDNSAnswersAndUnavailablePolicyStayFailClosed(t *testing.T) {
 	}
 	if len(k.calls) != 0 {
 		t.Fatal("missing policy retained old authorization", k.calls)
+	}
+}
+
+func TestDomesticHostReadFailureKeepsWiredRoute(t *testing.T) {
+	g, k := fixture(t)
+	const ip = "223.5.5.5"
+	want := Route{Gateway: g.WiredGateway, Interface: g.WiredInterface}
+	k.hosts[ip] = want
+	g.Run = func(args ...string) (string, error) {
+		if !slices.Equal(args, []string{"/sbin/route", "-n", "get", ip}) {
+			t.Fatalf("route mutation after failed lookup: %v", args)
+		}
+		return "", context.DeadlineExceeded
+	}
+	if err := g.Bind("video.example", ip); !errors.Is(err, context.DeadlineExceeded) || k.hosts[ip] != want {
+		t.Fatal(err, k.hosts[ip])
 	}
 }

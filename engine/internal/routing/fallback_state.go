@@ -18,6 +18,13 @@ import (
 
 var bootUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
+type fallbackClaim uint8
+
+const (
+	fallbackAdded fallbackClaim = iota + 1
+	fallbackConfirmed
+)
+
 // The guard runs in successive processes. Only a successful add followed by a
 // kernel readback can grant ownership of a prefix moved away from loopback.
 type fallbackReceipt struct {
@@ -42,6 +49,30 @@ func (g *Guard) bootSession() (string, error) {
 func (g *Guard) fallbackFile() string { return g.GuardLock + ".fallback" }
 
 func (g *Guard) loadOwnership(routes netbind.FallbackRoutes, wifi Route) ([2]bool, error) {
+	original, err := g.readOwnership()
+	owned := original
+	for i, r := range routes {
+		matches := r == fallbackReject || (r.Reject && r.Interface == g.WiFiInterface && (wifi.Gateway == "" || r.Gateway == wifi.Gateway))
+		if !matches || (g.pendingFallback[i] == fallbackAdded && r != fallbackReject) {
+			g.pendingFallback[i] = 0
+		} else if g.pendingFallback[i] == fallbackAdded {
+			g.pendingFallback[i] = fallbackConfirmed
+		}
+		owned[i] = matches && (original[i] || g.pendingFallback[i] == fallbackConfirmed)
+	}
+	if err != nil {
+		return [2]bool{}, err
+	}
+	if owned != original {
+		if err := g.saveOwnership(owned); err != nil {
+			return [2]bool{}, err
+		}
+	}
+	g.pendingFallback = [2]fallbackClaim{}
+	return owned, nil
+}
+
+func (g *Guard) readOwnership() ([2]bool, error) {
 	var none [2]bool
 	fd, err := syscall.Open(g.fallbackFile(), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if os.IsNotExist(err) {
@@ -82,22 +113,10 @@ func (g *Guard) loadOwnership(routes netbind.FallbackRoutes, wifi Route) ([2]boo
 	if err != nil {
 		return none, err
 	}
-	owned := original
 	if record.Boot != boot || record.Wired != g.WiredInterface || record.WiFi != g.WiFiInterface {
-		owned = none
-	} else {
-		for i, r := range routes {
-			if r != fallbackReject && (!r.Reject || r.Interface != g.WiFiInterface || (wifi.Gateway != "" && r.Gateway != wifi.Gateway)) {
-				owned[i] = false
-			}
-		}
+		return none, g.saveOwnership(none)
 	}
-	if owned != original {
-		if err := g.saveOwnership(owned); err != nil {
-			return none, err
-		}
-	}
-	return owned, nil
+	return original, nil
 }
 
 func (g *Guard) forgetFallback(owned *[2]bool, i int) error {
@@ -138,6 +157,9 @@ func (g *Guard) saveOwnership(owned [2]bool) error {
 	defer os.Remove(f.Name())
 	// The receipt survives a worker restart in this boot. A new boot invalidates it.
 	_, err = f.Write(append(data, '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
 	err = errors.Join(err, f.Close())
 	if err == nil {
 		err = os.Rename(f.Name(), path)

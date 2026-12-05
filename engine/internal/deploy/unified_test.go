@@ -398,7 +398,8 @@ func TestUnifiedStatusAcceptanceRequiresFreshOwnedHealthyReceipt(t *testing.T) {
 	home := t.TempDir()
 	c := service.Config{Status: service.StatusConfig{Home: home, Output: filepath.Join(home, "status.html"), State: filepath.Join(home, "state")}}
 	start := time.Now().Add(-time.Second)
-	r := statuspage.Report{Updated: time.Now(), State: "OK", Checks: []statuspage.Row{{State: "ok"}}, Domains: []statuspage.Row{{State: "wired"}}}
+	checks, domains := completeReportRows(t, &c)
+	r := statuspage.Report{Updated: time.Now(), State: "OK", Checks: checks, Domains: domains}
 	if err := r.Publish(c.Status.Output, c.Status.State, filepath.Join(home, "log")); err != nil {
 		t.Fatal(err)
 	}
@@ -548,5 +549,45 @@ func TestUnifiedAcceptanceImmediatelyReportsAWorkerStartupFailure(t *testing.T) 
 	err := d.waitUnified(f.config, 0, time.Now())
 	if err == nil || !strings.Contains(err.Error(), "78: EX_CONFIG") {
 		t.Fatal(err)
+	}
+}
+
+func TestActivationRequiresEveryStatusCheckAndConfiguredDomain(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		home := t.TempDir()
+		c := service.Config{Version: version, Status: service.StatusConfig{Home: home, Output: filepath.Join(home, "page"), State: filepath.Join(home, "state")}}
+		checks, domains := completeReportRows(t, &c)
+		since := time.Now().Add(-time.Second)
+		verify := func(checks, domains []statuspage.Row) error {
+			t.Helper()
+			r := statuspage.Report{Updated: time.Now(), State: "OK", Checks: checks, Domains: domains}
+			if err := r.Publish(c.Status.Output, c.Status.State, filepath.Join(home, "log")); err != nil {
+				t.Fatal(err)
+			}
+			return acceptStatusReport(c, since)
+		}
+		if err := verify(checks, domains); err != nil {
+			t.Fatal(err)
+		}
+		for i, check := range checks {
+			without := slices.Delete(slices.Clone(checks), i, i+1)
+			if err := verify(without, domains); err == nil || retryable(err) {
+				t.Fatal("accepted missing check", version, check.Name, err)
+			}
+			if err := acceptStatusReport(c, time.Time{}); err == nil {
+				t.Fatal("preflight accepted incomplete published receipt", version, check.Name)
+			}
+		}
+		if err := verify(append(slices.Clone(checks), checks[0]), domains); err == nil {
+			t.Fatal("accepted duplicate")
+		}
+		writeTestFile(t, c.Routes.DomainList, "media.example\ncdn.example\n")
+		if err := verify(checks, append(slices.Clone(domains), domains[0])); err == nil {
+			t.Fatal("missing domain hidden by another address row")
+		}
+		domains = append(domains, statuspage.Row{Name: "cdn.example", Address: "119.29.29.29", State: "wired"})
+		if err := verify(checks, domains); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

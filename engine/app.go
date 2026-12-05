@@ -302,7 +302,7 @@ func worker(ctx context.Context, args []string) error {
 		log := dnsobserver.NewLogger("/var/log/network-split-dns-event-route-agent.log")
 		defer log.Close()
 		router := &dnsobserver.Router{Policy: policy.New(c.Routes.ChinaList, c.Routes.ExtraList), Command: dnsobserver.RunCommand, Log: log, Gateway: c.Routes.WiredGateway, Interface: c.Routes.WiredInterface}
-		follower := &dnsobserver.Follower{LogPath: "/var/log/dnsmasq-network-split-query.log", ConfigPath: c.Routes.DNSConfig, MaxBytes: dnsobserver.MaxQueryLogBytes,
+		follower := &dnsobserver.Follower{LogPath: "/var/log/dnsmasq-network-split-query.log", ConfigPath: c.Routes.DNSConfig, MaxBytes: dnsobserver.MaxQueryLogBytes, NativeWriter: c.Version == 2,
 			Correlator: dnsobserver.NewCorrelator(nil, router.Bind), Log: log, Sleep: time.Sleep}
 		return follower.Run(ctx)
 	default:

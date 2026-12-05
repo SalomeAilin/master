@@ -1,8 +1,10 @@
 package routing
 
 import (
+	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -70,10 +72,10 @@ func TestRecoveredWiFiRemovesReboundRoutesFromEarlierWorker(t *testing.T) {
 					}
 					return run(args...)
 				}
-				if up, err := g.Foreign(); up || err == nil || k.blocks != [2]bool{false, true} {
+				if up, err := g.Foreign(); up || err == nil || k.blocks != [2]bool{true, true} {
 					t.Fatal(up, err, k.blocks)
 				}
-				if owned, err := g.loadOwnership(k.routes(), Route{}); err != nil || owned != [2]bool{false, true} {
+				if owned, err := g.loadOwnership(k.routes(), Route{}); err != nil || owned != [2]bool{true, true} {
 					t.Fatal(owned, err)
 				}
 				g.Run = run
@@ -232,4 +234,224 @@ func TestUnsafeReceiptStillAllowsInstallingMissingProtection(t *testing.T) {
 	if up, err := g.Foreign(); up || err == nil || !k.routes().BothOnLoopback() || !slices.Equal(actions(k), []string{"block:add", "block:add"}) {
 		t.Fatal(up, err, actions(k))
 	}
+}
+
+func TestUnreadableBlockTablePreservesExistingPrefixes(t *testing.T) {
+	g, k := fixture(t)
+	k.blocks = [2]bool{true, true}
+	warned := false
+	g.Log = func(format string, _ ...any) {
+		warned = warned || strings.Contains(format, "ownership is incomplete")
+	}
+	read := g.ReadBlocks
+	g.ReadBlocks = func() (netbind.FallbackRoutes, error) {
+		g.ReadBlocks = read
+		return netbind.FallbackRoutes{}, context.DeadlineExceeded
+	}
+	if up, err := g.Foreign(); up || err != nil || !warned || !k.routes().BothOnLoopback() {
+		t.Fatal(up, err, warned, k.routes())
+	}
+	if owned, err := g.loadOwnership(k.routes(), Route{}); err != nil || owned != [2]bool{} {
+		t.Fatal("claimed a prefix installed by someone else", owned, err)
+	}
+	if !slices.Equal(actions(k), []string{"block:add", "block:add"}) {
+		t.Fatal(actions(k))
+	}
+}
+
+func TestUnblockRearmsBothHalvesAfterUncertainHandover(t *testing.T) {
+	for _, stage := range []string{"after first delete", "after second delete"} {
+		t.Run(stage, func(t *testing.T) {
+			g, k := reconnectFixture(t)
+			run := g.Run
+			g.Run = func(args ...string) (string, error) {
+				if slices.Equal(args, []string{"/sbin/route", "-n", "get", "default"}) && !k.blocks[0] && k.blocks[1] == (stage == "after first delete") {
+					k.wifi = false
+					k.defaultRoute = Route{Gateway: g.WiredGateway, Interface: g.WiredInterface}
+					return "", context.DeadlineExceeded
+				}
+				return run(args...)
+			}
+			if up, err := g.Foreign(); up || !errors.Is(err, context.DeadlineExceeded) || !k.routes().BothOnLoopback() {
+				t.Fatal("incomplete protection", up, err, k.routes())
+			}
+			for _, ip := range blockSamples {
+				if got := g.route(ip); got != fallbackReject {
+					t.Fatal(ip, got)
+				}
+			}
+			g.Run = run
+			k.wifi = true
+			k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+			if up, err := g.Foreign(); !up || err != nil || k.blocks != [2]bool{} {
+				t.Fatal("next recovery", up, err, k.blocks)
+			}
+		})
+	}
+	t.Run("previous worker withdrew one half", func(t *testing.T) {
+		g, k := reconnectFixture(t)
+		k.blocks[0] = false
+		boot := g.BootID
+		g.BootID = func() (string, error) {
+			g.BootID = boot
+			return "", context.DeadlineExceeded
+		}
+		if up, err := g.Foreign(); up || !errors.Is(err, context.DeadlineExceeded) || !k.routes().BothOnLoopback() {
+			t.Fatal(up, err, k.routes())
+		}
+		if up, err := g.Foreign(); !up || err != nil || k.blocks != [2]bool{} {
+			t.Fatal(up, err, k.routes())
+		}
+	})
+	t.Run("kernel listing fails after delete", func(t *testing.T) {
+		g, k := reconnectFixture(t)
+		k.blockRoute = netbind.FallbackRoutes{fallbackReject, fallbackReject}
+		read := g.ReadBlocks
+		listingFailed := false
+		g.ReadBlocks = func() (netbind.FallbackRoutes, error) {
+			listingFailed = listingFailed || !k.blocks[0]
+			if listingFailed {
+				return netbind.FallbackRoutes{}, context.DeadlineExceeded
+			}
+			return read()
+		}
+		if up, err := g.Foreign(); up || !errors.Is(err, context.DeadlineExceeded) || !k.routes().BothOnLoopback() {
+			t.Fatal(up, err, k.routes())
+		}
+		g.ReadBlocks = read
+		if up, err := g.Foreign(); !up || err != nil || k.blocks != [2]bool{} {
+			t.Fatal(up, err, k.routes())
+		}
+	})
+}
+
+func TestFallbackRetriesConfirmedOwnership(t *testing.T) {
+	for _, failure := range []string{"boot read once", "boot read until next pass", "receipt write", "kernel readback"} {
+		t.Run(failure, func(t *testing.T) {
+			g, k := fixture(t)
+			boot, read := g.BootID, g.ReadBlocks
+			attempts := 0
+			var restoreDir string
+			g.BootID = func() (string, error) {
+				attempts++
+				switch {
+				case failure == "boot read once" && attempts == 1, failure == "boot read until next pass":
+					return "", context.DeadlineExceeded
+				case failure == "receipt write" && attempts == 1:
+					// Move only the private fixture directory, so creating its receipt fails once.
+					dir := filepath.Dir(g.GuardLock)
+					restoreDir = filepath.Join(t.TempDir(), "displaced")
+					if err := os.Rename(dir, restoreDir); err != nil {
+						t.Fatal(err)
+					}
+				case restoreDir != "":
+					if err := os.Rename(restoreDir, filepath.Dir(g.GuardLock)); err != nil {
+						t.Fatal(err)
+					}
+					restoreDir = ""
+				}
+				return boot()
+			}
+			reads := 0
+			g.ReadBlocks = func() (netbind.FallbackRoutes, error) {
+				reads++
+				if failure == "kernel readback" && reads == 2 {
+					return netbind.FallbackRoutes{}, context.DeadlineExceeded
+				}
+				return read()
+			}
+			up, err := g.Foreign()
+			if up || !k.routes().BothOnLoopback() {
+				t.Fatal(up, err, k.routes())
+			}
+			if failure == "boot read until next pass" {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal("protection reported as fully recorded", err)
+				}
+				g.BootID = boot
+				if up, err = g.Foreign(); up || err != nil {
+					t.Fatal(up, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if owned, err := g.loadOwnership(k.routes(), Route{}); err != nil || owned != [2]bool{true, true} {
+				t.Fatal(owned, err)
+			}
+			// The recovering worker has none of the installing worker's in-memory acknowledgements.
+			next := New(g.Config)
+			next.BootID, next.Run, next.ReadBlocks, next.HasIPv4, next.Log = boot, g.Run, read, g.HasIPv4, g.Log
+			k.wifi = true
+			k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+			rebound := k.defaultRoute
+			rebound.Reject = true
+			k.blockRoute = netbind.FallbackRoutes{rebound, rebound}
+			if up, err := next.Foreign(); !up || err != nil || k.blocks != [2]bool{} {
+				t.Fatal(up, err, k.routes())
+			}
+		})
+	}
+}
+
+func TestPendingFallbackOwnershipAtReconnect(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		g, k := fixture(t)
+		boot := g.BootID
+		g.BootID = func() (string, error) { return "", context.DeadlineExceeded }
+		if up, err := g.Foreign(); up || !errors.Is(err, context.DeadlineExceeded) || !k.routes().BothOnLoopback() {
+			t.Fatal(up, err, k.routes())
+		}
+		k.wifi = true
+		k.defaultRoute = Route{Gateway: g.WiFiGateway, Interface: g.WiFiInterface}
+		rebound := k.defaultRoute
+		rebound.Reject = true
+		k.blockRoute = netbind.FallbackRoutes{rebound, rebound}
+		g.BootID = boot
+		if replaced {
+			k.blockRoute[0].Interface = "utun9"
+			if up, err := g.Foreign(); up || err == nil || k.blocks != [2]bool{true, true} {
+				t.Fatal("replacement removed", up, err, k.routes())
+			}
+			k.blockRoute[0] = rebound
+			if up, err := g.Foreign(); up || err == nil || k.blocks != [2]bool{true, true} {
+				t.Fatal("lost ownership was reused", up, err, k.routes())
+			}
+		} else if up, err := g.Foreign(); !up || err != nil || k.blocks != [2]bool{} {
+			t.Fatal("no recovery after receipt became writable", up, err, k.routes())
+		}
+	}
+}
+
+func TestGatewayChangeKeepsCurrentDefault(t *testing.T) {
+	for _, lease := range []string{"absent", "stale"} {
+		t.Run(lease, func(t *testing.T) {
+			g, k := fixture(t)
+			k.wifi = true
+			want := Route{Gateway: "203.0.113.1", Interface: g.WiFiInterface}
+			k.defaultRoute = want
+			run := g.Run
+			g.Run = func(args ...string) (string, error) {
+				if args[0] == "/usr/sbin/ipconfig" && lease == "absent" {
+					return "", context.DeadlineExceeded
+				}
+				if slices.Equal(args, []string{"/sbin/route", "-n", "get", g.WiFiGateway}) {
+					return "destination: default\ngateway: " + want.Gateway + "\ninterface: " + want.Interface + "\nflags: <UP,GATEWAY>\n", nil
+				}
+				return run(args...)
+			}
+			if up, err := g.Foreign(); !up || err != nil || k.defaultRoute != want || len(actions(k)) != 0 {
+				t.Fatal(up, err, k.defaultRoute, actions(k))
+			}
+		})
+	}
+	t.Run("failed in-place change", func(t *testing.T) {
+		g, k := fixture(t)
+		k.wifi = true
+		k.fault = "repair"
+		k.defaultRoute = Route{Gateway: "203.0.113.1", Interface: g.WiFiInterface}
+		before := k.defaultRoute
+		if up, err := g.Foreign(); up || err == nil || k.defaultRoute != before || slices.Contains(actions(k), "default:delete") {
+			t.Fatal(up, err, k.defaultRoute, actions(k))
+		}
+	})
 }

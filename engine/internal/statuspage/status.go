@@ -130,6 +130,23 @@ func dnsArgumentsOK(args []string, binary, config string) bool {
 	}
 	return files == 1
 }
+
+var sampleDomains = []string{"google.com", "baidu.com", "claude.ai", "api.anthropic.com", "console.anthropic.com"}
+var sampleURLs = []string{"https://www.google.com/generate_204", "https://claude.ai/", "https://api.anthropic.com/"}
+
+// RequiredChecks describes a complete online report for the selected DNS worker.
+func RequiredChecks(nativeDNS bool) []string {
+	dnsLabel := "homebrew.mxcl.dnsmasq"
+	if nativeDNS {
+		dnsLabel = runtimecheck.NativeDNSLabel
+	}
+	names := []string{"default-route", "foreign-route", "domestic-route", dnsLabel, "com.local.network-split-dns-event-route-agent",
+		"dns-Wi-Fi", "dns-Ethernet", "system-resolvers", "dns-security-baseline", "negative-dns", "address-policy",
+		"domestic-domain-list", "extra-domestic-routes", "public-dns-answers"}
+	names = append(names, sampleDomains...)
+	return append(names, sampleURLs...)
+}
+
 func (c *Collector) Collect(ctx context.Context) Report {
 	r := Report{Updated: c.Now(), State: "OK"}
 	routes := map[string]Route{}
@@ -356,22 +373,29 @@ func (c *Collector) Collect(ctx context.Context) Report {
 		}
 	}
 	add("extra-domestic-routes", "configured address exceptions", extraOK)
-	for _, name := range []string{"google.com", "baidu.com", "claude.ai", "api.anthropic.com", "console.anthropic.com"} {
+	for _, name := range sampleDomains {
 		ips := resolve(name)
 		ok := len(ips) > 0
+		detail := "DNS and IP-route sample"
 		for _, ip := range ips {
 			if !policy.Global(ip) {
 				ok = false
 				publicOK = false
 			}
-			if name != "baidu.com" && !fallback && !route(ip.String()).Matches(wifi) {
-				ok = false
+			if name != "baidu.com" {
+				actual := route(ip.String())
+				if (fallback && actual != netbind.LoopbackReject()) || (!fallback && !actual.Matches(wifi)) {
+					ok = false
+					detail = fmt.Sprintf("unexpected route for %s: %s", ip, actual)
+				}
 			}
 		}
-		if fallback && name != "baidu.com" {
-			r.Checks = append(r.Checks, Row{Name: name, State: "blocked", Detail: "Wi-Fi unavailable"})
+		if fallback && name != "baidu.com" && len(ips) == 0 {
+			r.Checks = append(r.Checks, Row{Name: name, State: "unresolved", Detail: "Wi-Fi unavailable; no IPv4 address to verify"})
+		} else if fallback && name != "baidu.com" && ok {
+			r.Checks = append(r.Checks, Row{Name: name, State: "blocked", Detail: "reject route verified for every resolved IPv4 address"})
 		} else {
-			add(name, "DNS and IP-route sample", ok)
+			add(name, detail, ok)
 		}
 	}
 	add("public-dns-answers", "no private or reserved IPv4 answers", publicOK)
@@ -382,7 +406,7 @@ func (c *Collector) Collect(ctx context.Context) Report {
 		if head == nil {
 			head = Head
 		}
-		for _, target := range []string{"https://www.google.com/generate_204", "https://claude.ai/", "https://api.anthropic.com/"} {
+		for _, target := range sampleURLs {
 			detail, ok := head(ctx, cfg.Foreign.Interface, target)
 			add(target, detail, ok)
 		}

@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-const version = "0.3.17"
+const version = "0.3.18"
 
 func command(arguments []string) error {
 	if len(arguments) == 0 || len(arguments) == 1 && (arguments[0] == "--help" || arguments[0] == "-h") {
