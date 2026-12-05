@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"network-owned-engine/internal/dnsservice"
+	"network-owned-engine/internal/netbind"
 	"network-owned-engine/internal/runtimecheck"
 )
 
@@ -76,7 +77,12 @@ func fixture(t *testing.T, scenario string) *Collector {
 	wired := "gateway: 192.0.2.1\ninterface: wired-test\nflags: <UP,GATEWAY>\n"
 	wifi := "gateway: 198.51.100.1\ninterface: wifi-test\nflags: <UP,GATEWAY>\n"
 	fallback := strings.HasPrefix(scenario, "fallback")
-	c.ReadBlocks = func() ([2]bool, error) { return [2]bool{fallback, fallback}, nil }
+	c.ReadBlocks = func() (netbind.FallbackRoutes, error) {
+		if fallback {
+			return netbind.FallbackRoutes{netbind.LoopbackReject(), netbind.LoopbackReject()}, nil
+		}
+		return netbind.FallbackRoutes{}, nil
+	}
 	wifiDown := fallback || strings.HasPrefix(scenario, "unblocked-down")
 	c.Run = func(_ context.Context, args ...string) (string, error) {
 		switch args[0] {
@@ -224,7 +230,7 @@ func TestFailureUsesExistingBoundedPrivateUserLog(t *testing.T) {
 }
 
 func TestIncompleteRoutesAndHiddenBlocksCannotReportOK(t *testing.T) {
-	for _, kind := range []string{"flags missing", "hidden block", "table unavailable"} {
+	for _, kind := range []string{"flags missing", "hidden block", "rebound reject hidden by hosts", "table unavailable"} {
 		c := fixture(t, "healthy")
 		base := c.Run
 		c.Run = func(ctx context.Context, args ...string) (string, error) {
@@ -235,10 +241,18 @@ func TestIncompleteRoutesAndHiddenBlocksCannotReportOK(t *testing.T) {
 			return out, err
 		}
 		if kind == "hidden block" {
-			c.ReadBlocks = func() ([2]bool, error) { return [2]bool{true, false}, nil }
+			c.ReadBlocks = func() (netbind.FallbackRoutes, error) {
+				return netbind.FallbackRoutes{netbind.LoopbackReject(), {}}, nil
+			}
+		}
+		if kind == "rebound reject hidden by hosts" {
+			c.ReadBlocks = func() (netbind.FallbackRoutes, error) {
+				r := Route{Interface: "wifi-test", Gateway: "198.51.100.1", Reject: true}
+				return netbind.FallbackRoutes{r, r}, nil
+			}
 		}
 		if kind == "table unavailable" {
-			c.ReadBlocks = func() ([2]bool, error) { return [2]bool{}, errors.New("unavailable") }
+			c.ReadBlocks = func() (netbind.FallbackRoutes, error) { return netbind.FallbackRoutes{}, errors.New("unavailable") }
 		}
 		if r := c.Collect(context.Background()); r.State != "BAD" {
 			t.Fatal(kind, r.State)

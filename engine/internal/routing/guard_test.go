@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"network-owned-engine/internal/netbind"
 	"network-owned-engine/internal/runtimecheck"
 )
 
@@ -19,9 +20,24 @@ type kernel struct {
 	defaultRoute Route
 	wifi         bool
 	blocks       [2]bool
+	blockRoute   netbind.FallbackRoutes
+	boot         string
 	hosts        map[string]Route
 	fault        string
 	calls        [][]string
+}
+
+func (k *kernel) routes() netbind.FallbackRoutes {
+	var result netbind.FallbackRoutes
+	for i, present := range k.blocks {
+		if present {
+			result[i] = k.blockRoute[i]
+			if result[i] == (Route{}) {
+				result[i] = fallbackReject
+			}
+		}
+	}
+	return result
 }
 
 func fixture(t *testing.T) (*Guard, *kernel) {
@@ -36,7 +52,9 @@ func fixture(t *testing.T) (*Guard, *kernel) {
 	}
 	g := New(c)
 	k := &kernel{defaultRoute: Route{Gateway: c.WiredGateway, Interface: c.WiredInterface}, hosts: map[string]Route{}}
-	g.ReadBlocks = func() ([2]bool, error) { return k.blocks, nil }
+	k.boot = "11111111-1111-1111-1111-111111111111"
+	g.BootID = func() (string, error) { return k.boot, nil }
+	g.ReadBlocks = func() (netbind.FallbackRoutes, error) { return k.routes(), nil }
 	g.HasIPv4 = func(iface, expected string) (bool, error) {
 		if iface == c.WiFiInterface {
 			return k.wifi, nil
@@ -77,7 +95,7 @@ func fixture(t *testing.T) (*Guard, *kernel) {
 				}
 				for i, sample := range blockSamples {
 					if target == sample && k.blocks[i] {
-						r = Route{Gateway: "127.0.0.1", Interface: "lo0", Reject: true}
+						r = k.routes()[i]
 					}
 				}
 			}
@@ -106,7 +124,14 @@ func fixture(t *testing.T) (*Guard, *kernel) {
 					if op == "add" && !slices.Equal(args, []string{"/sbin/route", "-n", "add", "-net", network, "127.0.0.1", "-reject"}) {
 						t.Fatal("reject route is not a gateway route", args)
 					}
-					k.blocks[i] = op == "add"
+					if op == "delete" && k.routes()[i].Gateway != args[5] {
+						return "", errors.New("gateway mismatch")
+					}
+					if op == "add" && k.blocks[i] {
+						return "", errors.New("route exists")
+					}
+					k.blocks[i] = op == "add" || op == "change"
+					k.blockRoute[i] = Route{}
 					return "", nil
 				}
 			}
@@ -121,7 +146,7 @@ func fixture(t *testing.T) (*Guard, *kernel) {
 
 func (g *Guard) blocksActive() bool {
 	b, err := g.ReadBlocks()
-	return err == nil && b == [2]bool{true, true}
+	return err == nil && b.BothOnLoopback()
 }
 
 func actions(k *kernel) []string {
@@ -336,7 +361,7 @@ func TestUnblockUsesExactEntriesWithShadowedSamples(t *testing.T) {
 	if ok, err := g.Foreign(); !ok || err != nil || k.blocks != [2]bool{} {
 		t.Fatal(ok, err, k.blocks)
 	}
-	g.ReadBlocks = func() ([2]bool, error) { return [2]bool{}, errors.New("unavailable") }
+	g.ReadBlocks = func() (netbind.FallbackRoutes, error) { return netbind.FallbackRoutes{}, errors.New("unavailable") }
 	k.calls = nil
 	if ok, err := g.Foreign(); ok || err == nil || len(actions(k)) > 0 {
 		t.Fatal(ok, err, actions(k))

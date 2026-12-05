@@ -46,7 +46,7 @@ func ParseRoute(raw string) Route {
 
 type Collector struct {
 	Etc, Sbin, Launchd string
-	ReadBlocks         func() ([2]bool, error)
+	ReadBlocks         func() (netbind.FallbackRoutes, error)
 	ObserverProgram    string
 	NativeDNSProgram   string
 	Run                func(context.Context, ...string) (string, error)
@@ -216,11 +216,11 @@ func (c *Collector) Collect(ctx context.Context) Report {
 	foreign := route("1.1.1.1")
 	upper := route("208.67.222.222")
 	blocks, blockErr := c.ReadBlocks()
-	blocked := blockErr == nil && blocks == [2]bool{true, true} && foreign.Reject && upper.Reject && foreign.Interface == "lo0" && upper.Interface == "lo0" && foreign.Gateway == "127.0.0.1" && upper.Gateway == "127.0.0.1"
+	blocked := blockErr == nil && blocks.BothOnLoopback() && foreign == netbind.LoopbackReject() && upper == netbind.LoopbackReject()
 	foreignDown := wifi.Gateway == "" || wifi.Interface != cfg.Foreign.Interface
 	fallback := foreignDown && blocked && defaultRoute.Matches(wired)
 	add("default-route", defaultRoute.String(), defaultRoute.Matches(wifi) || fallback)
-	add("foreign-route", foreign.String(), blockErr == nil && blocks == [2]bool{} && foreign.Matches(wifi) && upper.Matches(wifi) || fallback)
+	add("foreign-route", foreign.String(), blockErr == nil && blocks == (netbind.FallbackRoutes{}) && foreign.Matches(wifi) && upper.Matches(wifi) || fallback)
 	domestic := route("223.5.5.5")
 	add("domestic-route", domestic.String(), wired.Interface == cfg.Domestic.Interface && domestic.Matches(wired))
 	dnsLabel := "homebrew.mxcl.dnsmasq"

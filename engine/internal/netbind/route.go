@@ -5,6 +5,16 @@ import (
 	"strings"
 )
 
+// FallbackRoutes contains the exact unscoped reject route for each half of IPv4.
+// A zero entry means that prefix has no such route.
+type FallbackRoutes [2]Route
+
+func LoopbackReject() Route { return Route{Gateway: "127.0.0.1", Interface: "lo0", Reject: true} }
+
+func (b FallbackRoutes) BothOnLoopback() bool {
+	return b[0] == LoopbackReject() && b[1] == LoopbackReject()
+}
+
 type Route struct {
 	Gateway, Interface string
 	Reject             bool

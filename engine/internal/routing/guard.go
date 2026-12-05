@@ -27,7 +27,7 @@ const ChinaLabel = "system/com.local.china-route"
 var HealthTargets = []string{"223.5.5.5", "119.29.29.29", "124.237.177.164", "139.159.241.37", "8.134.50.24"}
 var blockSamples = []string{"8.8.8.8", "208.67.222.222"}
 var blockNetworks = []string{"0.0.0.0/1", "128.0.0.0/1"}
-var fallbackReject = Route{Gateway: "127.0.0.1", Interface: "lo0", Reject: true}
+var fallbackReject = netbind.LoopbackReject()
 
 type Route = netbind.Route
 
@@ -73,7 +73,8 @@ func (c Config) Validate() error {
 type Guard struct {
 	Config
 	Run        func(...string) (string, error)
-	ReadBlocks func() ([2]bool, error)
+	BootID     func() (string, error)
+	ReadBlocks func() (netbind.FallbackRoutes, error)
 	Lookup     func(context.Context, string) ([]netip.Addr, error)
 	HasIPv4    func(string, string) (bool, error)
 	Sleep      func(context.Context, time.Duration) error
@@ -83,7 +84,7 @@ type Guard struct {
 }
 
 func New(c Config) *Guard {
-	g := &Guard{Config: c, Run: runtimecheck.Run, ReadBlocks: netbind.FallbackBlocks, Now: time.Now, Policy: policy.New(c.ChinaList, c.ExtraList)}
+	g := &Guard{Config: c, Run: runtimecheck.Run, BootID: netbind.RoutingBootID, ReadBlocks: netbind.FallbackBlocks, Now: time.Now, Policy: policy.New(c.ChinaList, c.ExtraList)}
 	g.HasIPv4 = interfaceHasIPv4
 	g.Sleep = func(ctx context.Context, d time.Duration) error {
 		timer := time.NewTimer(d)
@@ -165,13 +166,13 @@ func (g *Guard) matches(target, gateway, iface string) bool {
 	r := g.route(target)
 	return !r.Reject && r.Gateway == gateway && r.Interface == iface
 }
-func (g *Guard) checkBlockSamples(allowed ...Route) error {
+func (g *Guard) checkBlockSamples(want Route) error {
 	for _, ip := range blockSamples {
 		r, err := g.readRoute(ip)
 		if err != nil {
 			return err
 		}
-		if !slices.Contains(allowed, r) {
+		if r != want {
 			return fmt.Errorf("unexpected fallback route for %s", ip)
 		}
 	}
@@ -179,40 +180,64 @@ func (g *Guard) checkBlockSamples(allowed ...Route) error {
 }
 
 // A reject route through the loopback gateway preserves scoped inbound replies.
-func (g *Guard) block() error {
+func (g *Guard) block(wifi Route) error {
 	before, err := g.ReadBlocks()
 	if err != nil {
 		return err
 	}
-	if before != [2]bool{true, true} {
-		for i, network := range blockNetworks {
-			if !before[i] {
-				g.Run("/sbin/route", "-n", "add", "-net", network, "127.0.0.1", "-reject")
+	owned, receiptErr := g.loadOwnership(before, wifi)
+	rebound := Route{Gateway: wifi.Gateway, Interface: g.WiFiInterface, Reject: true}
+	for i, network := range blockNetworks {
+		switch {
+		case before[i] == (Route{}):
+			_, addErr := g.Run("/sbin/route", "-n", "add", "-net", network, fallbackReject.Gateway, "-reject")
+			if addErr == nil && receiptErr == nil {
+				// Persist each confirmed add before the other prefix can block or fail.
+				current, readErr := g.ReadBlocks()
+				if readErr != nil {
+					receiptErr = readErr
+				} else if current[i] == fallbackReject {
+					owned[i] = true
+					receiptErr = g.saveOwnership(owned)
+				}
+			}
+		case receiptErr == nil && owned[i] && wifi.Gateway != "" && before[i] == rebound:
+			current, readErr := g.ReadBlocks()
+			if readErr != nil {
+				receiptErr = readErr
+			} else if current[i] != before[i] {
+				receiptErr = errors.Join(fmt.Errorf("reject route for %s changed before repair", network), g.forgetFallback(&owned, i))
+			} else {
+				g.Run("/sbin/route", "-n", "change", "-net", network, fallbackReject.Gateway, "-ifp", fallbackReject.Interface, "-reject")
 			}
 		}
-		after, err := g.ReadBlocks()
+	}
+	after := before
+	if !before.BothOnLoopback() {
+		after, err = g.ReadBlocks()
 		if err != nil {
-			return err
+			return errors.Join(err, receiptErr)
 		}
-		if after != [2]bool{true, true} {
-			return errors.New("could not install foreign fallback blocks")
-		}
+	}
+	if !after.BothOnLoopback() {
+		return errors.Join(errors.New("could not install both foreign fallback blocks"), receiptErr)
 	}
 	if err := g.checkBlockSamples(fallbackReject); err != nil {
-		return err
+		return errors.Join(err, receiptErr)
 	}
-	if before != [2]bool{true, true} {
+	if !before.BothOnLoopback() {
 		g.Log("foreign fallback blocked while Wi-Fi is unavailable")
 	}
-	return nil
+	return receiptErr
 }
+
 func (g *Guard) verifyWiFiDefault(want Route) error {
 	current, err := g.routeOrAbsent("default")
 	if err != nil {
 		return err
 	}
 	if !current.Matches(want) {
-		return errors.Join(errors.New("Wi-Fi default changed during recovery"), g.block())
+		return errors.Join(errors.New("Wi-Fi default changed during recovery"), g.block(want))
 	}
 	return nil
 }
@@ -222,37 +247,74 @@ func (g *Guard) unblock(want Route) error {
 	if err != nil {
 		return err
 	}
-	if before != [2]bool{} {
-		// A more specific route can already point a sample at Wi-Fi.
-		if err := g.checkBlockSamples(fallbackReject, want); err != nil {
-			return err
-		}
-		if err := g.verifyWiFiDefault(want); err != nil {
-			return err
-		}
-		for i, network := range blockNetworks {
-			if before[i] {
-				g.Run("/sbin/route", "-n", "delete", "-net", network, "127.0.0.1")
+	owned, err := g.loadOwnership(before, want)
+	if err != nil {
+		return err
+	}
+	if before != (netbind.FallbackRoutes{}) {
+		rebound := Route{Gateway: want.Gateway, Interface: want.Interface, Reject: true}
+		for i, r := range before {
+			if r != (Route{}) && r != fallbackReject && !(owned[i] && r == rebound) {
+				return fmt.Errorf("unowned or unexpected reject route for %s", blockNetworks[i])
+			}
+			sample, err := g.readRoute(blockSamples[i])
+			if err != nil {
+				return err
+			}
+			if sample != want && (r == (Route{}) || sample != r) {
+				return fmt.Errorf("unexpected fallback route for %s", blockSamples[i])
 			}
 		}
-		after, err := g.ReadBlocks()
-		if err != nil {
-			return err
-		}
-		if after != [2]bool{} {
-			return errors.New("could not remove foreign fallback blocks")
+		for i, r := range before {
+			if r != (Route{}) {
+				if err := g.removeFallback(i, r, want, &owned); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if err := g.verifyWiFiDefault(want); err != nil {
 		return err
 	}
+	after, err := g.ReadBlocks()
+	if err != nil {
+		return err
+	}
+	if after != (netbind.FallbackRoutes{}) {
+		return errors.New("foreign fallback blocks still present")
+	}
 	if err := g.checkBlockSamples(want); err != nil {
 		return err
 	}
-	if before != [2]bool{} {
+	if before != (netbind.FallbackRoutes{}) {
 		g.Log("foreign fallback blocks removed after Wi-Fi recovered")
 	}
 	return nil
+}
+
+func (g *Guard) removeFallback(i int, observed, want Route, owned *[2]bool) error {
+	if err := g.verifyWiFiDefault(want); err != nil {
+		return err
+	}
+	current, err := g.ReadBlocks()
+	if err != nil {
+		return err
+	}
+	if current[i] != observed {
+		return errors.Join(fmt.Errorf("reject route for %s changed during recovery", blockNetworks[i]), g.forgetFallback(owned, i))
+	}
+	_, deleteErr := g.Run("/sbin/route", "-n", "delete", "-net", blockNetworks[i], observed.Gateway)
+	after, err := g.ReadBlocks()
+	if err != nil {
+		return errors.Join(err, deleteErr)
+	}
+	if after[i] != (Route{}) {
+		if after[i] != observed {
+			deleteErr = errors.Join(deleteErr, g.forgetFallback(owned, i))
+		}
+		return errors.Join(fmt.Errorf("could not remove foreign fallback block %s", blockNetworks[i]), deleteErr)
+	}
+	return g.forgetFallback(owned, i)
 }
 
 // Only a kernel not-found reply establishes absence. A timeout or incomplete
@@ -364,7 +426,7 @@ func (g *Guard) Foreign() (bool, error) {
 	// An interface that is definitely down still needs its fallback barrier,
 	// even when the default route cannot currently be inspected.
 	if !wifiUp {
-		if blockErr := g.block(); blockErr != nil {
+		if blockErr := g.block(Route{}); blockErr != nil {
 			return false, blockErr
 		}
 	}
@@ -381,7 +443,7 @@ func (g *Guard) Foreign() (bool, error) {
 	}
 	if gateway == "" {
 		if wifiUp {
-			if err := g.block(); err != nil {
+			if err := g.block(Route{}); err != nil {
 				return false, err
 			}
 		}
@@ -397,7 +459,7 @@ func (g *Guard) Foreign() (bool, error) {
 	}
 	want := Route{Gateway: gateway, Interface: g.WiFiInterface}
 	if !current.Matches(want) {
-		if err := g.block(); err != nil {
+		if err := g.block(want); err != nil {
 			return false, err
 		}
 		if err := g.rebuildDefault(current, want); err != nil {
