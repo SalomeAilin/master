@@ -13,7 +13,7 @@ func Control(iface string) func(context.Context, string, string, syscall.RawConn
 		if network != "tcp4" && network != "udp4" {
 			return errors.New("IPv4 socket required")
 		}
-		device, err := net.InterfaceByName(iface)
+		device, err := LookupInterface(iface)
 		if err != nil {
 			return err
 		}

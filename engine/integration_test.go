@@ -34,7 +34,7 @@ func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "network-engine-integration.")
 	if err == nil {
 		engineBinary = filepath.Join(dir, "network-domain-engine")
-		build := exec.Command("go", "build", "-o", engineBinary, ".")
+		build := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", engineBinary, ".")
 		build.Stdout, build.Stderr = os.Stdout, os.Stderr
 		err = build.Run()
 	}

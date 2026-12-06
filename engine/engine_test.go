@@ -24,7 +24,7 @@ import (
 	"time"
 )
 
-func fixtureConfig(t *testing.T) Config {
+func fixtureConfig(t testing.TB) Config {
 	t.Helper()
 	dir := t.TempDir()
 	c := Config{Version: 1, Listen: "127.0.0.1:17890", MaxClients: 16, CacheDir: filepath.Join(dir, "cache"),
@@ -391,6 +391,11 @@ func TestRulesAcrossGroupsKeepMembershipAndValidation(t *testing.T) {
 
 func echoServer(t *testing.T) net.Listener {
 	t.Helper()
+	return loopbackServer(t, func(c net.Conn) { io.Copy(c, c) })
+}
+
+func loopbackServer(t testing.TB, handle func(net.Conn)) net.Listener {
+	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -402,13 +407,13 @@ func echoServer(t *testing.T) net.Listener {
 			if err != nil {
 				return
 			}
-			go func() { defer c.Close(); io.Copy(c, c) }()
+			go func() { defer c.Close(); handle(c) }()
 		}
 	}()
 	return listener
 }
 
-func proxyFixture(t *testing.T, e *engine) string {
+func proxyFixture(t testing.TB, e *engine) string {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

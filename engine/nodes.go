@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"network-owned-engine/internal/netbind"
 )
 
 const (
@@ -87,15 +89,15 @@ func (s *nodeSelector) connect(ctx context.Context, p plan) (net.Conn, dialMetri
 }
 
 func (s *nodeSelector) order(p plan) ([]netip.Addr, *nodeHistory, map[netip.Addr]*nodeSample, string) {
-	ordered := slices.Clone(p.ips)
-	if len(ordered) < 2 || len(ordered) > nodeMaxAddresses {
+	if len(p.ips) < 2 || len(p.ips) > nodeMaxAddresses {
 		s.mu.Lock()
 		if history := s.hosts[nodeKey{p.host, p.port, p.iface, p.kind}]; history != nil {
 			s.remove(history)
 		}
 		s.mu.Unlock()
-		return ordered, nil, nil, "dns_order"
+		return p.ips, nil, nil, "dns_order"
 	}
+	ordered := slices.Clone(p.ips)
 	identity, err := s.fingerprint(p.iface)
 	now := s.now()
 	s.mu.Lock()
@@ -238,7 +240,7 @@ func (s *nodeSelector) remove(history *nodeHistory) {
 // Read local interface state only. Address or link-state changes discard timing
 // history; an undetected change with the same addresses ages out after five minutes.
 func interfaceFingerprint(name string) (string, error) {
-	device, err := net.InterfaceByName(name)
+	device, err := netbind.LookupInterface(name)
 	if err != nil {
 		return "", err
 	}
