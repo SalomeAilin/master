@@ -1,9 +1,12 @@
-use crate::config::{Config, Domains, Kind, Line, host};
+use crate::{
+    config::{Config, Domains, Kind, Line},
+    names::{Decisions, Names},
+};
 use anyhow::{Context, Result, ensure};
 use regex::bytes::{RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr},
@@ -14,7 +17,7 @@ use std::{
 pub const LIMIT: usize = 16 << 20;
 const VERIFIED: &str = "# network-domain-engine verified IPv4 list v1\n";
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -31,39 +34,50 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 #[derive(Default)]
-struct Ranges(Vec<(u32, u32)>);
+pub(super) struct Ranges(pub(super) Vec<(u32, u32)>);
+pub(super) fn network(value: &str, strict: bool) -> Result<Option<(Ipv4Addr, u32)>> {
+    let (address, mask) = value.split_once('/').unwrap_or((value, "32"));
+    ensure!(strict || value.contains('/'), "missing CIDR prefix");
+    let ip = address.parse::<IpAddr>()?;
+    let bits = if strict && mask.contains('.') {
+        let x = u32::from(mask.parse::<Ipv4Addr>()?);
+        let m = if x != 0 && x.leading_zeros() > 0 {
+            !x
+        } else {
+            x
+        };
+        ensure!(
+            m.leading_ones() + m.trailing_zeros() == 32,
+            "noncontiguous mask"
+        );
+        m.leading_ones()
+    } else {
+        ensure!(
+            mask.bytes().all(|c| c.is_ascii_digit()),
+            "invalid network prefix"
+        );
+        mask.parse::<u32>()?
+    };
+    let IpAddr::V4(ip) = ip else {
+        ensure!(!strict && bits <= 128, "IPv4 policy required");
+        return Ok(None);
+    };
+    ensure!(bits <= 32, "invalid IPv4 prefix");
+    let start = u32::from(ip);
+    let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+    ensure!(!strict || start & !mask == 0, "noncanonical address policy");
+    Ok(Some((ip, bits)))
+}
 impl Ranges {
     fn add(&mut self, value: &str, strict: bool) -> Result<()> {
-        let (address, mask) = value.split_once('/').unwrap_or((value, "32"));
-        ensure!(strict || value.contains('/'), "missing CIDR prefix");
-        let ip = address.parse::<IpAddr>()?;
-        let bits = if strict && mask.contains('.') {
-            let x = u32::from(mask.parse::<Ipv4Addr>()?);
-            let m = if x != 0 && x.leading_zeros() > 0 {
-                !x
-            } else {
-                x
-            };
-            ensure!(
-                m.leading_ones() + m.trailing_zeros() == 32,
-                "noncontiguous mask"
-            );
-            m.leading_ones()
-        } else {
-            mask.parse::<u32>()?
-        };
-        let IpAddr::V4(ip) = ip else {
-            ensure!(!strict && bits <= 128, "IPv4 policy required");
-            return Ok(());
-        };
-        ensure!(bits <= 32, "invalid IPv4 prefix");
-        let start = u32::from(ip);
-        let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-        ensure!(!strict || start & !mask == 0, "noncanonical address policy");
-        self.0.push((start & mask, start | !mask));
+        if let Some((ip, bits)) = network(value, strict)? {
+            let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+            let start = u32::from(ip);
+            self.0.push((start & mask, start | !mask));
+        }
         Ok(())
     }
-    fn merge(&mut self) {
+    pub(super) fn merge(&mut self) {
         self.0.sort_unstable();
         self.0.dedup_by(|next, prev| {
             if next.0 > prev.1.saturating_add(1) {
@@ -74,7 +88,7 @@ impl Ranges {
         });
         self.0.shrink_to_fit();
     }
-    fn contains(&self, ip: Ipv4Addr) -> bool {
+    pub(super) fn contains(&self, ip: Ipv4Addr) -> bool {
         let x = u32::from(ip);
         let at = self.0.partition_point(|&(_, hi)| hi < x);
         self.0.get(at).is_some_and(|&(lo, _)| lo <= x)
@@ -83,8 +97,8 @@ impl Ranges {
 
 #[derive(Default)]
 struct Set {
-    exact: HashSet<String>,
-    suffix: HashSet<String>,
+    exact: Names,
+    suffix: Names,
     keywords: Vec<String>,
     regex: Option<RegexSet>,
     ranges: Ranges,
@@ -101,6 +115,8 @@ impl Set {
     fn compile(rules: Vec<Domains>, kind: Option<Kind>) -> Result<Self> {
         let mut set = Set::default();
         let mut patterns = Vec::new();
+        let mut exact = Vec::new();
+        let mut suffix = Vec::new();
         for d in rules {
             let domains = d.domain.len()
                 + d.domain_suffix.len()
@@ -116,12 +132,8 @@ impl Set {
                     "wrong rule type"
                 );
             }
-            for s in d.domain {
-                set.exact.insert(host(&s)?);
-            }
-            for s in d.domain_suffix {
-                set.suffix.insert(host(&s)?);
-            }
+            exact.extend(d.domain);
+            suffix.extend(d.domain_suffix);
             ensure!(
                 d.domain_keyword.iter().all(|s| !s.is_empty()),
                 "empty keyword"
@@ -132,6 +144,8 @@ impl Set {
                 set.ranges.add(&cidr, false)?;
             }
         }
+        set.exact = Names::build(exact)?;
+        set.suffix = Names::build(suffix)?;
         if !patterns.is_empty() {
             set.regex = Some(RegexSetBuilder::new(patterns).unicode(false).build()?);
         }
@@ -156,9 +170,10 @@ impl Set {
     fn matches(&self, name: &str) -> bool {
         self.exact.contains(name)
             || self.suffix.contains(name)
-            || name
-                .match_indices('.')
-                .any(|(i, _)| self.suffix.contains(&name[i + 1..]))
+            || !self.suffix.is_empty()
+                && name
+                    .match_indices('.')
+                    .any(|(i, _)| self.suffix.contains(&name[i + 1..]))
             || self.keywords.iter().any(|w| name.contains(w))
             || self
                 .regex
@@ -172,28 +187,26 @@ struct Signature(u64, u64, i64, i64, i64, i64, u64);
 
 struct Policy {
     files: [PathBuf; 2],
-    signature: Option<Vec<Signature>>,
+    signature: Option<[Signature; 2]>,
     active: Option<Ranges>,
 }
 
 impl Policy {
-    fn signature(&self) -> Result<Vec<Signature>> {
-        self.files
-            .iter()
-            .map(|path| {
-                let m = fs::symlink_metadata(path)?;
-                ensure!(m.is_file(), "invalid policy file");
-                Ok(Signature(
-                    m.dev(),
-                    m.ino(),
-                    m.mtime(),
-                    m.mtime_nsec(),
-                    m.ctime(),
-                    m.ctime_nsec(),
-                    m.size(),
-                ))
-            })
-            .collect()
+    fn signature(&self) -> Result<[Signature; 2]> {
+        let stat = |path: &Path| -> Result<Signature> {
+            let m = fs::symlink_metadata(path)?;
+            ensure!(m.is_file(), "invalid policy file");
+            Ok(Signature(
+                m.dev(),
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.size(),
+            ))
+        };
+        Ok([stat(&self.files[0])?, stat(&self.files[1])?])
     }
     fn refresh(&mut self) -> Result<()> {
         let signature = self.signature()?;
@@ -234,7 +247,7 @@ pub struct Rules {
     sets: HashMap<Kind, Set>,
     policy: Option<Policy>,
     cache: PathBuf,
-    names: HashMap<String, Option<Line>>,
+    names: Decisions,
 }
 
 impl Rules {
@@ -268,7 +281,7 @@ impl Rules {
             china,
             sets,
             cache: c.cache_directory.clone(),
-            names: HashMap::new(),
+            names: Decisions::default(),
         })
     }
     pub fn private_cache(&self) -> Result<()> {
@@ -281,22 +294,16 @@ impl Rules {
         Ok(())
     }
     pub fn domain(&mut self, name: &str) -> Option<Line> {
-        if let Some(hit) = self.names.get(name) {
-            return *hit;
-        }
-        let line = [
-            (&self.protected, Line::Foreign),
-            (&self.local, Line::Domestic),
-            (&self.sets[&Kind::Foreign], Line::Foreign),
-            (&self.sets[&Kind::Domestic], Line::Domestic),
-        ]
-        .into_iter()
-        .find_map(|(s, l)| s.matches(name).then_some(l));
-        if self.names.len() >= 512 {
-            self.names.clear();
-        }
-        self.names.insert(name.to_owned(), line);
-        line
+        self.names.resolve(name, || {
+            [
+                (&self.protected, Line::Foreign),
+                (&self.local, Line::Domestic),
+                (&self.sets[&Kind::Foreign], Line::Foreign),
+                (&self.sets[&Kind::Domestic], Line::Domestic),
+            ]
+            .into_iter()
+            .find_map(|(s, l)| s.matches(name).then_some(l))
+        })
     }
     fn managed(&mut self) -> Option<&Ranges> {
         let p = self.policy.as_mut()?;

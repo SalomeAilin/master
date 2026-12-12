@@ -1,0 +1,306 @@
+//! Exercise the actual executable with inherited loopback sockets and local rules.
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    net::{SocketAddr, TcpListener},
+    os::unix::{
+        fs::PermissionsExt,
+        io::{AsRawFd, FromRawFd, OwnedFd},
+        process::CommandExt,
+    },
+    path::Path,
+    process::{Child, Command},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::{sleep, timeout},
+};
+
+const EXE: &str = env!("CARGO_BIN_EXE_network-domain-proxy");
+const WAIT: Duration = Duration::from_secs(6);
+
+struct Worker(Child);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.0.try_wait().is_ok_and(|s| s.is_none()) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+async fn until(mut condition: impl FnMut() -> bool) -> Result<()> {
+    timeout(WAIT, async {
+        while !condition() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("timed out waiting for child")
+}
+
+impl Worker {
+    async fn start(dir: &Path, listener: &TcpListener, limit: u64) -> Result<Self> {
+        let file = fs::File::open(dir.join("input.json"))?;
+        let log = dir.join("service.log");
+        let dup = |fd| -> Result<OwnedFd> {
+            // Keep both sources above the child's target descriptors.
+            let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5) };
+            ensure!(raw >= 0, "cannot duplicate test descriptor");
+            Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+        };
+        let config = dup(file.as_raw_fd())?;
+        let socket = dup(listener.as_raw_fd())?;
+        let mut cmd = Command::new(EXE);
+        cmd.args([
+            "run",
+            "-c",
+            "/dev/fd/3",
+            "--listen-fd=4",
+            "--disable-color",
+            "--log-file",
+        ])
+        .arg(&log)
+        .arg("--log-max-size")
+        .arg(limit.to_string())
+        .args(["--log-max-backups", "3"]);
+        // dup2 is async-signal-safe. The child owns 3 and 4 after exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(config.as_raw_fd(), 3) < 0 || libc::dup2(socket.as_raw_fd(), 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = Self(cmd.spawn()?);
+        eprintln!(
+            "loopback worker PID {} exits at test teardown",
+            child.0.id()
+        );
+        until(|| fs::read_to_string(&log).is_ok_and(|s| s.contains("\"event\":\"started\"")))
+            .await?;
+        Ok(child)
+    }
+    async fn stop(mut self) -> Result<()> {
+        ensure!(self.0.try_wait()?.is_none(), "unexpected child exit");
+        // This child remains unreaped until wait below.
+        ensure!(
+            unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) } == 0,
+            "signal failed"
+        );
+        until(|| self.0.try_wait().is_ok_and(|s| s.is_some())).await?;
+        ensure!(self.0.wait()?.success(), "proxy did not exit cleanly");
+        Ok(())
+    }
+}
+
+fn rules(kind: &str, revision: usize) -> String {
+    match (kind, revision) {
+        ("china", _) => r#"{"version":2,"rules":[{"ip_cidr":["223.5.5.0/24"]}]}"#,
+        ("foreign", _) => r#"{"version":2,"rules":[{"domain":["foreign.test"]}]}"#,
+        ("domestic", 0) => r#"{"version":2,"rules":[{"domain":["domestic.test"]}]}"#,
+        ("domestic", 1) => r#"{"version":2,"rules":[{"domain":["domestic.test","changed.test"]}]}"#,
+        _ => "corrupt",
+    }
+    .to_string()
+}
+
+fn setup(dir: &Path, server: SocketAddr) -> Result<TcpListener> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let path = dir.join("input.json");
+    let mut sources = Vec::new();
+    for kind in ["domestic", "foreign", "china"] {
+        let seed = dir.join(format!("{kind}.json"));
+        fs::write(&seed, rules(kind, 0))?;
+        sources.push(json!({"kind":kind,"url":format!("http://{server}/{kind}"),"seed":seed,"interval":"200ms"}));
+    }
+    let names = json!({"protected.test":["223.5.5.5"],"local.test":["1.1.1.1"],"foreign.test":["223.5.5.5"],
+        "domestic.test":["1.1.1.1"],"changed.test":["1.1.1.1"],"cn.test":["223.5.5.5"],"other.test":["1.1.1.1"],
+        "bad.test":["127.0.0.1"],"second.test":["1.1.1.1"]});
+    let mut other = names.clone();
+    other["second.test"] = json!(["127.0.0.1"]);
+    // These names exceed IFNAMSIZ. No real dial can succeed.
+    let input = json!({
+        "version":1,"listen":listener.local_addr()?,"cache_directory":dir.join("cache"),
+        "domestic":{"interface":"missing-domestic-fixture","dns":{"hosts":names}},
+        "foreign":{"interface":"missing-foreign-fixture","dns":{"hosts":other}},
+        "protected_foreign":{"domain_suffix":["protected.test"]},
+        "local_domestic":{"domain_suffix":["local.test"]},"rule_sources":sources
+    });
+    fs::write(&path, serde_json::to_vec(&input)?)?;
+    ensure!(
+        Command::new(EXE)
+            .args(["check", "-c"])
+            .arg(path)
+            .status()?
+            .success(),
+        "invalid test config"
+    );
+    Ok(listener)
+}
+
+async fn request(addr: SocketAddr, host: &str) -> Result<()> {
+    timeout(WAIT, async {
+        let mut s = TcpStream::connect(addr).await?;
+        s.write_all(
+            format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        let mut reply = [0; 12];
+        s.read_exact(&mut reply).await?;
+        ensure!(&reply == b"HTTP/1.1 502", "expected a closed destination");
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn inherited_listener_private_rotation_and_signal() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let listener = setup(dir, "127.0.0.1:1".parse()?)?;
+    let worker = Worker::start(dir, &listener, 1024).await?;
+    for _ in 0..40 {
+        request(listener.local_addr()?, "127.0.0.1").await?;
+    }
+    worker.stop().await?;
+    let mut count = 0;
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !path
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .starts_with(b"service.log")
+        {
+            continue;
+        }
+        count += 1;
+        let m = fs::metadata(&path)?;
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        assert!(m.len() <= 1024);
+        for line in fs::read_to_string(path)?.lines() {
+            let record: Value = serde_json::from_str(line)?;
+            assert!(record["time"].is_string());
+            assert_ne!(record["event"], "route");
+        }
+    }
+    assert_eq!(count, 4);
+    let input = dir.join("input.json");
+    fs::write(&input, "broken")?;
+    let log = dir.join("service.log");
+    let failed = Command::new(EXE)
+        .args(["run", "-c"])
+        .arg(input)
+        .args(["--log-max-size", "1024", "--log-file"])
+        .arg(&log)
+        .output()?;
+    assert!(!failed.status.success());
+    assert!(fs::read_to_string(log)?.contains("startup_failed"));
+    Ok(())
+}
+
+async fn assert_route(dir: &Path, addr: SocketAddr, name: &str, line: Option<&str>) -> Result<()> {
+    let path = dir.join("service.log");
+    let start = fs::metadata(&path)?.len() as usize;
+    request(addr, name).await?;
+    let data = fs::read_to_string(&path)?;
+    let mut actual = None;
+    let mut rejected = false;
+    for row in data[start..].lines() {
+        let v: Value = serde_json::from_str(row)?;
+        match v["event"].as_str() {
+            Some("route") => {
+                assert_eq!(v["target"], format!("{name}:443"));
+                actual = Some(v["outbound"].as_str().unwrap().to_owned());
+            }
+            Some("rejected") => rejected = true,
+            Some("connected") => panic!("missing interface must fail closed"),
+            _ => {}
+        }
+    }
+    assert!(rejected);
+    assert_eq!(actual.as_deref(), line, "{name}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_rejects_bad_data_and_restart_uses_cache() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let listener = setup(dir, server.local_addr()?)?;
+    let addr = listener.local_addr()?;
+    let revision = Arc::new(AtomicUsize::new(0));
+    let current = revision.clone();
+    let service = tokio::spawn(async move {
+        while let Ok((mut s, _)) = server.accept().await {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 4096 {
+                request.push(s.read_u8().await?);
+            }
+            let path = std::str::from_utf8(&request)?
+                .split_ascii_whitespace()
+                .nth(1)
+                .context("path")?;
+            let body = rules(path.trim_start_matches('/'), current.load(Ordering::SeqCst));
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let worker = Worker::start(dir, &listener, 1 << 20).await?;
+    for name in [
+        "protected.test",
+        "foreign.test",
+        "other.test",
+        "changed.test",
+    ] {
+        assert_route(dir, addr, name, Some("foreign")).await?;
+    }
+    for name in ["local.test", "domestic.test", "cn.test"] {
+        assert_route(dir, addr, name, Some("domestic")).await?;
+    }
+    for name in ["bad.test", "second.test"] {
+        assert_route(dir, addr, name, None).await?;
+    }
+    revision.store(1, Ordering::SeqCst);
+    until(|| {
+        ["domestic", "foreign", "china"].into_iter().all(|kind| {
+            fs::read_to_string(dir.join(format!("cache/{kind}.json")))
+                .is_ok_and(|s| s == rules(kind, 1))
+        })
+    })
+    .await?;
+    assert_route(dir, addr, "changed.test", Some("domestic")).await?;
+    revision.store(2, Ordering::SeqCst);
+    let log = dir.join("service.log");
+    until(|| fs::read_to_string(&log).is_ok_and(|s| s.contains("rule_update_failed"))).await?;
+    assert_route(dir, addr, "changed.test", Some("domestic")).await?;
+    worker.stop().await?;
+    service.abort();
+    assert!(service.await.unwrap_err().is_cancelled());
+    fs::remove_file(&log)?;
+    for kind in ["domestic", "foreign", "china"] {
+        fs::remove_file(dir.join(format!("{kind}.json")))?;
+    }
+    let worker = Worker::start(dir, &listener, 1 << 20).await?;
+    assert_route(dir, addr, "changed.test", Some("domestic")).await?;
+    worker.stop().await
+}

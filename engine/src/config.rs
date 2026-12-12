@@ -35,7 +35,7 @@ impl Kind {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub kind: Kind,
@@ -185,6 +185,10 @@ impl Config {
 }
 
 pub fn host(s: &str) -> Result<String> {
+    Ok(checked(s)?.to_ascii_lowercase())
+}
+
+pub fn checked(s: &str) -> Result<&str> {
     let s = s.strip_suffix('.').unwrap_or(s);
     ensure!(
         s.len() <= 253
@@ -198,7 +202,7 @@ pub fn host(s: &str) -> Result<String> {
             }),
         "invalid IPv4 destination or hostname"
     );
-    Ok(s.to_ascii_lowercase())
+    Ok(s)
 }
 
 pub fn public(ip: Ipv4Addr) -> bool {

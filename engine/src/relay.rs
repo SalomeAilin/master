@@ -1,6 +1,7 @@
 use std::{cell::Cell, io, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::TcpStream,
     time::{Instant, sleep_until},
 };
 
@@ -34,22 +35,34 @@ async fn pump(
     }
 }
 
-pub async fn relay<A, B>(a: A, b: B) -> io::Result<()>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
-    transfer(a, b, Duration::from_secs(300), Duration::from_secs(30)).await
+pub async fn tunnel(client: BufReader<TcpStream>, mut upstream: TcpStream) -> io::Result<()> {
+    // Keep at most one small prefetched frame. Empty slices do not allocate.
+    let first = client.buffer().to_vec();
+    let mut stream = client.into_inner();
+    let (read, write) = stream.split();
+    relay((first.as_slice().chain(read), write), upstream.split()).await
 }
 
-async fn transfer<A, B>(a: A, b: B, idle: Duration, linger: Duration) -> io::Result<()>
-where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
-{
+pub async fn relay(
+    client: (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    upstream: (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+) -> io::Result<()> {
+    transfer(
+        client,
+        upstream,
+        Duration::from_secs(300),
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn transfer(
+    (ar, aw): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    (br, bw): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    idle: Duration,
+    linger: Duration,
+) -> io::Result<()> {
     let moved = Cell::new(Instant::now());
-    let (ar, aw) = tokio::io::split(a);
-    let (br, bw) = tokio::io::split(b);
     let upload = pump(ar, bw, &moved);
     let download = pump(br, aw, &moved);
     tokio::pin!(upload, download);
@@ -93,9 +106,12 @@ mod tests {
             } else {
                 limit
             };
-            let result = tokio::time::timeout(Duration::from_secs(2), transfer(a, b, idle, limit))
-                .await
-                .unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                transfer(tokio::io::split(a), tokio::io::split(b), idle, limit),
+            )
+            .await
+            .unwrap();
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
             assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
             assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);

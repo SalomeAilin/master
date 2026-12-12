@@ -183,16 +183,18 @@ impl Log {
     fn record(&self, event: Event<'_>) -> Result<()> {
         #[derive(Serialize)]
         struct Record<'a> {
-            time: String,
+            time: &'a str,
             #[serde(flatten)]
             event: Event<'a>,
         }
+        let mut stamp = io::Cursor::new([0u8; 40]);
+        OffsetDateTime::now_utc().format_into(&mut stamp, &Rfc3339)?;
         let mut buf = self.buf.borrow_mut();
         buf.clear();
         serde_json::to_writer(
             &mut *buf,
             &Record {
-                time: OffsetDateTime::now_utc().format(&Rfc3339)?,
+                time: std::str::from_utf8(&stamp.get_ref()[..stamp.position() as usize])?,
                 event,
             },
         )?;

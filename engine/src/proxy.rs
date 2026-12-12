@@ -4,7 +4,7 @@ use crate::{
     http::Pool,
     logs::{Event, Log},
     net, nodes,
-    relay::relay,
+    relay::tunnel,
     rules::Rules,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::Semaphore,
     task::spawn_local,
@@ -176,7 +176,7 @@ impl Engine {
         }
     }
 
-    async fn socks(&self, mut client: TcpStream, from: SocketAddr) -> Result<()> {
+    async fn socks(&self, mut client: BufReader<TcpStream>, from: SocketAddr) -> Result<()> {
         let id = self.incoming(from, "socks5");
         let (name, port) = timeout(Duration::from_secs(10), negotiate(&mut client)).await??;
         let plan = match self.resolve(id, &name, port).await {
@@ -202,7 +202,7 @@ impl Engine {
         response[4..8].copy_from_slice(&bound.ip().octets());
         response[8..].copy_from_slice(&bound.port().to_be_bytes());
         client.write_all(&response).await?;
-        relay(client, stream).await?;
+        tunnel(client, stream).await?;
         Ok(())
     }
 
@@ -224,12 +224,16 @@ impl Engine {
             let engine = self.clone();
             let _ = client.set_nodelay(true);
             spawn_local(async move {
-                let mut first = [0u8];
-                if let Ok(Ok(1)) = timeout(Duration::from_secs(10), client.peek(&mut first)).await {
-                    if first[0] == 5 {
-                        let _ = engine.socks(client, from).await;
-                    } else {
-                        crate::http::serve(engine, client, from, token).await;
+                // Reuse the first read for protocol detection and negotiation.
+                // A complete SOCKS request occupies at most 262 bytes.
+                let mut client = BufReader::with_capacity(262, client);
+                if let Ok(Ok(first)) = timeout(Duration::from_secs(10), client.fill_buf()).await {
+                    match first.first() {
+                        None => {}
+                        Some(5) => {
+                            let _ = engine.socks(client, from).await;
+                        }
+                        _ => crate::http::serve(engine, client, from, token).await,
                     }
                 }
             });
@@ -237,12 +241,12 @@ impl Engine {
     }
 }
 
-async fn reply(s: &mut TcpStream, code: u8) -> Result<()> {
+async fn reply(s: &mut (impl AsyncWrite + Unpin), code: u8) -> Result<()> {
     s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
     Ok(())
 }
 
-async fn negotiate(s: &mut TcpStream) -> Result<(String, u16)> {
+async fn negotiate(s: &mut BufReader<TcpStream>) -> Result<(String, u16)> {
     ensure!(s.read_u8().await? == 5, "unsupported SOCKS version");
     let count = s.read_u8().await? as usize;
     let mut data = [0; 255];

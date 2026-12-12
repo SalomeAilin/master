@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-fn fixture(root: &std::path::Path) -> Result<(Config, Rules, Rc<Log>)> {
+pub(super) fn fixture(root: &std::path::Path) -> Result<(Config, Rules, Rc<Log>)> {
     let mut sources = vec![];
     for kind in ["domestic", "foreign", "china"] {
         let seed = root.join(format!("{kind}.json"));
@@ -254,7 +254,7 @@ async fn absolute_http_strips_proxy_headers_and_reuses_connection() -> Result<()
         .await?
 }
 
-// The ordinary executable cannot redirect a dial. Only the Go benchmark starts
+// The ordinary executable cannot redirect a dial. Only the benchmark starts
 // this test binary with a loopback listener, fixed answers and an echo endpoint.
 #[tokio::test]
 #[ignore]

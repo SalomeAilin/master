@@ -26,7 +26,6 @@ func managementCommand(arguments []string) error {
 	return errors.New("unknown command")
 }
 
-// Keep the reference proxy out of the Rust release's executable call graph.
 func command(arguments []string) error {
 	if len(arguments) == 0 {
 		return errors.New("proxy command required")

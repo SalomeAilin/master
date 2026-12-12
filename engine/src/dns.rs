@@ -12,12 +12,14 @@ use hyper::{Request, Response, StatusCode, body::Incoming, client::conn::http1, 
 use hyper_util::rt::TokioIo;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::{Ipv4Addr, SocketAddrV4},
+    rc::Rc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    sync::OnceCell,
     task::spawn_local,
     time::timeout,
 };
@@ -42,13 +44,115 @@ async fn body(response: Response<Incoming>, limit: usize) -> Result<Bytes> {
         .to_bytes())
 }
 
+const MAX_ANSWERS: usize = 4096;
+
+#[derive(Default)]
+struct Answers {
+    entries: HashMap<Rc<str>, (Instant, Vec<Ipv4Addr>)>,
+    expiry: BTreeSet<(Instant, Rc<str>)>,
+}
+
+impl Answers {
+    fn get(&mut self, host: &str, now: Instant) -> Option<Vec<Ipv4Addr>> {
+        // Reclaim expired entries on demand. Bound the work of any one
+        // query after sleep, and never serve an expired answer left behind.
+        for _ in 0..8 {
+            if self.expiry.first().is_none_or(|(until, _)| *until > now) {
+                break;
+            }
+            self.evict();
+        }
+        self.entries
+            .get(host)
+            .filter(|(until, _)| *until > now)
+            .map(|(_, ips)| ips.clone())
+    }
+
+    fn evict(&mut self) {
+        if let Some((_, key)) = self.expiry.pop_first() {
+            self.entries.remove(&key);
+        }
+    }
+
+    fn insert(&mut self, host: &str, until: Instant, ips: Vec<Ipv4Addr>) {
+        let key = if let Some((key, (old, _))) = self.entries.remove_entry(host) {
+            self.expiry.remove(&(old, key.clone()));
+            key
+        } else {
+            if self.entries.len() >= MAX_ANSWERS {
+                self.evict();
+            }
+            Rc::from(host)
+        };
+        self.expiry.insert((until, key.clone()));
+        self.entries.insert(key, (until, ips));
+    }
+}
+
+type SharedAnswer = Rc<OnceCell<Result<Vec<Ipv4Addr>, String>>>;
+
+#[derive(Default)]
+struct Flights(RefCell<HashMap<String, SharedAnswer>>);
+
+struct Lease<'a> {
+    flights: &'a Flights,
+    name: &'a str,
+    cell: SharedAnswer,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        // Remove completed work immediately, including zero-TTL answers.
+        // A cancelled initializer can leave a waiter to take over.
+        let mut map = self.flights.0.borrow_mut();
+        if (self.cell.initialized() || Rc::strong_count(&self.cell) == 2)
+            && map
+                .get(self.name)
+                .is_some_and(|v| Rc::ptr_eq(v, &self.cell))
+        {
+            map.remove(self.name);
+        }
+    }
+}
+
+impl Flights {
+    async fn lookup(
+        &self,
+        name: &str,
+        query: impl Future<Output = Result<Vec<Ipv4Addr>>>,
+    ) -> Result<Vec<Ipv4Addr>> {
+        let cell = {
+            let mut map = self.0.borrow_mut();
+            match map.get(name) {
+                Some(cell) => cell.clone(),
+                None => {
+                    let cell = Rc::new(OnceCell::new());
+                    map.insert(name.to_owned(), cell.clone());
+                    cell
+                }
+            }
+        };
+        let lease = Lease {
+            flights: self,
+            name,
+            cell,
+        };
+        let value = lease
+            .cell
+            .get_or_init(|| async { query.await.map_err(|err| format!("{err:#}")) })
+            .await;
+        value.clone().map_err(anyhow::Error::msg)
+    }
+}
+
 pub struct Outbound {
     pub iface: String,
     pub nodes: RefCell<Nodes>,
     dns: Dns,
     tls: TlsConnector,
     idle: RefCell<Option<(Instant, Sender)>>,
-    answers: RefCell<HashMap<String, (Instant, Vec<Ipv4Addr>)>>,
+    answers: RefCell<Answers>,
+    flights: Flights,
 }
 
 pub fn validate(ips: &[Ipv4Addr]) -> Result<()> {
@@ -71,6 +175,7 @@ impl Outbound {
             tls: tls.into(),
             idle: RefCell::default(),
             answers: RefCell::default(),
+            flights: Flights::default(),
         })
     }
 
@@ -126,26 +231,25 @@ impl Outbound {
             validate(ips)?;
             return Ok(ips.clone());
         }
-        if let Some((until, ips)) = self.answers.borrow().get(host)
-            && Instant::now() < *until
-        {
-            return Ok(ips.clone());
+        if let Some(ips) = self.answers.borrow_mut().get(host, Instant::now()) {
+            return Ok(ips);
         }
-        let (ips, ttl) = timeout(Duration::from_secs(5), self.query(host)).await??;
-        validate(&ips)?;
-        if !ttl.is_zero() {
-            let mut map = self.answers.borrow_mut();
-            if map.len() >= 4096 {
-                map.retain(|_, (until, _)| *until > Instant::now());
-                if map.len() >= 4096
-                    && let Some(key) = map.keys().next().cloned()
-                {
-                    map.remove(&key);
+        // Each egress has its own in-flight queries. A domestic classification
+        // must never satisfy the subsequent foreign lookup for the same name.
+        timeout(
+            Duration::from_secs(5),
+            self.flights.lookup(host, async {
+                let (ips, ttl) = self.query(host).await?;
+                validate(&ips)?;
+                if !ttl.is_zero() {
+                    self.answers
+                        .borrow_mut()
+                        .insert(host, Instant::now() + ttl, ips.clone());
                 }
-            }
-            map.insert(host.to_owned(), (Instant::now() + ttl, ips.clone()));
-        }
-        Ok(ips)
+                Ok(ips)
+            }),
+        )
+        .await?
     }
 
     pub async fn fetch(
@@ -275,6 +379,68 @@ fn parse_answers(host: &str, data: &[u8]) -> Result<(Vec<Ipv4Addr>, Duration)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn concurrent_misses_share_only_one_egress_and_reclaim_on_cancel() -> Result<()> {
+        let a = Flights::default();
+        let b = Flights::default();
+        let queries = std::cell::Cell::new(0);
+        let work = |ip: Ipv4Addr| {
+            let queries = &queries;
+            async move {
+                queries.set(queries.get() + 1);
+                tokio::task::yield_now().await;
+                Ok(vec![ip])
+            }
+        };
+        let local = Ipv4Addr::new(223, 5, 5, 5);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let (x, y, z) = tokio::join!(
+            a.lookup("h", work(local)),
+            a.lookup("h", work(local)),
+            b.lookup("h", work(remote))
+        );
+        assert_eq!((x?, y?, z?), (vec![local], vec![local], vec![remote]));
+        assert_eq!(queries.get(), 2);
+        assert!(a.0.borrow().is_empty() && b.0.borrow().is_empty());
+        assert!(
+            timeout(
+                Duration::from_millis(5),
+                a.lookup("h", std::future::pending())
+            )
+            .await
+            .is_err()
+        );
+        assert!(a.0.borrow().is_empty());
+        assert!(a.lookup("h", async { bail!("closed") }).await.is_err());
+        assert!(a.0.borrow().is_empty());
+        assert_eq!(a.lookup("h", work(local)).await?, vec![local]);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_and_expiry_do_not_evict_the_new_answer() {
+        let now = Instant::now();
+        let mut cache = Answers::default();
+        let ip = Ipv4Addr::new(1, 1, 1, 1);
+        for i in 0..MAX_ANSWERS {
+            cache.insert(
+                &format!("name-{i}"),
+                now + Duration::from_secs(i as u64),
+                vec![ip],
+            );
+        }
+        cache.insert("name-0", now + Duration::from_secs(7200), vec![ip]);
+        cache.insert("new", now + Duration::from_secs(3600), vec![ip]);
+        assert_eq!(cache.expiry.len(), MAX_ANSWERS);
+        assert_eq!(cache.entries.len(), MAX_ANSWERS);
+        assert_eq!(cache.get("name-1", now), None);
+        let after = now + Duration::from_secs(5000);
+        assert_eq!(cache.get("new", after), None);
+        assert_eq!(cache.entries.len(), MAX_ANSWERS - 8);
+        assert_eq!(cache.get("name-0", after), Some(vec![ip]));
+        assert_eq!(cache.entries.len(), cache.expiry.len());
+    }
+
     #[test]
     fn ignores_unrelated_addresses_and_caps_ttl() -> Result<()> {
         let mut msg = b"\0\0\x81\x80\0\x01\0\x02\0\0\0\0\x01a\x04test\0\0\x01\0\x01".to_vec();
