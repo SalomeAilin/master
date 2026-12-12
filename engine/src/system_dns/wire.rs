@@ -28,7 +28,6 @@ fn filtered(rr: &Record) -> bool {
     if rr.record_type() == RecordType::AAAA {
         return true;
     }
-    // Without DNSSEC validation Hickory exposes RRSIG as opaque wire data.
     matches!(rr.data(), RData::Unknown{code,rdata} if u16::from(*code)==46 && rdata.anything().starts_with(&[0,28]))
 }
 
@@ -146,8 +145,6 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Input> {
     Ok(Input::Query(Box::new(q)))
 }
 
-// Follow only CNAME edges reachable from the question. An unrelated A record
-// must never feed a host route into the DNS observer.
 fn addresses(m: &Message) -> Box<[Ipv4Addr]> {
     if m.response_code() != NoError
         || m.answers().is_empty()
@@ -213,8 +210,6 @@ fn lifetime(m: &Message) -> u32 {
     m.all_sections().map(Record::ttl).min().unwrap_or(0)
 }
 
-// This index is built once, only over our own re-encoded reply. On a hit
-// we copy the packet and patch its TTLs without rebuilding a record tree.
 fn skip_name(data: &[u8], mut i: usize) -> Result<usize> {
     loop {
         let n = *data.get(i).context("short encoded name")? as usize;
@@ -291,8 +286,6 @@ impl Packet {
         }
         let mut out = self.wire.to_vec();
         out[..2].copy_from_slice(&q.id().to_be_bytes());
-        // The first name follows the header, so the encoder cannot use a
-        // backward pointer. Preserve the client's case without shifting bytes.
         let mut i = 12;
         for label in q.queries()[0].name().iter() {
             ensure!(

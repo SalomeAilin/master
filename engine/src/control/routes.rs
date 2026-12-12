@@ -198,8 +198,6 @@ impl<'a> Guard<'a> {
         }
         Ok(owned)
     }
-    // A changed gateway after DHCP is valid only for a route attributed to
-    // this boot and this interface pair. A snapshot alone never grants ownership.
     fn reconcile(&mut self, table: &Blocks, gateway: Option<Ipv4Addr>) -> Result<[bool; 2]> {
         let original = self.read();
         let mut owned = [false; 2];
@@ -599,8 +597,6 @@ impl Policy {
         if pending() || !self.allows([CHINA, EXTRA], ip)? {
             return Ok(false);
         }
-        // Only skip the command when a fresh kernel reply confirms the exact
-        // wired path. Every repair still uses the original checks and readback.
         if h.confirms_wired(queries, ip, r) {
             return Ok(false);
         }
@@ -816,7 +812,6 @@ pub(super) fn pass(m: &str, active: &str, work: impl FnOnce() -> Result<()>) -> 
         private(active)?;
     }
     if let Err(e) = work() {
-        // A second request created during this pass must stay pending.
         if !Path::new(m).try_exists()? {
             fs::rename(active, m)?;
         }

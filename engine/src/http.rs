@@ -1,7 +1,7 @@
 use crate::{
     config::Line,
     logs::Event,
-    proxy::{Engine, Plan},
+    proxy::{Engine, Host, Plan},
     relay::{relay, tunnel},
 };
 use anyhow::{Context, Result, ensure};
@@ -186,7 +186,7 @@ async fn request(
         });
         entry
     } else {
-        let (host, port, line) = (p.host.clone(), p.port, p.line);
+        let (host, port, line) = (p.host.to_string(), p.port, p.line);
         let socket = engine.connect(id, p).await?;
         let (tx, conn) = http1::handshake(TokioIo::new(socket.stream)).await?;
         spawn_local(async move {
@@ -225,9 +225,7 @@ async fn request(
     Ok(reply.map(BodyExt::boxed_unsync))
 }
 
-// Only accept the complete, bodyless CONNECT with one matching Host header.
-// Leave every other byte sequence to the normal HTTP parser, unchanged.
-fn plain_connect(buf: &[u8]) -> Option<(&str, u16, usize)> {
+fn plain_connect(buf: &[u8]) -> Option<(Host<'_>, u16, usize)> {
     let after = buf.strip_prefix(b"CONNECT ")?;
     let n = after.iter().position(|&b| b == b' ')?;
     let target = std::str::from_utf8(&after[..n]).ok()?;
@@ -236,11 +234,11 @@ fn plain_connect(buf: &[u8]) -> Option<(&str, u16, usize)> {
         .strip_prefix(target.as_bytes())?
         .strip_prefix(b"\r\n\r\n")?;
     let (name, port) = target.rsplit_once(':')?;
-    crate::config::checked(name).ok()?;
+    let host = Host::parse(name).ok()?;
     if !port.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some((name, port.parse().ok()?, buf.len() - rest.len()))
+    Some((host, port.parse().ok()?, buf.len() - rest.len()))
 }
 
 async fn immediate(
@@ -252,7 +250,7 @@ async fn immediate(
     let id = engine.incoming(from, "http");
     let result = {
         let open = async {
-            let plan = engine.resolve(id, host, port).await?;
+            let plan = engine.resolve_host(id, host, port).await?;
             engine.connect(id, plan).await.map(|c| c.stream)
         };
         tokio::pin!(open);
@@ -282,7 +280,6 @@ pub async fn serve(
     from: SocketAddr,
     permit: OwnedSemaphorePermit,
 ) {
-    // Release DNS and dial state before the long-lived relay starts.
     let failed = match Box::pin(immediate(&engine, &mut stream, from)).await {
         Some(Ok(upstream)) => {
             if stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_ok() {
@@ -293,8 +290,6 @@ pub async fn serve(
         Some(Err(_)) => true,
         None => false,
     };
-    // On failure Hyper returns the usual 502 and can handle another request
-    // on this connection. Never log or dial the first target a second time.
     let failed = std::cell::Cell::new(failed);
     let token = Rc::new(permit);
     let handler = service_fn(move |req| {
@@ -316,8 +311,6 @@ pub async fn serve(
             Ok::<_, Infallible>(result)
         }
     });
-    // A plain CONNECT can live for hours. Only allocate Hyper's connection
-    // state when the request actually needs the full HTTP parser.
     let _ = Box::pin(
         hyper::server::conn::http1::Builder::new()
             .timer(TokioTimer::new())
@@ -341,7 +334,10 @@ mod tests {
         }
         let mut early = valid.to_vec();
         early.extend_from_slice(&[0xff, 0, 0xfe]);
-        assert_eq!(plain_connect(&early), Some(("a.test", 443, valid.len())));
+        assert_eq!(
+            plain_connect(&early),
+            Some((Host::parse("a.test").unwrap(), 443, valid.len()))
+        );
         for extra in [
             "Content-Length: 0",
             "Transfer-Encoding: chunked",

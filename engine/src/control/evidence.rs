@@ -13,7 +13,6 @@ pub(super) async fn connect(stream: &mut TcpStream, host: &str, port: u16) -> Re
             format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes(),
         )
         .await?;
-    // The client sends no TLS data until the proxy has acknowledged CONNECT.
     let mut header = Vec::with_capacity(128);
     loop {
         ensure!(header.len() < 16384, "oversized CONNECT response");

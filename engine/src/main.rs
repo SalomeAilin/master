@@ -93,8 +93,6 @@ fn parse(cmd: &str, mut args: impl Iterator<Item = String>) -> Result<Options> {
     Ok(opts)
 }
 
-// Flush events when control returns to the I/O driver. Busy tasks can
-// share writes without a timer or an extra yield for every handshake.
 async fn proxy_tasks<T>(log: &Log, run: impl Future<Output = T>) -> T {
     let tasks = LocalSet::new();
     let service = tasks.run_until(run);

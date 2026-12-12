@@ -1,5 +1,3 @@
-//! A transaction keeps the prior policy authoritative until both egress
-//! probes and a fresh kernel table agree. Retries use only the recorded delta.
 use super::*;
 use crate::{
     addresses::{self, Prefix},
@@ -26,7 +24,6 @@ struct Schedule {
 impl Schedule {
     fn refresh_after(&mut self, tag: Option<String>, held: u64) -> i64 {
         if held > 0 {
-            // A 304 from the primary says nothing about a newer reference.
             self.etag.clear();
             CROSS_CHECK_INTERVAL
         } else {
@@ -370,7 +367,6 @@ pub(super) fn sync(mac: &Mac, r: &Routes) -> Result<()> {
             "invalid feed size"
         );
         let plan = addresses::plan(&base, &extra, &data, || {
-            // Back off even if the second download or validation fails.
             s.etag.clear();
             s.postpone(CROSS_CHECK_INTERVAL)?;
             src.url = REFERENCE.into();
@@ -425,7 +421,7 @@ mod tests {
             ]
             .map(str::to_owned),
         );
-        let base = rows.join("\n"); // Exactly 100 addresses including all probes.
+        let base = rows.join("\n");
         let doc =
             |entries: &[String]| json!({"version":2,"rules":[{"ip_cidr":entries}]}).to_string();
         rows.push("102.0.0.0/31".to_string());

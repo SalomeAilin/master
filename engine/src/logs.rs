@@ -147,8 +147,6 @@ impl Private {
             return self.write_line(data);
         }
 
-        // A short write can end inside a record. Resume at the exact byte
-        // and give subsequent records the same chance as individual writes.
         let n = self.file.write(data).unwrap_or(0);
         self.size += n as u64;
         if n == data.len() {
@@ -158,7 +156,6 @@ impl Private {
     }
     #[cold]
     fn resume(&mut self, tail: &[u8]) -> Result<()> {
-        // Try every remaining line but return the first failure.
         let mut result = Ok(());
         for line in tail.split_inclusive(|&b| b == b'\n') {
             result = result.and(self.write_line(line));
@@ -188,11 +185,8 @@ impl Private {
     }
 }
 
-// Flush early during a burst, always at a complete record boundary.
 const GROUP_LIMIT: usize = 8 * 1024;
 
-// The UTC date and whole seconds occupy 19 bytes. Only reuse that prefix
-// when the event's wall clock still points to the same second.
 #[derive(Default)]
 struct Timestamp {
     second: Option<u64>,
@@ -222,7 +216,6 @@ impl Timestamp {
             end + 1
         } else {
             self.second = None;
-            // Use the actual write position, including all fractional digits.
             let mut cursor = io::Cursor::new(self.bytes.as_mut_slice());
             OffsetDateTime::from(now).format_into(&mut cursor, &Rfc3339)?;
             self.second = elapsed.map(|t| t.as_secs());
@@ -282,7 +275,6 @@ impl Log {
     }
 
     pub fn emit(&self, event: Event<'_>) {
-        // Errors and lifecycle events flush earlier records too.
         let pending = self.grouping.get()
             && matches!(
                 event,
@@ -324,8 +316,6 @@ impl Log {
             return;
         }
         let file = &mut *self.file.borrow_mut();
-        // Keep the original per-line size limit, including an unfinished
-        // line found when the file was opened.
         if file
             .as_ref()
             .is_some_and(|f| f.newline || f.size + buf.len() as u64 > f.limit)

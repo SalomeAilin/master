@@ -73,8 +73,6 @@ pub(super) fn list() -> Result<()> {
     Ok(())
 }
 pub(in crate::control) fn clean_residues(h: &Mac, health_only: bool) -> Result<()> {
-    // The scheduled health worker already owns this POSIX lock. Opening and
-    // closing a second descriptor would drop all of this process's record locks.
     let _writer = if health_only {
         None
     } else {

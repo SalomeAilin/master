@@ -17,14 +17,17 @@ pub struct Interface {
     addresses: smallvec::SmallVec<[(u32, u32); 1]>,
 }
 
+pub(crate) struct BoundTcp<'a> {
+    socket: TcpSocket,
+    index: NonZeroU32,
+    iface: &'a str,
+}
+
 fn index(name: &CStr) -> Result<NonZeroU32> {
-    // The string is NUL-terminated and lives through the system call.
     NonZeroU32::new(unsafe { libc::if_nametoindex(name.as_ptr()) })
         .context("no such network interface")
 }
 
-// Darwin returns variable-length routing messages. Decode the common header
-// without assuming the kernel buffer or the next sockaddr is aligned.
 fn record<'a>(buf: &mut &'a [u8], index: NonZeroU32, kind: i32) -> Result<&'a [u8]> {
     ensure!(buf.len() >= 14, "short interface message");
     let len = u16::from_ne_bytes([buf[0], buf[1]]) as usize;
@@ -53,7 +56,6 @@ fn prefix(msg: &[u8]) -> Result<(u32, u32)> {
         }
         let n = *rest.first().context("missing socket address")? as usize;
         let value = rest.get(..n).context("short socket address")?;
-        // Darwin pads sockaddr to 4 bytes, even for a zero-length netmask.
         rest = rest
             .get(n.max(1).next_multiple_of(4)..)
             .context("short address padding")?;
@@ -93,7 +95,6 @@ fn fetch(index: NonZeroU32, family: i32, buf: &mut [u8]) -> io::Result<usize> {
         index.get() as i32,
     ];
     let mut len = buf.len();
-    // A null newp and zero newlen make this a read-only query for one interface.
     if unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
@@ -160,9 +161,7 @@ impl Interface {
         Self::refresh(iface, None)
     }
 
-    pub fn refresh(iface: &str, previous: Option<&Interface>) -> Result<Self> {
-        // Reuse only the index. The kernel must confirm its name, state and
-        // IPv4 prefixes again before any latency history can be used.
+    fn refresh(iface: &str, previous: Option<&Interface>) -> Result<Self> {
         if let Some(old) = previous
             && let Ok(snapshot) = Self::snapshot(iface, old.index, libc::AF_INET)
         {
@@ -193,7 +192,7 @@ impl Interface {
         Ok(socket)
     }
 
-    pub async fn connect(&self, iface: &str, to: SocketAddrV4) -> Result<TcpStream> {
+    fn bind_tcp<'a>(&self, iface: &'a str, family: i32) -> Result<(Self, BoundTcp<'a>)> {
         let socket = TcpSocket::new_v4()?;
         let fd = SockRef::from(&socket);
         fd.bind_device_by_index_v4(Some(self.index))?;
@@ -201,14 +200,44 @@ impl Interface {
             fd.device_index_v4()? == Some(self.index),
             "interface binding failed"
         );
-        Self::snapshot(iface, self.index, libc::AF_LINK)?;
+        let current = Self::snapshot(iface, self.index, family)?;
+        Ok((
+            current,
+            BoundTcp {
+                socket,
+                index: self.index,
+                iface,
+            },
+        ))
+    }
+
+    pub fn prepare<'a>(
+        iface: &'a str,
+        previous: Option<&Self>,
+    ) -> Result<(Self, Option<BoundTcp<'a>>)> {
+        if let Some(old) = previous
+            && let Ok((current, socket)) = old.bind_tcp(iface, libc::AF_INET)
+        {
+            return Ok((current, Some(socket)));
+        }
+        Ok((Self::refresh(iface, previous)?, None))
+    }
+
+    pub async fn connect(&self, iface: &str, to: SocketAddrV4) -> Result<TcpStream> {
+        self.bind_tcp(iface, libc::AF_LINK)?.1.connect(to).await
+    }
+}
+
+impl BoundTcp<'_> {
+    pub async fn connect(self, to: SocketAddrV4) -> Result<TcpStream> {
+        let fd = SockRef::from(&self.socket);
         fd.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(30)))?;
-        let stream = socket.connect(SocketAddr::V4(to)).await?;
+        let stream = self.socket.connect(SocketAddr::V4(to)).await?;
         ensure!(
             SockRef::from(&stream).device_index_v4()? == Some(self.index),
             "interface changed during connect"
         );
-        Self::snapshot(iface, self.index, libc::AF_LINK)?;
+        Interface::snapshot(self.iface, self.index, libc::AF_LINK)?;
         stream.set_nodelay(true)?;
         Ok(stream)
     }
@@ -220,7 +249,6 @@ pub async fn listener(endpoint: SocketAddrV4, inherited: Option<i32>) -> Result<
     };
     ensure!((3..=1024).contains(&fd), "invalid listener descriptor");
     verify_listener(fd)?;
-    // The CLI transfers ownership of one validated listening descriptor.
     let socket = unsafe { std::net::TcpListener::from_raw_fd(fd) };
     ensure!(
         endpoint.ip().is_loopback() && socket.local_addr()? == SocketAddr::V4(endpoint),
@@ -231,12 +259,9 @@ pub async fn listener(endpoint: SocketAddrV4, inherited: Option<i32>) -> Result<
 }
 
 pub(crate) fn verify_listener(fd: i32) -> Result<()> {
-    // Darwin rejects SO_ACCEPTCONN. TCP_CONNECTION_INFO exposes the state
-    // from netinet/tcp_fsm.h without accepting a pending client.
     const TCPS_LISTEN: u8 = 1;
     let mut info = std::mem::MaybeUninit::<libc::tcp_connection_info>::zeroed();
     let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
-    // getsockopt writes at most len bytes into the zero-initialized structure.
     unsafe {
         ensure!(
             libc::getsockopt(
@@ -257,6 +282,32 @@ pub(crate) fn verify_listener(fd: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn prepared_dial_rechecks_the_egress_and_rejects_stale_names() -> Result<()> {
+        let (old, first) = Interface::prepare("lo0", None)?;
+        assert!(first.is_none());
+        assert!(Interface::prepare("missing-test", Some(&old)).is_err());
+        let (current, next) = Interface::prepare("lo0", Some(&old))?;
+        assert!(current == old);
+        let socket = next.context("missing prepared socket")?;
+        assert_eq!(
+            SockRef::from(&socket.socket).device_index_v4()?,
+            Some(current.index)
+        );
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let SocketAddr::V4(to) = server.local_addr()? else {
+            unreachable!()
+        };
+        let client = socket.connect(to).await?;
+        let (_, peer) = server.accept().await?;
+        assert_eq!(client.local_addr()?, peer);
+        assert_eq!(
+            SockRef::from(&client).device_index_v4()?,
+            Some(current.index)
+        );
+        Ok(())
+    }
 
     #[test]
     fn stale_index_and_truncated_interface_data_are_rejected() -> Result<()> {

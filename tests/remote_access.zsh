@@ -8,20 +8,16 @@ fail() { print -u2 "FAIL $*"; exit 1; }
 /bin/zsh -n scripts/deploy-remote-access.zsh
 eval "$(sed -n -E '/^(ssh_dir|sshd_dropin|marker)=/p' scripts/deploy-remote-access.zsh)"
 [[ $(head -n 1 config/sshd-remote-access.conf) = "$marker" ]] || fail 'template must start with the marker uninstall checks'
-# sshd keeps the first value it reads, so the drop-in must sort before Apple's.
 [[ ${sshd_dropin:h} = /etc/ssh/sshd_config.d && ${sshd_dropin:t} < 100-macos.conf ]]
 grep -qx 'Include /etc/ssh/sshd_config.d/\*' /etc/ssh/sshd_config
 print 'PASS drop-in carries the marker, is included and precedes 100-macos.conf'
 
-# The native routing tests verify gateway reject routes for scoped SSH replies.
 
 if env -u REMOTE_ACCESS_SSH_DIR zsh scripts/deploy-remote-access.zsh status >/dev/null 2>&1; then
   fail 'the real /etc/ssh must require administrator rights'
 fi
 print 'PASS the real /etc/ssh requires administrator rights'
 
-# A scratch copy of /etc/ssh: the real main file with its Include redirected,
-# plus the real drop-ins other than ours.
 tree=$tmp/etc-ssh
 mkdir -p "$tree/sshd_config.d"
 for file in /etc/ssh/sshd_config.d/*(N); do
@@ -32,7 +28,6 @@ grep -Fqx "Include $tree/sshd_config.d/*" "$tree/sshd_config" || fail 'could not
 dropin=$tree/sshd_config.d/${sshd_dropin:t}
 run() { env -u SUDO_USER -u REMOTE_USER REMOTE_ACCESS_SSH_DIR="$tree" "$@"; }
 ssh-keygen -q -t ed25519 -N '' -f "$tmp/hostkey"
-# Newer sshd prints keywords in mixed case, so compare in lower case.
 effective() {
   print -r -- $'\n'${(L)"$(/usr/sbin/sshd -T -f "$tree/sshd_config" -h "$tmp/hostkey" \
     -C "user=$1,host=remote.invalid,addr=203.0.113.1")"}$'\n'

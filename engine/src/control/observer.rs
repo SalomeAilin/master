@@ -48,8 +48,6 @@ impl Correlator {
             self.entries.remove(key.as_ref());
         }
     }
-    // Each live key is shared by the map and the queue. Reusing a transaction
-    // drops the map's old reference. The old queue slot cannot evict its successor.
     fn expire(&mut self, t: Instant) {
         while self.order.front().is_some_and(|(at, key)| {
             Rc::strong_count(key) == 1
@@ -86,7 +84,6 @@ impl Correlator {
         if client.len() > 256 {
             return None;
         }
-        // In the native log all three fields already form one contiguous key.
         let n = pid.len() + seq.len() + client.len() + 4;
         let key = if raw.starts_with(" ")
             && raw[1..].starts_with(seq)

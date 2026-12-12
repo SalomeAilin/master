@@ -256,8 +256,6 @@ fn isolated_policy(text: &str, port: u16, log: &Path) -> String {
     }
     out
 }
-// launchctl bootstrap can return while xpcproxy is still preparing sockets.
-// Wait only for the first launch. An exit or replacement is a failed preflight.
 fn dns_started(
     mut inspect: impl FnMut() -> Result<Launch>,
     mut delay: impl FnMut(Duration) -> Result<()>,
@@ -371,9 +369,6 @@ fn page_check_done(info: &Launch, args: &Value) -> Result<bool> {
     }
 }
 
-// Documents can be readable by the publisher but closed to the installer.
-// Run the same bounded file check as the publisher's account and return only
-// its exit status. The one-shot job lives outside the startup directories.
 pub(in crate::control) fn page_as_user(
     h: &Mac,
     bin: &str,

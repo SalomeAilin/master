@@ -23,8 +23,6 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 const DOMESTIC: Ipv4Addr = Ipv4Addr::new(223, 5, 5, 5);
 
-// TCP and UDP allocate ephemeral ports independently. Keep both descriptors
-// open so concurrent tests cannot claim either half of a DNS fixture.
 fn dns_pair(
     first: Option<std::net::TcpListener>,
 ) -> Result<(std::net::TcpListener, std::net::UdpSocket)> {
@@ -705,13 +703,9 @@ async fn log_append_rechecks_size_after_observer_reclaim() -> Result<()> {
     Ok(())
 }
 
-// A concurrent fork may retain a close-on-exec descriptor until exec.
-// Fail immediately if this process still holds the original listener. Once
-// it is gone, require a successful exclusive bind within a short deadline.
 async fn rebind_udp(fd: i32, addr: SocketAddr) -> Result<std::net::UdpSocket> {
     let mut local: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    // The number can already have been reused. Do not borrow or close it.
     if unsafe {
         libc::getsockname(
             fd,

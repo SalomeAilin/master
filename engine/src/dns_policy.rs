@@ -1,4 +1,3 @@
-//! The CLI and the DNS worker share one parser and routing table.
 #[path = "system_dns/mod.rs"]
 pub(crate) mod worker;
 use anyhow::{Context, Result, bail, ensure};

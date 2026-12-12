@@ -1,5 +1,3 @@
-//! Read IPv4 routes directly from Darwin's routing table.
-//! A host lookup alone can hide a /1 behind a more specific route.
 use anyhow::{Context, Result, bail, ensure};
 use libc::{self as sys, rt_msghdr as Header};
 use std::{ffi::CStr, io, mem::offset_of, net::Ipv4Addr, ptr};
@@ -23,8 +21,6 @@ pub(crate) type Blocks = [Option<Block>; 2];
 fn snapshot(kind: i32, filter: i32) -> Result<Vec<u8>> {
     let mut mib = [sys::CTL_NET, sys::PF_ROUTE, 0, sys::AF_INET, kind, filter];
     let mut len = 0;
-    // Both sysctl calls have a null newp. The size can change between
-    // queries, in which case we reject the partial result.
     let mut read = |buf: *mut sys::c_void, len: &mut usize| -> io::Result<()> {
         if unsafe {
             sys::sysctl(
@@ -53,7 +49,6 @@ fn snapshot(kind: i32, filter: i32) -> Result<Vec<u8>> {
 
 fn interface(index: u16) -> Result<String> {
     let mut name = [0; sys::IF_NAMESIZE];
-    // The buffer holds IF_NAMESIZE chars and if_indextoname terminates it.
     let written = unsafe { sys::if_indextoname(index.into(), name.as_mut_ptr()) };
     ensure!(!written.is_null(), "unknown route interface");
     Ok(unsafe { CStr::from_ptr(written) }.to_str()?.to_owned())
@@ -90,8 +85,6 @@ fn read_entry<'a>(table: &mut &'a [u8]) -> Result<RibEntry<'a>> {
             && header[offset_of!(Header, rtm_type)] as i32 == sys::RTM_GET,
         "invalid reject route record"
     );
-    // rtm_use immediately follows rtm_errno. Usage can be nonzero on
-    // a healthy route, including after the gateway moves on reconnect.
     let error = int(offset_of!(Header, rtm_errno));
     if error != 0 {
         return Err(io::Error::from_raw_os_error(error).into());
@@ -132,8 +125,6 @@ fn netmask(raw: &[u8]) -> Result<u32> {
     Ok(mask)
 }
 
-// Share the descriptor within one scan or one read of the DNS journal.
-// Each address still needs a fresh, unscoped RTM_GET with its own sequence.
 const DST: usize = size_of::<Header>();
 const IFP: usize = DST + size_of::<sys::sockaddr_in>();
 const SIZE: usize = IFP + size_of::<sys::sockaddr_dl>();
@@ -200,12 +191,8 @@ impl RouteQueries {
             }
         };
         ensure!(sock.write(&self.query)? == SIZE, "short route query");
-        // An asynchronous notification or a delayed reply is inconclusive. The
-        // caller falls back to /sbin/route instead of waiting on a routing socket.
         let n = sock.read(&mut self.reply)?;
         let confirmed = matches_reply(&self.reply[..n], self.pid, seq, ip, iface, gateway)?;
-        // A notification can precede the reply. Drop that queue on any mismatch
-        // so the next query cannot consume this request's delayed response.
         if confirmed {
             self.socket = Some(sock);
         }
@@ -328,7 +315,6 @@ fn parse(mut table: &[u8], name: impl Fn(u16) -> Result<String>) -> Result<Block
                         && matches!(mask[1] as i32, sys::AF_UNSPEC | sys::AF_INET))),
             "invalid mask"
         );
-        // Darwin omits trailing zero mask bytes. A /1 can be just five bytes.
         if mask.get(4) != Some(&128) || mask[5..mask.len().min(8)].iter().any(|b| *b != 0) {
             continue;
         }

@@ -1,4 +1,3 @@
-//! Exercise the actual executable with inherited loopback sockets and local rules.
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -61,7 +60,6 @@ impl Worker {
         let file = fs::File::open(dir.join("input.json"))?;
         let log = dir.join("service.log");
         let dup = |fd| -> Result<OwnedFd> {
-            // Keep both sources above the child's target descriptors.
             let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5) };
             ensure!(raw >= 0, "cannot duplicate test descriptor");
             Ok(unsafe { OwnedFd::from_raw_fd(raw) })
@@ -81,13 +79,11 @@ impl Worker {
         .arg("--log-max-size")
         .arg(limit.to_string())
         .args(["--log-max-backups", "3"]);
-        // dup2 is async-signal-safe. The child owns 3 and 4 after exec.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::dup2(config.as_raw_fd(), 3) < 0 || libc::dup2(socket.as_raw_fd(), 4) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                // Only the disposable child inherits the smaller descriptor budget.
                 if let Some(n) = fd_limit {
                     let bounds = libc::rlimit {
                         rlim_cur: n,
@@ -111,7 +107,6 @@ impl Worker {
     }
     async fn stop(mut self) -> Result<()> {
         ensure!(self.0.try_wait()?.is_none(), "unexpected child exit");
-        // This child remains unreaped until wait below.
         ensure!(
             unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) } == 0,
             "signal failed"
@@ -163,8 +158,6 @@ async fn descriptor_pressure_preserves_existing_clients_and_resumes_accept() -> 
             .with_context(|| format!("proxy did not retry: {:?}", events.lines().last()))?;
         let record: Value = serde_json::from_str(retry)?;
         ensure!(record["errno"] == libc::EMFILE, "wrong accept failure");
-        // BIND is rejected locally. Receiving that reply proves the original
-        // session survived without opening a connection outside the fixture.
         first.write_all(&[5, 2, 0, 1, 127, 0, 0, 1, 1, 187]).await?;
         let mut response = [0; 10];
         first.read_exact(&mut response).await?;
@@ -201,7 +194,6 @@ fn setup(dir: &Path, server: SocketAddr) -> Result<TcpListener> {
         "bad.test":["127.0.0.1"],"second.test":["1.1.1.1"]});
     let mut other = names.clone();
     other["second.test"] = json!(["127.0.0.1"]);
-    // These names exceed IFNAMSIZ. No real dial can succeed.
     let input = json!({
         "version":1,"listen":listener.local_addr()?,"cache_directory":dir.join("cache"),
         "domestic":{"interface":"missing-domestic-fixture","dns":{"hosts":names}},
@@ -362,13 +354,29 @@ async fn refresh_rejects_bad_data_and_restart_uses_cache() -> Result<()> {
     })
     .await?;
     assert_route(dir, addr, "changed.test", Some("domestic")).await?;
-    revision.store(2, Ordering::SeqCst);
     let log = dir.join("service.log");
-    until(|| fs::read_to_string(&log).is_ok_and(|s| s.contains("rule_update_failed"))).await?;
+    let offset = fs::metadata(&log)?.len() as usize;
+    revision.store(2, Ordering::SeqCst);
+    until(|| {
+        fs::read_to_string(&log).is_ok_and(|s| {
+            s.get(offset..).is_some_and(|tail| {
+                tail.lines().any(|line| {
+                    serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                        event["event"] == "rule_update_failed" && event["kind"] == "domestic"
+                    })
+                })
+            })
+        })
+    })
+    .await?;
+    assert_eq!(
+        fs::read_to_string(dir.join("cache/domestic.json"))?,
+        rules("domestic", 1)
+    );
     assert_route(dir, addr, "changed.test", Some("domestic")).await?;
-    worker.stop().await?;
     service.abort();
     assert!(service.await.unwrap_err().is_cancelled());
+    worker.stop().await?;
     fs::remove_file(&log)?;
     for kind in ["domestic", "foreign", "china"] {
         fs::remove_file(dir.join(format!("{kind}.json")))?;
@@ -378,8 +386,6 @@ async fn refresh_rejects_bad_data_and_restart_uses_cache() -> Result<()> {
     worker.stop().await
 }
 
-// With an empty DNS cache the missing interface blocks DoH before the proxy
-// has an address to route. Match the rejection to this CONNECT request.
 async fn assert_doh_blocked(dir: &Path, addr: SocketAddr, host: &str) -> Result<()> {
     let path = dir.join("service.log");
     let offset = fs::metadata(&path)?.len() as usize;
@@ -430,7 +436,6 @@ async fn missing_interface_blocks_protected_dns_before_routing() -> Result<()> {
     worker.stop().await
 }
 
-// Use a separate listener and cache even when explicitly testing the real links.
 #[tokio::test]
 #[ignore = "requires opt-in for real HTTPS HEAD requests on both interfaces"]
 async fn live_binding_and_fail_closed() -> Result<()> {

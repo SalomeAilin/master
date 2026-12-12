@@ -1,4 +1,3 @@
-//! Compute the domestic route delta in memory. This module never writes routes.
 use crate::rules::{Ranges, network, read};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -10,7 +9,6 @@ use std::{
 pub(crate) const REFERENCE_LIMIT: usize = 512 << 10;
 pub(crate) const GUARDED: &str = "# require IPv4 cross-check v1\n";
 
-// A pair stores the inclusive endpoints of one canonical IPv4 prefix.
 pub(crate) type Prefix = (u32, u32);
 pub(crate) const GUARD: Ipv4Addr = Ipv4Addr::new(163, 181, 253, 200);
 pub(crate) const HEALTH: [Ipv4Addr; 5] = [
@@ -32,8 +30,6 @@ const fn prefix(ip: [u8; 4], bits: u32) -> Prefix {
     (lo, lo | mask)
 }
 
-// Check the whole interval. Both endpoints alone can be routable while
-// the interval spans private or reserved addresses.
 const RESERVED: [Prefix; 14] = [
     prefix([0, 0, 0, 0], 8),
     prefix([10, 0, 0, 0], 8),
@@ -155,8 +151,6 @@ pub(crate) fn prefixes(data: &[u8]) -> Result<Vec<Prefix>> {
 
 fn gaps(out: &mut Vec<Prefix>, mut start: u64, end: u64) {
     while start < end {
-        // Use the largest aligned prefix fitting the remaining gap, with
-        // a u64 exclusive upper bound so the /0 boundary cannot wrap.
         let bits = start.trailing_zeros().min((end - start).ilog2());
         let after = start + (1u64 << bits);
         out.push((start as u32, (after - 1) as u32));
@@ -182,8 +176,6 @@ fn retain(old: &[Prefix], target: &Ranges) -> Vec<Prefix> {
     next
 }
 
-// Both input lists are sorted and unique. Scan the two exclusion lists
-// monotonically, without allocating a hash table of all installed routes.
 fn diff(from: &[Prefix], existing: &[Prefix], extra: &[Prefix]) -> Vec<Prefix> {
     let mut existing = existing.iter().peekable();
     let mut extra = extra.iter().peekable();
@@ -206,8 +198,6 @@ pub(crate) struct Plan {
     pub held: u64,
 }
 
-// Each merged range contributes just two events. Consume coincident boundaries
-// together, including the exclusive endpoint just beyond u32::MAX.
 fn sweep<const N: usize>(sets: [&Ranges; N], mut visit: impl FnMut(u64, u64, [bool; N])) {
     let mut edges = sets.map(|r| {
         r.0.iter()
@@ -272,8 +262,6 @@ pub(crate) fn plan(
     ensure!(before > 0, "empty current address policy");
     let requested = difference(&current, &primary);
     let within_limit = |n: u64| n * 100 <= 2 * before;
-    // A partial commit can leave less than 2% disputed. Require agreement
-    // again until the primary actually matches the verified coverage.
     let guarded = base
         .strip_prefix(crate::rules::VERIFIED.as_bytes())
         .is_some_and(|body| body.starts_with(GUARDED.as_bytes()));

@@ -52,8 +52,6 @@ impl Journal {
 
     fn append(&mut self, batch: &str) -> Result<()> {
         let mut file = open(&self.path)?;
-        // The DNS observer holds the same lock during EOF verification
-        // and reclamation. Recheck length only once we own the lock.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -127,8 +125,6 @@ impl Journal {
         elapsed: Duration,
         cause: Option<&str>,
     ) -> Result<()> {
-        // A slow reclaim must not block socket I/O on the single-thread runtime.
-        // Only one blocking writer is submitted, even under a burst of queries.
         let mut guard = log.clone().lock_owned().await;
         let batch = guard.format(q, a, client, elapsed, cause)?;
         tokio::task::spawn_blocking(move || {

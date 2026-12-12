@@ -1,4 +1,3 @@
-//! Launch the actual DNS role as nobody only in the disposable macOS CI VM.
 use anyhow::{Context, Result, ensure};
 use hickory_proto::{
     op::{Message, MessageType, Query, ResponseCode},
@@ -179,7 +178,6 @@ log-facility={}
         getrandom::u64()?
     );
     let file = path.join(format!("{label}.plist"));
-    // Interface names exceed IFNAMSIZ. Even startup probes fail locally.
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

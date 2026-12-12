@@ -2,9 +2,25 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-12，Rust 0.5.11。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-12，Rust 0.5.12。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.12 减少了加载规则和建立连接时的内存分配。** 各份规则文件共用一块临时内存。解析域名时直接写入字节表，在原表内去重。地址段只解析一次。建连时可直接读取请求中的小写域名，常见的 1 至 4 个 IPv4 地址随请求一起保存。筛选不会改动 DNS 缓存里的原始答案。
+
+代理为每条连接新建套接字。已有网卡编号时，先绑定，再用一次系统查询核对网卡名称、启用状态和 IPv4 地址段。核验失败时按原接口名重新查询，不能确认就不使用该套接字。网卡变化仍会清空旧节点记录。首次绑定计入拨号时间，重试仍限于原线路，连通后再次核对网卡。
+
+用同一个客户端、固定 DNS 答案和本机回传服务对照两个 release 版本。每组按 ABBA、BAAB 的顺序轮流处理 8 批，每版各有一半组数先跑。每批 512 条新连接，HTTP CONNECT 和 SOCKS5 各半，逐条核对线路、双向数据和三条连接日志。总吞吐按全部连接数除以累计耗时计算，包含首批和所有慢批次。每批耗时取所有批次的中位数。CPU 时间包括启动和退出，按每组 4 批平摊后取中位数。P95 取各组单连接 P95 的中位数。
+
+| 对照版本 | 并发 | 每版连接数 | 吞吐（连接/秒） | 每批耗时（ms） | 每批 CPU 时间（ms） | 单连接 P95（ms） |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.5.11 → 0.5.12 | 8 | 16,384 | 13,304 → 13,259 | 33.28 → 33.28 | 32.42 → 32.96 | 0.934 → 1.189 |
+| 0.5.11 → 0.5.12 | 64 | 4,096 | 15,025 → 15,709 | 30.04 → 29.52 | 31.69 → 30.76 | 7.857 → 6.659 |
+| 0.5.10 → 0.5.12 | 8 | 4,096 | 15,382 → 15,477 | 30.99 → 30.21 | 31.27 → 30.53 | 0.916 → 0.929 |
+
+8 路对照中，前 4 组 0.5.12 的总吞吐比 0.5.11 低 2.3%。按相反顺序补测 4 组，合计 8 组中有 3 组新版更快，总吞吐低 0.33%，单连接 P95 高 0.255 毫秒。各组首批耗时在 49.60 至 63.32 毫秒之间。0.5.11 和 0.5.12 先跑时的 P95 中位数分别为 1.270 和 1.237 毫秒，后跑时分别为 0.617 和 0.901 毫秒。8 路性能仍有波动。64 路和 0.5.10 的 8 路对照各测了两组。
+
+各版另保持 128 条回环隧道，收发合计 8 MiB 后空闲 60 秒，每秒记录一次。0.5.10、0.5.11 和 0.5.12 的常驻内存中位数分别为 7.25、8.33 和 7.81 MiB，macOS 计入进程的内存占用（`ri_phys_footprint`）中位数分别为 5.53、5.53 和 5.06 MiB。程序从 3,079,584 字节减至 3,063,104 字节。单轮空闲测试无法判断长期趋势，回环结果也不能推算真实网站的访问速度。
 
 **0.5.11 减少了同一批 IPv4 地址的重复查表。** 单个地址直接做二分查找。多个地址仍按首个地址选择线路，后续地址只要落在刚刚查到的连续区间内，就沿用该区间的判断。国内地址段之间的空隙也有明确的起止位置。筛选保留原有顺序和重复项，每份 DNS 答案都重新查表。
 
@@ -355,10 +371,13 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture dns_policy::worker::tests::cached_lookups nodes::rotating_hosts nodes::rotating_answers
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture rules::tests::group_answers logs::tests::connection_records
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact batch::connections --nocapture
+  cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact batch::paired_connections --nocapture
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact control::observer::journal_batch --nocapture
   "$CARGO_TARGET_DIR/release/network-domain-engine" check-dns -c ../config/dnsmasq-network-split.conf
 )
 ```
+
+单独运行 `batch::paired_connections` 时，可将 `SPLIT_BENCH_PROGRAM` 和 `SPLIT_BENCH_COMPARE` 分别设为两版 release 单元测试程序的绝对路径。未指定时使用当前测试程序。两版共用同一个客户端和回传服务，默认 8 路并发。用 `SPLIT_BENCH_WORKERS` 调整并发数。
 
 `cached_packets` 使用 1、8、64 条 A 记录，对照复制记录后重新编码与复用报文两种处理方式。先逐字节比对输出，再交替测量六轮，每轮 20,000 次。计时只覆盖缓存答复的生成，不包含缓存查找、日志写入、网络往返或代理连接。
 

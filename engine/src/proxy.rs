@@ -1,6 +1,6 @@
 use crate::{
     config::{self, Config, Line, Source},
-    dns::{Outbound, validate},
+    dns::{Ips, Outbound, validate},
     http::Pool,
     logs::{Event, Log},
     net, nodes,
@@ -9,6 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     net::{Ipv4Addr, SocketAddr},
     rc::Rc,
@@ -36,22 +37,33 @@ pub struct Engine {
 #[cfg(test)]
 pub type DialCheck = Box<dyn Fn(&Plan) -> std::net::SocketAddrV4>;
 
-pub struct Plan {
-    pub host: String,
-    pub port: u16,
-    pub line: Line,
-    pub ips: Vec<Ipv4Addr>,
+#[derive(Debug, PartialEq)]
+pub(super) struct Host<'a>(Cow<'a, str>);
+
+impl<'a> Host<'a> {
+    pub fn parse(value: &'a str) -> Result<Self> {
+        let name = config::checked(value)?;
+        Ok(Self(if name.bytes().any(|c| c.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name)
+        }))
+    }
 }
 
-// Capture both endpoints once for the log, the SOCKS reply and the HTTP pool.
+pub struct Plan<'a> {
+    pub host: Cow<'a, str>,
+    pub port: u16,
+    pub line: Line,
+    pub ips: Ips,
+}
+
 pub struct Connected {
     pub stream: TcpStream,
     pub source: SocketAddr,
     pub destination: SocketAddr,
 }
 
-// Let established clients drain while the listener is short of resources.
-// Unknown or persistent errors must still reach the service supervisor.
 fn accept_backoff(errno: Option<i32>, failures: usize) -> Option<(i32, Duration)> {
     let errno = errno?;
     let delays = match errno {
@@ -101,9 +113,18 @@ impl Engine {
         }
     }
 
-    pub async fn resolve(&self, id: u64, name: &str, port: u16) -> Result<Plan> {
+    pub async fn resolve<'a>(&self, id: u64, name: &'a str, port: u16) -> Result<Plan<'a>> {
         ensure!(port != 0, "invalid destination port");
-        let host = config::host(name)?;
+        self.resolve_host(id, Host::parse(name)?, port).await
+    }
+
+    pub(super) async fn resolve_host<'a>(
+        &self,
+        id: u64,
+        Host(host): Host<'a>,
+        port: u16,
+    ) -> Result<Plan<'a>> {
+        ensure!(port != 0, "invalid destination port");
         let ip = host.parse::<Ipv4Addr>().ok();
         let line = if ip.is_none() {
             self.rules.borrow_mut().domain(&host)
@@ -111,7 +132,7 @@ impl Engine {
             None
         };
         let mut ips = if let Some(ip) = ip {
-            vec![ip]
+            smallvec::smallvec![ip]
         } else {
             self.outbound(line.unwrap_or(Line::Domestic))
                 .lookup(&host)
@@ -123,7 +144,6 @@ impl Engine {
         } else {
             let chosen = self.rules.borrow_mut().group(&mut ips)?;
             if ip.is_none() && chosen == Line::Foreign {
-                // Domestic answers classify the name only. Re-resolve on the chosen line.
                 ips = self.foreign.lookup(&host).await?;
             }
             chosen
@@ -142,7 +162,7 @@ impl Engine {
         })
     }
 
-    pub async fn connect(&self, id: u64, p: Plan) -> Result<Connected> {
+    pub async fn connect(&self, id: u64, p: Plan<'_>) -> Result<Connected> {
         let line = self.outbound(p.line);
         let (stream, metrics) = nodes::connect(
             &line.nodes,
@@ -151,7 +171,7 @@ impl Engine {
             p.port,
             #[cfg(test)]
             self.check_dial.as_ref().map(|check| check(&p)),
-            p.ips,
+            &p.ips,
         )
         .await?;
         let socket = Connected {
@@ -210,7 +230,8 @@ impl Engine {
         from: SocketAddr,
     ) -> Result<Option<TcpStream>> {
         let id = self.incoming(from, "socks5");
-        let (name, port) = timeout(Duration::from_secs(10), negotiate(client)).await??;
+        let mut data = [0; 255];
+        let (name, port) = timeout(Duration::from_secs(10), negotiate(client, &mut data)).await??;
         let plan = match self.resolve(id, &name, port).await {
             Ok(plan) => plan,
             Err(e) => {
@@ -256,8 +277,6 @@ impl Engine {
                 tokio::task::yield_now().await;
                 remaining = ACCEPT_BURST;
             }
-            // Only a continuously ready listener needs a forced yield. A
-            // pending accept already lets established connections run.
             let accepted = std::future::poll_fn(|cx| {
                 let next = listener.poll_accept(cx);
                 if next.is_pending() {
@@ -283,7 +302,6 @@ impl Engine {
                 }
             };
             failures = 0;
-            // Rejected sockets also consume time at the connection limit.
             remaining -= 1;
             let Ok(token) = capacity.clone().try_acquire_owned() else {
                 continue;
@@ -291,8 +309,6 @@ impl Engine {
             let engine = self.clone();
             let _ = client.set_nodelay(true);
             spawn_local(async move {
-                // Reuse the first read for protocol detection and negotiation.
-                // A complete SOCKS request occupies at most 262 bytes.
                 let mut client = BufReader::with_capacity(262, client);
                 if let Ok(Ok(first)) = timeout(Duration::from_secs(10), client.fill_buf()).await {
                     match first.first() {
@@ -317,10 +333,12 @@ async fn reply(s: &mut (impl AsyncWrite + Unpin), code: u8) -> Result<()> {
     Ok(())
 }
 
-async fn negotiate(s: &mut BufReader<TcpStream>) -> Result<(String, u16)> {
+async fn negotiate<'a>(
+    s: &mut BufReader<TcpStream>,
+    data: &'a mut [u8; 255],
+) -> Result<(Cow<'a, str>, u16)> {
     ensure!(s.read_u8().await? == 5, "unsupported SOCKS version");
     let count = s.read_u8().await? as usize;
-    let mut data = [0; 255];
     s.read_exact(&mut data[..count]).await?;
     if !data[..count].contains(&0) {
         s.write_all(&[5, 255]).await?;
@@ -335,11 +353,11 @@ async fn negotiate(s: &mut BufReader<TcpStream>) -> Result<(String, u16)> {
         bail!("only CONNECT supported");
     }
     let name = match req[3] {
-        1 => Ipv4Addr::from(s.read_u32().await?).to_string(),
+        1 => Cow::Owned(Ipv4Addr::from(s.read_u32().await?).to_string()),
         3 => {
             let n = s.read_u8().await? as usize;
             s.read_exact(&mut data[..n]).await?;
-            std::str::from_utf8(&data[..n])?.to_owned()
+            Cow::Borrowed(std::str::from_utf8(&data[..n])?)
         }
         _ => {
             reply(s, 8).await?;
@@ -367,6 +385,55 @@ pub async fn run(mut c: Config, rules: Rules, log: Rc<Log>, inherited: Option<i3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_normalized_hostname_can_borrow_the_request_bytes() -> Result<()> {
+        assert!(matches!(Host::parse("a.test.")?.0, Cow::Borrowed("a.test")));
+        assert_eq!(Host::parse("A.TEST.")?, Host::parse("a.test")?);
+        for bad in ["a.test..", "a..test", ".test", "a:test", ""] {
+            assert!(Host::parse(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_delayed_or_fragmented_greeting_preserves_the_payload() -> Result<()> {
+        timeout(Duration::from_secs(3), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            for delayed in [false, true] {
+                let mut peer = TcpStream::connect(listener.local_addr()?).await?;
+                let (stream, _) = listener.accept().await?;
+                let mut client = BufReader::with_capacity(262, stream);
+                if delayed {
+                    let mut first = std::pin::pin!(client.fill_buf());
+                    std::future::poll_fn(|cx| {
+                        assert!(first.as_mut().poll(cx).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                }
+                peer.write_all(&[5, 1]).await?;
+                assert_eq!(client.fill_buf().await?[0], 5);
+                peer.write_all(b"\0\x05\x01\x00\x03\x07A.test.\x01\xbbhello")
+                    .await?;
+                peer.shutdown().await?;
+                let mut data = [0; 255];
+                let (host, port) = negotiate(&mut client, &mut data).await?;
+                assert!(matches!(host, Cow::Borrowed("A.test.")));
+                assert_eq!(port, 443);
+                assert_eq!(peer.read_u16().await?, 0x0500);
+                let mut tail = Vec::new();
+                client.read_to_end(&mut tail).await?;
+                assert_eq!(tail, b"hello");
+                client.write_all(b"ok").await?;
+                client.shutdown().await?;
+                assert_eq!(peer.read_u16().await?, 0x6f6b);
+                assert_eq!(peer.read(&mut [0]).await?, 0);
+            }
+            Ok(())
+        })
+        .await?
+    }
 
     #[test]
     fn accept_retries_are_bounded_and_only_for_transient_failures() {

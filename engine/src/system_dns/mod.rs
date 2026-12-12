@@ -1,4 +1,3 @@
-//! System DNS role. Only launchd can supply the listening sockets.
 mod activation;
 mod cache;
 mod journal;
@@ -225,8 +224,6 @@ impl Resolver {
     }
 
     fn select(&self, name: &Name) -> (&[Ipv4Addr], bool) {
-        // An escaped dot inside a label is never a routing boundary. Only
-        // complete labels on its right can still match a configured suffix.
         let mut suffix = String::with_capacity(name.len());
         for label in name.iter() {
             if !safe_label(label) {
@@ -298,8 +295,6 @@ impl Resolver {
             .position(|ip| Some(*ip) == preferred.get())
             .unwrap_or(0);
         let mut last = None;
-        // Retry only within this suffix's chosen group, even when its
-        // preferred interface disappears during an exchange.
         for &ip in servers[start..].iter().chain(&servers[..start]) {
             let server = Upstream { ip, wired };
             if self.blocked.borrow().contains(&server) {
@@ -464,7 +459,6 @@ impl Options {
 }
 
 pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
-    // Darwin represents the nobody account as uid -2.
     ensure!(
         unsafe { libc::geteuid() } == u32::MAX - 1,
         "DNS worker must run as nobody"

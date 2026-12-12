@@ -1,5 +1,3 @@
-//! A socket can outlive the process that opened it. Retain its opaque kernel
-//! identity until a complete inventory proves that no process holds it.
 use super::*;
 mod launch;
 #[cfg(test)]

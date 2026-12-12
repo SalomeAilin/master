@@ -1,4 +1,3 @@
-//! Isolated proxy benchmark. Use the same client binary for both revisions.
 use super::*;
 use serde_json::{Value, json};
 use std::{
@@ -77,10 +76,22 @@ fn prepare(dir: &Path, listen: SocketAddr) -> Result<Vec<String>> {
 
 struct Worker(Child);
 impl Worker {
+    fn footprint(&self) -> Result<u64> {
+        let mut stats = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                self.0.id() as i32,
+                libc::RUSAGE_INFO_V0,
+                stats.as_mut_ptr().cast(),
+            )
+        };
+        ensure!(rc == 0, "missing proxy footprint");
+        Ok(unsafe { stats.assume_init() }.ri_phys_footprint)
+    }
+
     fn rss(&self) -> Result<u64> {
         let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
         let len = size_of::<libc::proc_taskinfo>() as i32;
-        // Query only the child that owns the proxy. Exclude the load generator.
         let n = unsafe {
             libc::proc_pidinfo(
                 self.0.id() as i32,
@@ -94,7 +105,6 @@ impl Worker {
         Ok(unsafe { info.assume_init() }.pti_resident_size)
     }
     fn stop(&mut self) -> Result<()> {
-        // The worker installed its signal handler before acknowledging startup.
         unsafe {
             libc::kill(self.0.id() as i32, libc::SIGINT);
         }
@@ -112,10 +122,14 @@ impl Drop for Worker {
 }
 
 fn start(dir: &Path, listener: &TcpListener, echo: SocketAddr) -> Result<Worker> {
+    start_with(dir, listener, echo, "SPLIT_BENCH_PROGRAM")
+}
+
+fn start_with(dir: &Path, listener: &TcpListener, echo: SocketAddr, var: &str) -> Result<Worker> {
     use std::os::unix::net::UnixStream;
     let (mut ready, notify) = UnixStream::pair()?;
     ready.set_read_timeout(Some(Duration::from_secs(6)))?;
-    let binary = env::var_os("SPLIT_BENCH_PROGRAM")
+    let binary = env::var_os(var)
         .map(PathBuf::from)
         .unwrap_or(env::current_exe()?);
     ensure!(binary.is_absolute(), "test executable must be absolute");
@@ -123,7 +137,6 @@ fn start(dir: &Path, listener: &TcpListener, echo: SocketAddr) -> Result<Worker>
     cmd.env("SPLIT_BENCH_ROOT", dir)
         .env("SPLIT_BENCH_ECHO", echo.to_string())
         .args(["--exact", "--ignored", "--nocapture", "tests::batch_worker"]);
-    // Duplicate above both destinations before fork. The child only calls dup2.
     let dup = |fd| -> Result<std::os::fd::OwnedFd> {
         use std::os::fd::FromRawFd;
         let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5) };
@@ -239,12 +252,13 @@ fn run(
     })
 }
 
-fn measure(
-    server: TcpListener,
-    open_client: impl Fn(usize) -> Result<TcpStream> + Sync,
-) -> Result<(usize, Duration, Duration)> {
+fn client_count() -> Result<usize> {
     let clients = env::var("SPLIT_BENCH_WORKERS").map_or(Ok(8), |v| v.parse::<usize>())?;
     ensure!((1..=128).contains(&clients), "invalid client count");
+    Ok(clients)
+}
+
+fn with_echo<T>(server: TcpListener, test: impl FnOnce() -> Result<T>) -> Result<T> {
     let (stop, end) = tokio::sync::oneshot::channel();
     let echo = thread::spawn(move || {
         Builder::new_current_thread()
@@ -254,21 +268,32 @@ fn measure(
                 tokio::select! {r=echo(server)=>r,_=end=>Ok(())}
             })
     });
-    let mut latencies = Vec::with_capacity(2048);
-    let start = Instant::now();
-    for _ in 0..4 {
-        run(&open_client, clients, &mut latencies)?;
-    }
-    let duration = start.elapsed();
+    let result = test();
     let _ = stop.send(());
     echo.join().expect("echo service panic")?;
+    result
+}
+
+fn p95(latencies: &mut [Duration]) -> Result<Duration> {
     latencies.sort_unstable();
     ensure!(latencies.len() == 2048, "incomplete samples");
-    Ok((
-        clients,
-        duration / 4,
-        latencies[(latencies.len() * 95).div_ceil(100) - 1],
-    ))
+    Ok(latencies[(latencies.len() * 95).div_ceil(100) - 1])
+}
+
+fn measure(
+    server: TcpListener,
+    open_client: impl Fn(usize) -> Result<TcpStream> + Sync,
+) -> Result<(usize, Duration, Duration)> {
+    let clients = client_count()?;
+    let mut latencies = Vec::with_capacity(2048);
+    let duration = with_echo(server, || {
+        let start = Instant::now();
+        for _ in 0..4 {
+            run(&open_client, clients, &mut latencies)?;
+        }
+        Ok(start.elapsed())
+    })?;
+    Ok((clients, duration / 4, p95(&mut latencies)?))
 }
 
 #[test]
@@ -298,7 +323,17 @@ fn connections() -> Result<()> {
     let (clients, batch, p95) = measure(server, |i| open(addr, &names[i], i % 2 == 1))?;
     let rss = worker.rss()?;
     worker.stop()?;
-    // Run this test alone so the child totals include only the proxy process.
+    let cpu = child_cpu_us()?;
+    let bytes = verified_log_size(dir.path())?;
+    println!(
+        "batch_ns={} connections=512 batches=4 workers={clients} p95_us={} cpu_us={cpu} rss_bytes={rss} log_bytes={bytes}",
+        batch.as_nanos(),
+        p95.as_micros(),
+    );
+    Ok(())
+}
+
+fn child_cpu_us() -> Result<i64> {
     let mut stats = std::mem::MaybeUninit::<libc::rusage>::uninit();
     ensure!(
         unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, stats.as_mut_ptr()) } == 0,
@@ -306,7 +341,11 @@ fn connections() -> Result<()> {
     );
     let stats = unsafe { stats.assume_init() };
     let micros = |t: libc::timeval| t.tv_sec * 1_000_000 + i64::from(t.tv_usec);
-    let log = fs::read_to_string(dir.path().join("service.log"))?;
+    Ok(micros(stats.ru_utime) + micros(stats.ru_stime))
+}
+
+fn verified_log_size(dir: &Path) -> Result<usize> {
+    let log = fs::read_to_string(dir.join("service.log"))?;
     let mut events = [0u8; 2048];
     for line in log.lines() {
         let v: Value = serde_json::from_str(line)?;
@@ -325,13 +364,52 @@ fn connections() -> Result<()> {
         *state += 1;
     }
     ensure!(events.iter().all(|&n| n == 3), "incomplete connection log");
-    println!(
-        "batch_ns={} connections=512 batches=4 workers={clients} p95_us={} cpu_us={} rss_bytes={rss} log_bytes={}",
-        batch.as_nanos(),
-        p95.as_micros(),
-        micros(stats.ru_utime) + micros(stats.ru_stime),
-        log.len()
-    );
+    Ok(log.len())
+}
+
+#[test]
+#[ignore = "interleaved comparison of two isolated loopback proxy workers"]
+fn paired_connections() -> Result<()> {
+    let clients = client_count()?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let mut sides = Vec::with_capacity(2);
+    for var in ["SPLIT_BENCH_PROGRAM", "SPLIT_BENCH_COMPARE"] {
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let names = prepare(dir.path(), addr)?;
+        let worker = start_with(dir.path(), &listener, server.local_addr()?, var)?;
+        sides.push((dir, addr, names, worker));
+    }
+    ensure!(sides[0].2 == sides[1].2, "different connection targets");
+    let mut samples = [Vec::with_capacity(2048), Vec::with_capacity(2048)];
+    with_echo(server, || {
+        for side in [0, 1, 1, 0, 1, 0, 0, 1] {
+            let (_, addr, names, _) = &sides[side];
+            let start = Instant::now();
+            run(
+                &|i| open(*addr, &names[i], i % 2 == 1),
+                clients,
+                &mut samples[side],
+            )?;
+            println!("side={side} elapsed_ns={}", start.elapsed().as_nanos());
+        }
+        Ok(())
+    })?;
+    let mut cpu = child_cpu_us()?;
+    for (side, (dir, _, _, mut worker)) in sides.into_iter().enumerate() {
+        let rss = worker.rss()?;
+        let footprint = worker.footprint()?;
+        worker.stop()?;
+        let next = child_cpu_us()?;
+        println!(
+            "side={side} workers={clients} p95_us={} cpu_us={} rss_bytes={rss} footprint={footprint} log_bytes={}",
+            p95(&mut samples[side])?.as_micros(),
+            next - cpu,
+            verified_log_size(dir.path())?
+        );
+        cpu = next;
+    }
     Ok(())
 }
 
@@ -345,8 +423,6 @@ pub fn tunnel_rounds() -> Result<usize> {
 #[ignore = "bounded loopback test of idle and active tunnel memory"]
 fn held_tunnels() -> Result<()> {
     let rounds = tunnel_rounds()?;
-    // One transfer warms the relay buffers. Sampling afterward lets us
-    // measure idle residency without sending another 8 MiB per second.
     let idle = env::var("SPLIT_BENCH_IDLE_SECONDS").map_or(Ok(0), |s| s.parse::<u64>())?;
     ensure!(
         idle == 0 || (rounds == 1 && idle <= 60),
@@ -369,7 +445,11 @@ fn held_tunnels() -> Result<()> {
         peer.set_write_timeout(Some(Duration::from_secs(5)))?;
         peers.push((client, peer));
     }
-    println!("tunnels=128 idle_rss={empty} held_rss={}", worker.rss()?);
+    println!(
+        "tunnels=128 idle_rss={empty} held_rss={} footprint={}",
+        worker.rss()?,
+        worker.footprint()?
+    );
     let mut body = [0u8; 32768];
     let mut output = [0u8; 32768];
     let start = Instant::now();
@@ -398,7 +478,11 @@ fn held_tunnels() -> Result<()> {
     }
     for second in 1..=idle {
         thread::sleep(Duration::from_secs(1));
-        println!("idle_seconds={second} rss_bytes={}", worker.rss()?);
+        println!(
+            "idle_seconds={second} rss_bytes={} footprint={}",
+            worker.rss()?,
+            worker.footprint()?
+        );
     }
     if idle > 0 {
         for (client, peer) in &peers {

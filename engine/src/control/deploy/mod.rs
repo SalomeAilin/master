@@ -58,7 +58,6 @@ fn hash(mut f: File, limit: u64) -> Result<(String, u64)> {
     }
     let before = f.metadata()?;
     ensure!(before.len() <= limit, "oversized managed file");
-    // Reserve aligned storage larger than CommonCrypto's SHA-256 context.
     let mut ctx = [0u64; 32];
     let mut buf = [0; 32768];
     let mut digest = [0; 32];

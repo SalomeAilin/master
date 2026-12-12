@@ -101,12 +101,12 @@ async fn routes_use_one_snapshot_and_repeat_foreign_lookup() -> Result<()> {
     let mixed = e.resolve(3, "mixed.test", 443).await?;
     assert_eq!(mixed.line, Line::Domestic);
     assert_eq!(
-        mixed.ips,
+        mixed.ips.as_slice(),
         [Ipv4Addr::new(223, 5, 5, 6), Ipv4Addr::new(223, 5, 5, 5)]
     );
     let remote = e.resolve(4, "remote.test", 443).await?;
     assert_eq!(remote.line, Line::Foreign);
-    assert_eq!(remote.ips, [Ipv4Addr::new(8, 8, 8, 8)]);
+    assert_eq!(remote.ips.as_slice(), [Ipv4Addr::new(8, 8, 8, 8)]);
     assert!(e.resolve(5, "bad.test", 443).await.is_err());
     assert!(e.resolve(6, "missing.test", 443).await.is_err());
     assert!(e.resolve(7, "10.0.0.1", 443).await.is_err());
@@ -194,7 +194,6 @@ async fn a_full_listener_preserves_existing_clients_and_reuses_the_slot() -> Res
             for mut stream in extra {
                 assert_eq!(stream.read(&mut [0]).await?, 0);
             }
-            // BIND is rejected during negotiation, before DNS or a remote dial.
             first.write_all(&[5, 2, 0, 1]).await?;
             assert_eq!(first.read_u16().await?, 0x0507);
             drop(greet().await?);
@@ -289,8 +288,6 @@ async fn absolute_http_strips_proxy_headers_and_reuses_connection() -> Result<()
         .await?
 }
 
-// The ordinary executable cannot redirect a dial. Only the benchmark starts
-// this test binary with a loopback listener, fixed answers and an echo endpoint.
 #[tokio::test]
 #[ignore]
 async fn batch_worker() -> Result<()> {
@@ -311,7 +308,7 @@ async fn batch_worker() -> Result<()> {
     let log = Rc::new(Log::new(Some(root.join("service.log")), 2 << 20, 3)?);
     let mut e = Engine::new(c, rules, log.clone())?;
     e.check_dial = Some(Box::new(move |plan| {
-        assert_eq!(expected.get(&plan.host), Some(&plan.line));
+        assert_eq!(expected.get(plan.host.as_ref()), Some(&plan.line));
         echo
     }));
     let listener = net::listener(addr, Some(3)).await?;

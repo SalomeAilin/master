@@ -1,10 +1,7 @@
 #!/bin/zsh
-# Install, inspect or remove the SSH hardening drop-in used for remote access.
-# Remote Login, the router port forward and client keys stay manual.
 set -euo pipefail
 
 source_dir=${0:A:h}
-# Tests point REMOTE_ACCESS_SSH_DIR at a scratch copy of /etc/ssh.
 ssh_dir=${REMOTE_ACCESS_SSH_DIR:-/etc/ssh}
 sshd_main=$ssh_dir/sshd_config
 sshd_dropin=$ssh_dir/sshd_config.d/050-remote-access.conf
@@ -16,11 +13,9 @@ remote_user=''
 stage=''
 
 cleanup() {
-  # Command substitutions are subshells; only the main shell owns the stage.
   (( ZSH_SUBSHELL == 0 )) || return 0
   if [[ -n $stage ]]; then /bin/rm -rf "$stage"; stage=''; fi
 }
-# zsh skips the EXIT trap when errexit fires inside a function; ZERR covers that.
 trap cleanup EXIT
 trap cleanup ZERR
 
@@ -29,8 +24,6 @@ usage() {
   exit 2
 }
 
-# A throwaway host key lets sshd evaluate the configuration even before Remote
-# Login has generated the system host keys.
 sshd_check() {
   local keydir result
   keydir=$(/usr/bin/mktemp -d -t remote-access-sshd)
@@ -40,7 +33,6 @@ sshd_check() {
   return $result
 }
 
-# Settings sshd would apply to a connection from outside, in lower case.
 effective_settings() {
   local out
   out=$(sshd_check -T -f "$1" -C "user=$2,host=remote.invalid,addr=203.0.113.1") || return 1
@@ -58,8 +50,6 @@ dropin_user() {
   /usr/bin/awk '$1 == "AllowUsers" {print $2; exit}' "$sshd_dropin"
 }
 
-# Evaluate the real main configuration and the other drop-ins with the
-# candidate in place, inside the stage, before anything goes live.
 validate_candidate() {
   local check=$stage/check file
   /bin/mkdir -p "$check/sshd_config.d"
@@ -79,7 +69,6 @@ validate_candidate() {
   fi
 }
 
-# sshd's StrictModes ignores keys when these are writable by group or others.
 strict_ok() {
   local mode owner
   read -r mode owner <<< "$(/usr/bin/stat -f '%Lp %Su' "$1")"
@@ -146,7 +135,6 @@ install_dropin() {
   fi
   /usr/bin/id "$remote_user" >/dev/null
   [[ -f $template ]] || { print -u2 "Missing $template; nothing installed"; exit 1; }
-  # A reinstall from another admin account must not silently hand SSH access over.
   if [[ -f $sshd_dropin ]]; then
     existing=$(dropin_user)
     if [[ -n $existing && $existing != "$remote_user" && -z ${REMOTE_USER:-} ]]; then
@@ -157,8 +145,6 @@ install_dropin() {
   print "Remote login account: $remote_user"
 
   umask 022
-  # Stage beside the drop-in directory, not inside it, so a concurrent sshd
-  # never includes a half-written file; the final mv is an atomic rename.
   stage=$(/usr/bin/mktemp -d "$ssh_dir/.remote-access-stage.XXXXXXXX")
   /usr/bin/sed "s/__REMOTE_USER__/$remote_user/" "$template" > "$stage/dropin"
   /bin/chmod 644 "$stage/dropin"
@@ -172,7 +158,6 @@ install_dropin() {
     /bin/cp -p "$sshd_dropin" "$previous"
   fi
   /bin/mv -f "$stage/dropin" "$sshd_dropin"
-  # Check the live configuration too, in case it changed after validation.
   if ! settings_ok "$(effective_settings "$sshd_main" "$remote_user")" "$remote_user"; then
     if [[ -n $previous ]]; then /bin/mv -f "$previous" "$sshd_dropin"; else /bin/rm -f "$sshd_dropin"; fi
     print -u2 'Live sshd check failed; the previous SSH configuration is back in place'

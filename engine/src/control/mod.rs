@@ -1,5 +1,3 @@
-//! Privileged entry points use fixed production paths. Tests substitute a
-//! command runner, never an environment switch in an installed executable.
 mod deploy;
 mod evidence;
 mod health;
@@ -248,7 +246,6 @@ fn log_file(path: &str) -> Result<File> {
         .custom_flags(PRIVATE)
         .open(path)?;
     let m = f.metadata()?;
-    // newsyslog recreates these non-secret logs as 0644 after rotation.
     let mode = m.mode() & 0o7777;
     ensure!(
         matches!(mode, 0o600 | 0o640 | 0o644),
@@ -271,7 +268,6 @@ fn sha(data: &[u8]) -> String {
         fn CC_SHA256(bytes: *const u8, n: u32, out: *mut u8) -> *mut u8;
     }
     let mut digest = [0; 32];
-    // Input files have bounded sizes. CommonCrypto writes exactly 32 bytes.
     unsafe {
         CC_SHA256(
             data.as_ptr(),
@@ -332,16 +328,12 @@ trait Host {
     fn blocks(&self) -> Result<crate::rejects::Blocks>;
     fn up(&self, iface: &str, ip: Option<Ipv4Addr>) -> Result<bool>;
 }
-// A launcher can pass a blocked SIGCHLD through exec. Tokio needs that
-// notification even when the child closed both output pipes before exiting.
 struct ChildSignal {
     was_blocked: bool,
-    // Signal masks belong to a thread. Restore this bit on the same thread.
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl ChildSignal {
     fn change(how: libc::c_int) -> io::Result<bool> {
-        // Both sets are local. pthread_sigmask returns the error number itself.
         unsafe {
             let mut child = std::mem::zeroed();
             let mut old = std::mem::zeroed();
@@ -564,7 +556,6 @@ pub fn command(cmd: &str, args: Vec<String>) -> Result<()> {
         return crate::dns_policy::worker::run(args.into_iter().skip(1));
     }
     let mac = Mac::new()?;
-    // Signal handlers only set a flag. Rollback and service shutdown still run.
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as usize);
         libc::signal(libc::SIGTERM, stop as *const () as usize);
@@ -575,8 +566,6 @@ pub fn command(cmd: &str, args: Vec<String>) -> Result<()> {
     }
 }
 
-// Resolve one component per descriptor so a home directory symlink cannot
-// redirect a privileged receipt check to an unrelated file.
 fn home_file(home: &str, path: &str, owner: u32, is_dir: bool) -> Result<File> {
     use std::os::fd::FromRawFd;
     ensure!(

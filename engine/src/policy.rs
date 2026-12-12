@@ -1,4 +1,3 @@
-//! Generate the existing proxy configuration without changing installed files.
 use crate::{
     config::{Kind, Source, host},
     rules::{network, read},
@@ -36,8 +35,6 @@ const FOREIGN: &[&str] = &[
     "tiktok.com",
 ];
 
-// The installed format includes empty local lists but no fixture DNS fields.
-// Keep field order stable for the installation's byte comparisons.
 #[derive(Serialize)]
 struct Output {
     version: u8,
@@ -213,7 +210,6 @@ pub fn generate(mut args: impl Iterator<Item = String>) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
-    // Only publish a complete file, even if a second writer wins the race.
     let mut bytes = serde_json::to_vec_pretty(&data)?;
     bytes.push(b'\n');
     f.write_all(&bytes)?;

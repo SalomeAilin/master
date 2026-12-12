@@ -25,7 +25,7 @@ jobs:
       run:
         working-directory: engine
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Rust toolchain and isolated build directory
@@ -44,6 +44,7 @@ jobs:
           cargo test --locked --offline --release
           cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact dns_policy::worker::tests::cached_packets --nocapture
           cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact batch::connections --nocapture
+          cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact batch::paired_connections --nocapture
           cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact control::observer::journal_batch --nocapture
           cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact nodes::select_batch --nocapture
           cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture dns_policy::worker::tests::cached_lookups nodes::rotating_hosts nodes::rotating_answers

@@ -39,7 +39,6 @@ impl Installed {
                 r.ok()?;
                 return Ok(());
             }
-            // Rollback must be allowed to finish after an interrupt.
             std::thread::sleep(Duration::from_millis(500));
         }
         bail!("bootstrap exhausted")

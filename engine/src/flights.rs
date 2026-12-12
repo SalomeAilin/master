@@ -1,4 +1,3 @@
-//! Share in-flight work only within one resolver.
 use anyhow::Result;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use tokio::sync::OnceCell;
@@ -15,8 +14,6 @@ struct Lease<'a, T> {
 
 impl<T> Drop for Lease<'_, T> {
     fn drop(&mut self) {
-        // Remove completed work immediately, including zero-TTL answers.
-        // A cancelled initializer can leave a waiter to take over.
         let mut map = self.flights.0.borrow_mut();
         if (self.cell.initialized() || Rc::strong_count(&self.cell) == 2)
             && map

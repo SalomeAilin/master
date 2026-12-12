@@ -10,8 +10,6 @@ const STATE: &str = "/var/db/network-split-domestic-health.state";
 const LOG: &str = "/var/log/network-split-domestic-health.log";
 const LOCK: &str = "/var/run/network-split-domestic-health.flock";
 
-// macOS can inherit the daemon group from /var/run. Only this lock lives
-// there. The group must still have no access to it.
 fn lock_owner(uid: u32, gid: u32) -> bool {
     const WHEEL: u32 = 0;
     const DAEMON: u32 = 1;
@@ -48,8 +46,6 @@ pub(super) fn check_lock() -> Result<()> {
 }
 
 fn check_lock_at(path: &Path) -> Result<()> {
-    // The installed worker may hold the lock. Do not contend with it or
-    // create a file on a first installation.
     if let Some(m) = optional(fs::symlink_metadata(path).map_err(Into::into))? {
         validate_lock(&m)?;
         if uid() == 0 {
@@ -83,7 +79,6 @@ pub(super) struct Probe {
 pub(super) fn source(ip: Ipv4Addr) -> Option<String> {
     let mut head = std::ptr::null_mut();
     let mut found = None;
-    // Copy the interface name while the system's address list is alive.
     unsafe {
         if libc::getifaddrs(&mut head) != 0 {
             return None;

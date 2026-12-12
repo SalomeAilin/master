@@ -25,8 +25,6 @@ impl Networks {
 pub(super) fn networks() -> Result<Networks> {
     let mut head = ptr::null_mut();
     let mut allowed = vec![(0x7f000000, 0xff000000)];
-    // The linked list and its sockaddr fields live until freeifaddrs.
-    // Darwin may shorten a netmask by omitting trailing zero bytes.
     unsafe {
         if libc::getifaddrs(&mut head) != 0 {
             return Err(io::Error::last_os_error().into());
@@ -73,8 +71,6 @@ unsafe extern "C" {
 fn receive(name: &CStr) -> Result<Vec<OwnedFd>> {
     let mut raw = ptr::null_mut();
     let mut count = 0;
-    // launch_activate_socket transfers the descriptors and a malloc'ed
-    // array. Keep the two ownership lifetimes separate on every error path.
     let err = unsafe { launch_activate_socket(name.as_ptr(), &mut raw, &mut count) };
     if err != 0 {
         return Err(io::Error::from_raw_os_error(err).into());

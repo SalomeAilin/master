@@ -55,10 +55,10 @@ struct Answers {
     expiry: BTreeSet<(Instant, Rc<str>)>,
 }
 
+pub(crate) type Ips = smallvec::SmallVec<[Ipv4Addr; 4]>;
+
 impl Answers {
-    fn get(&mut self, host: &str, now: Instant) -> Option<Vec<Ipv4Addr>> {
-        // Reclaim expired entries on demand. Bound the work of any one
-        // query after sleep, and never serve an expired answer left behind.
+    fn get(&mut self, host: &str, now: Instant) -> Option<Ips> {
         for _ in 0..8 {
             if self.expiry.first().is_none_or(|(until, _)| *until > now) {
                 break;
@@ -68,7 +68,7 @@ impl Answers {
         self.entries
             .get(host)
             .filter(|(until, _)| *until > now)
-            .map(|(_, ips)| ips.clone())
+            .map(|(_, ips)| Ips::from_slice(ips))
     }
 
     fn evict(&mut self) {
@@ -170,7 +170,7 @@ impl Outbound {
         parse_answers(host, &data)
     }
 
-    pub async fn lookup(&self, host: &str) -> Result<Vec<Ipv4Addr>> {
+    pub async fn lookup(&self, host: &str) -> Result<Ips> {
         if !self.dns.hosts.is_empty() {
             let ips = self
                 .dns
@@ -178,17 +178,14 @@ impl Outbound {
                 .get(host)
                 .context("host missing from fixture DNS")?;
             validate(ips)?;
-            return Ok(ips.clone());
+            return Ok(Ips::from_slice(ips));
         }
         if let Some(ips) = self.answers.borrow_mut().get(host, Instant::now()) {
             return Ok(ips);
         }
-        // Each egress has its own in-flight queries. A domestic classification
-        // must never satisfy the subsequent foreign lookup for the same name.
         timeout(
             Duration::from_secs(5),
             self.flights.lookup(host, async {
-                // Keep TLS and HTTP state out of tunnels that hit the DNS cache.
                 let (ips, ttl) = Box::pin(self.query(host)).await?;
                 validate(&ips)?;
                 if !ttl.is_zero() {
@@ -200,6 +197,7 @@ impl Outbound {
             }),
         )
         .await?
+        .map(Ips::from_vec)
     }
 
     pub async fn fetch(
@@ -234,7 +232,7 @@ impl Outbound {
         } else {
             ensure!(secure, "insecure rules endpoint");
             let ips = match host.parse::<Ipv4Addr>() {
-                Ok(ip) => vec![ip],
+                Ok(ip) => smallvec::smallvec![ip],
                 Err(_) => self.lookup(host).await?,
             };
             validate(&ips)?;
@@ -281,7 +279,6 @@ impl Outbound {
 }
 
 pub(crate) fn decode(data: &[u8]) -> Result<Message> {
-    // Reject impossible section counts before the decoder reserves record arrays.
     ensure!(data.len() >= 12, "short DNS header");
     let count = |i: usize| u16::from_be_bytes([data[i], data[i + 1]]) as usize;
     ensure!(
@@ -325,7 +322,6 @@ fn parse_answers(host: &str, data: &[u8]) -> Result<(Vec<Ipv4Addr>, Duration)> {
         .min()
         .unwrap_or(0)
         .min(300);
-    // Follow only the queried name's CNAME chain. Never admit unrelated A records.
     for _ in 0..16 {
         let mut ips = vec![];
         let mut alias = None;
@@ -395,6 +391,22 @@ mod tests {
     }
 
     #[test]
+    fn cached_addresses_keep_their_order_after_a_caller_filters_them() {
+        let now = Instant::now();
+        let mut cache = Answers::default();
+        for count in [1, 2, 4, 5, 64] {
+            let ips: Vec<_> = (0..count)
+                .map(|i| Ipv4Addr::new(8, 8, 8, 1 + i % 3))
+                .collect();
+            cache.insert("host", now + Duration::from_secs(1), ips.clone());
+            let mut answer = cache.get("host", now).unwrap();
+            assert_eq!(answer.spilled(), count > 4);
+            answer.retain(|ip| *ip != ips[0]);
+            assert_eq!(cache.get("host", now).unwrap().as_slice(), ips);
+        }
+    }
+
+    #[test]
     fn refresh_and_expiry_do_not_evict_the_new_answer() {
         let now = Instant::now();
         let mut cache = Answers::default();
@@ -414,7 +426,7 @@ mod tests {
         let after = now + Duration::from_secs(5000);
         assert_eq!(cache.get("new", after), None);
         assert_eq!(cache.entries.len(), MAX_ANSWERS - 8);
-        assert_eq!(cache.get("name-0", after), Some(vec![ip]));
+        assert_eq!(cache.get("name-0", after), Some(smallvec::smallvec![ip]));
         assert_eq!(cache.entries.len(), cache.expiry.len());
     }
 

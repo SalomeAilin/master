@@ -1,5 +1,3 @@
-//! Loopback probes run in disposable subprocesses. Only the explicitly
-//! selected administrative test can acquire a PF reference.
 use super::*;
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
@@ -58,7 +56,6 @@ fn client(addr: SocketAddr, proto: &str, nonce: [u8; 8], allow: bool) -> Result<
             .write_all(&nonce)
             .and_then(|_| socket.read_exact(&mut buf));
         if !allow {
-            // Darwin can report connect success while a dropped SYN is still pending.
             ensure!(
                 state == 2 && response.is_err() && tcp_state(&socket)? == 2,
                 "TCP was not blocked in SYN_SENT"
@@ -201,8 +198,6 @@ struct Case<'a> {
     label: &'a str,
 }
 impl Case<'_> {
-    // A test listener is not part of the app bundle. Verify that exact child
-    // separately and keep all sockets in the normal ownership check.
     fn listener_key(&self, s: &State, snap: &mut Snapshot, owner: &Identity) -> Result<Key> {
         ensure!(
             owner.pid > 0 && owner.start > 0 && owner.credentials(s.uid, s.gid),

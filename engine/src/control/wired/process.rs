@@ -70,8 +70,6 @@ impl Account {
     }
 }
 
-// Darwin LP64 kinfo_proc and socket_fdinfo are kernel ABIs. Reject short
-// records and read only native-endian fields from the validated byte slices.
 const PROC: usize = 648;
 const SOCK: usize = 792;
 fn word(raw: &[u8], at: usize) -> u32 {
@@ -199,7 +197,6 @@ fn socket_key(info: &[u8]) -> Result<Option<Key>> {
     if !matches!(family, libc::AF_INET | libc::AF_INET6) {
         return Ok(None);
     }
-    // Both SOCKINFO_IN and SOCKINFO_TCP begin with in_sockinfo.
     let generation = if matches!(word(info, 256), 1 | 2) {
         wide(info, 272)
     } else {

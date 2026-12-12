@@ -37,7 +37,6 @@ pub(super) fn lookup_account(name: Option<&str>, id: u32) -> Result<(u32, u32, S
     let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut result = std::ptr::null_mut();
     let n = name.map(CString::new).transpose()?;
-    // Both strings point into buf. Copy them before returning.
     unsafe {
         let status = if let Some(n) = n {
             libc::getpwnam_r(

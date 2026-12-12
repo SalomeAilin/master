@@ -27,7 +27,6 @@ fn command(bin: &str) -> Command {
     c
 }
 pub(super) fn credentials(cmd: &mut Command, uid: u32, gid: u32, groups: Vec<u32>) {
-    // Do all allocation before fork. Only async-signal-safe calls may run in the child.
     unsafe {
         cmd.pre_exec(move || {
             if libc::setgroups(groups.len() as i32, groups.as_ptr()) != 0

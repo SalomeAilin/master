@@ -1,6 +1,7 @@
 use crate::{
-    config::{Config, Domains, Kind, Line},
-    names::{Decisions, Names},
+    config::{Config, Domains, Kind, Line, ParseText},
+    dns::Ips,
+    names::{Decisions, NameList, Names},
 };
 use anyhow::{Context, Result, ensure};
 use regex::bytes::{RegexSet, RegexSetBuilder};
@@ -16,7 +17,7 @@ use std::{
 pub const LIMIT: usize = 16 << 20;
 pub(crate) const VERIFIED: &str = "# network-domain-engine verified IPv4 list v1\n";
 
-pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
+fn read_into(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -26,9 +27,16 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
         meta.is_file() && meta.len() <= LIMIT as u64,
         "unsafe or oversized rule file"
     );
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    file.take(LIMIT as u64 + 1).read_to_end(&mut buf)?;
+    buf.clear();
+    buf.reserve_exact(meta.len() as usize + 1);
+    file.take(LIMIT as u64 + 1).read_to_end(buf)?;
     ensure!(buf.len() <= LIMIT, "oversized rule file");
+    Ok(())
+}
+
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    read_into(path, &mut buf)?;
     Ok(buf)
 }
 
@@ -67,15 +75,24 @@ pub(super) fn network(value: &str, strict: bool) -> Result<Option<(Ipv4Addr, u32
     ensure!(!strict || start & !mask == 0, "noncanonical address policy");
     Ok(Some((ip, bits)))
 }
-impl Ranges {
-    fn add(&mut self, value: &str, strict: bool) -> Result<()> {
-        if let Some((ip, bits)) = network(value, strict)? {
+pub(crate) struct Cidr(Option<(u32, u32)>);
+
+impl Cidr {
+    fn parse(value: &str, strict: bool) -> Result<Self> {
+        Ok(Self(network(value, strict)?.map(|(ip, bits)| {
             let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
             let start = u32::from(ip);
-            self.0.push((start & mask, start | !mask));
-        }
-        Ok(())
+            (start & mask, start | !mask)
+        })))
     }
+}
+impl<'de> Deserialize<'de> for Cidr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_str(ParseText(|s: &str| Self::parse(s, false)))
+    }
+}
+
+impl Ranges {
     pub(super) fn merge(&mut self) {
         self.0.sort_unstable();
         self.0.dedup_by(|next, prev| {
@@ -100,8 +117,6 @@ impl Ranges {
         }
     }
 
-    // Classify the whole interval around x, including gaps between domestic
-    // ranges. A previous end is strictly below x and a next start above it.
     fn span(&self, x: u32) -> (u32, u32, Line) {
         let at = self.0.partition_point(|&(_, hi)| hi < x);
         let end = match self.0.get(at) {
@@ -113,7 +128,7 @@ impl Ranges {
         (start, end, Line::Foreign)
     }
 
-    fn filter(&self, first: Ipv4Addr, ips: &mut Vec<Ipv4Addr>) -> Line {
+    fn filter(&self, first: Ipv4Addr, ips: &mut Ips) -> Line {
         if ips.len() == 1 {
             return if self.contains(first) {
                 Line::Domestic
@@ -123,9 +138,7 @@ impl Ranges {
         }
         let mut span = self.span(first.into());
         let chosen = span.2;
-        // Reuse the search only within this DNS answer. Retain preserves
-        // duplicates and order, which also determine node selection ties.
-        ips.retain(|&ip| {
+        ips.retain(|&mut ip| {
             let x = u32::from(ip);
             if x < span.0 || x > span.1 {
                 span = self.span(x);
@@ -145,37 +158,17 @@ struct Set {
     ranges: Ranges,
 }
 
-// Large rule downloads usually contain plain ASCII. Borrow those strings
-// until the index is built. JSON escapes still need an owned decoded value.
-#[derive(Default, Deserialize)]
-struct Text<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
-
-impl AsRef<str> for Text<'_> {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document<'a> {
+struct Document {
     version: u8,
-    #[serde(borrow)]
-    rules: Vec<Domains<Text<'a>>>,
+    rules: Vec<Domains>,
 }
 
 impl Set {
-    fn compile<T: AsRef<str>>(rules: Vec<Domains<T>>, kind: Option<Kind>) -> Result<Self> {
-        let mut set = Set {
-            exact: Names::build(rules.iter().flat_map(|d| &d.domain).map(AsRef::as_ref))?,
-            suffix: Names::build(
-                rules
-                    .iter()
-                    .flat_map(|d| &d.domain_suffix)
-                    .map(AsRef::as_ref),
-            )?,
-            ..Self::default()
-        };
+    fn compile(rules: Vec<Domains>, kind: Option<Kind>) -> Result<Self> {
+        let mut set = Set::default();
+        let (mut exact, mut suffix) = (NameList::default(), NameList::default());
         let mut patterns = Vec::new();
         for d in rules {
             let domains = d.domain.len()
@@ -198,10 +191,14 @@ impl Set {
             );
             set.keywords.extend(d.domain_keyword);
             patterns.extend(d.domain_regex);
-            for cidr in d.ip_cidr {
-                set.ranges.add(cidr.as_ref(), false)?;
-            }
+            exact.append(d.domain);
+            suffix.append(d.domain_suffix);
+            set.ranges
+                .0
+                .extend(d.ip_cidr.into_iter().filter_map(|v| v.0));
         }
+        set.exact = Names::build(exact)?;
+        set.suffix = Names::build(suffix)?;
         if !patterns.is_empty() {
             set.regex = Some(RegexSetBuilder::new(patterns).unicode(false).build()?);
         }
@@ -222,6 +219,10 @@ impl Set {
         let doc: Document = serde_json::from_slice(data)?;
         ensure!((1..=3).contains(&doc.version), "invalid rule version");
         Self::compile(doc.rules, Some(kind))
+    }
+    fn load(kind: Kind, path: &Path, buf: &mut Vec<u8>) -> Result<Self> {
+        read_into(path, buf)?;
+        Self::parse(kind, buf)
     }
     fn matches(&self, name: &str) -> bool {
         self.exact.contains(name)
@@ -281,7 +282,7 @@ impl Policy {
             for line in text.split(['\n', '\r']) {
                 let value = line.split('#').next().unwrap_or("").trim();
                 if !value.is_empty() {
-                    ranges.add(value, true)?;
+                    ranges.0.extend(Cidr::parse(value, true)?.0);
                 }
             }
         }
@@ -311,10 +312,10 @@ pub struct Rules {
 impl Rules {
     pub fn new(c: &mut Config, path: &Path) -> Result<Self> {
         let (mut domestic, mut foreign, mut china) = (None, None, None);
+        let mut buf = Vec::new();
         for src in &c.rule_sources {
-            let load = |path: &Path| Set::parse(src.kind, &read(path)?);
-            let set = load(&c.cache_directory.join(src.kind.file()))
-                .or_else(|_| load(&src.seed))
+            let set = Set::load(src.kind, &c.cache_directory.join(src.kind.file()), &mut buf)
+                .or_else(|_| Set::load(src.kind, &src.seed, &mut buf))
                 .with_context(|| format!("no usable {:?} rules", src.kind))?;
             match src.kind {
                 Kind::Domestic => domestic = Some(set),
@@ -322,10 +323,13 @@ impl Rules {
                 Kind::China => china = Some(set.ranges),
             }
         }
-        let mut fixed = Ranges::default();
-        for value in std::mem::take(&mut c.china_cidr) {
-            fixed.add(&value, false)?;
-        }
+        drop(buf);
+        let mut fixed = Ranges(
+            std::mem::take(&mut c.china_cidr)
+                .into_iter()
+                .filter_map(|v| v.0)
+                .collect(),
+        );
         fixed.merge();
         let mut china = china.context("missing IPv4 rules")?;
         china.include(&fixed);
@@ -373,14 +377,13 @@ impl Rules {
     }
     fn managed(&mut self) -> Option<&Ranges> {
         let p = self.policy.as_mut()?;
-        // A transient read error must retain the last complete managed snapshot.
         let _ = p.refresh();
         p.active.as_ref()
     }
     pub fn skip(&mut self, kind: Kind) -> bool {
         kind == Kind::China && self.managed().is_some()
     }
-    pub fn group(&mut self, ips: &mut Vec<Ipv4Addr>) -> Result<Line> {
+    pub fn group(&mut self, ips: &mut Ips) -> Result<Line> {
         let first = *ips.first().context("no IPv4 answers")?;
         let table = match self.managed() {
             Some(active) => active,
@@ -390,8 +393,6 @@ impl Rules {
     }
     pub fn apply(&mut self, kind: Kind, data: &[u8]) -> Result<()> {
         let mut set = Set::parse(kind, data)?;
-        // Keep the downloaded document intact. Only its in-memory fallback
-        // includes the fixed ranges. A verified managed table stands alone.
         if kind == Kind::China {
             set.ranges.include(&self.fixed);
         }
@@ -450,7 +451,7 @@ mod tests {
             let table = Ranges(ranges);
             let edges = [0, 1, 4, 5, 10, 11, 12, 13, 14, u32::MAX - 1, u32::MAX];
             for i in 0..1024 {
-                let mut ips: Vec<_> = (0..=i % 64)
+                let mut ips: Ips = (0..=i % 64)
                     .map(|j| {
                         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
                         let x = if j % 3 == 0 {
@@ -461,11 +462,11 @@ mod tests {
                         Ipv4Addr::from(x)
                     })
                     .collect();
-                let mut reference = ips.clone();
+                let mut reference = ips.to_vec();
                 let first = table.contains(reference[0]);
                 reference.retain(|&ip| table.contains(ip) == first);
                 assert_eq!(table.filter(ips[0], &mut ips) == Line::Domestic, first);
-                assert_eq!(ips, reference);
+                assert_eq!(ips.as_slice(), reference);
             }
         }
     }
@@ -474,16 +475,16 @@ mod tests {
     fn fixed_ranges_survive_updates_but_do_not_override_managed_policy() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (mut c, _, _) = crate::tests::fixture(root.path())?;
-        c.china_cidr = vec!["1.1.1.0/24".into(), "223.5.5.128/25".into()];
+        c.china_cidr = serde_json::from_str(r#"["1.1.1.0/24","223.5.5.128/25"]"#)?;
         let mut rules = Rules::new(&mut c, &root.path().join("config.json"))?;
         let fixed = Ipv4Addr::new(1, 1, 1, 1);
         let old = Ipv4Addr::new(223, 5, 5, 1);
         let overlap = Ipv4Addr::new(223, 5, 5, 160);
         let new = Ipv4Addr::new(8, 8, 8, 8);
         let check = |r: &mut Rules, expected: &[Ipv4Addr]| -> Result<()> {
-            let mut ips = vec![fixed, old, overlap, new, fixed];
+            let mut ips = smallvec::smallvec![fixed, old, overlap, new, fixed];
             assert_eq!(r.group(&mut ips)?, Line::Domestic);
-            assert_eq!(ips, expected);
+            assert_eq!(ips.as_slice(), expected);
             Ok(())
         };
         check(&mut rules, &[fixed, old, overlap, fixed])?;
@@ -501,10 +502,10 @@ mod tests {
             signature: None,
             active: None,
         });
-        let mut ips = vec![fixed, old, overlap, new];
+        let mut ips = smallvec::smallvec![fixed, old, overlap, new];
         assert_eq!(rules.group(&mut ips)?, Line::Foreign);
-        assert_eq!(ips, [fixed, overlap, new]);
-        assert!(rules.group(&mut Vec::new()).is_err());
+        assert_eq!(ips.as_slice(), [fixed, overlap, new]);
+        assert!(rules.group(&mut Ips::new()).is_err());
         Ok(())
     }
 
@@ -522,7 +523,7 @@ mod tests {
             })
             .collect();
         for (count, step) in [(1, 1), (2, 1), (8, 1), (64, 1), (64, 769)] {
-            let mut ips = Vec::with_capacity(count);
+            let mut ips = Ips::with_capacity(count);
             let start = Instant::now();
             for i in 0..16384u32 {
                 let base = 0x0100_0000 + (i * 7919 % 16384) * 256;
@@ -540,18 +541,65 @@ mod tests {
     }
 
     #[test]
+    fn reusing_the_read_buffer_preserves_validation_across_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("rules");
+        let mut buf = Vec::new();
+        for (kind, valid, body) in [
+            (
+                Kind::China,
+                true,
+                r#"{"ip_cidr":["2001:db8::/32","8.8.8.7\/24","8.8.9.0/24"]}"#,
+            ),
+            (Kind::China, false, r#"{"ip_cidr":["2001:db8::/32"]}"#),
+            (
+                Kind::China,
+                false,
+                r#"{"ip_cidr":["8.8.8.8/32","2001:db8::/129"]}"#,
+            ),
+            (
+                Kind::Domestic,
+                false,
+                r#"{"domain":["test"],"ip_cidr":["::/0"]}"#,
+            ),
+            (
+                Kind::Domestic,
+                true,
+                r#"{"domain":["A.","a"]},{"domain":["long\u002eexample"]}"#,
+            ),
+            (Kind::Domestic, false, r#"{"domain":["test",null]}"#),
+            (Kind::Domestic, false, r#"{"domain":["test","a..test"]}"#),
+        ] {
+            let doc = format!(r#"{{"version":2,"rules":[{body}]}}"#);
+            fs::write(&path, &doc)?;
+            for result in [
+                Set::load(kind, &path, &mut buf),
+                Set::parse(kind, doc.as_bytes()),
+            ] {
+                assert_eq!(result.is_ok(), valid, "{doc}");
+                if valid {
+                    let set = result?;
+                    if kind == Kind::China {
+                        assert_eq!(set.ranges.0, [(0x08080800, 0x080809ff)]);
+                    } else {
+                        assert!(set.matches("a") && set.matches("long.example"));
+                    }
+                }
+            }
+        }
+        fs::write(&path, br#"{"version":1,"rules":[{"domain":["x"]}]}{}"#)?;
+        assert!(Set::load(Kind::Domestic, &path, &mut buf).is_err());
+        fs::File::create(&path)?.set_len(LIMIT as u64 + 1)?;
+        assert!(Set::load(Kind::Domestic, &path, &mut buf).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn borrowed_and_escaped_rules_outlive_the_source_buffer() -> Result<()> {
         let rules = {
             let json = br#"{"version":2,"rules":[{"domain":["MiXed.Example.","a\u002eb"]},{"domain_suffix":["Sub.Example"],"domain_regex":["^vid[0-9]+[.]example$"],"domain_keyword":["needle"]}]}"#.to_vec();
             let doc: Document = serde_json::from_slice(&json)?;
-            assert!(matches!(
-                doc.rules[0].domain[0].0,
-                std::borrow::Cow::Borrowed(_)
-            ));
-            assert!(matches!(
-                doc.rules[0].domain[1].0,
-                std::borrow::Cow::Owned(_)
-            ));
+            assert!(doc.rules[0].domain.iter().eq(["mixed.example", "a.b"]));
             Set::parse(Kind::Domestic, &json)?
         };
         for host in [

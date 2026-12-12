@@ -1,6 +1,3 @@
-//! Exact LRU order for the single-threaded proxy and DNS worker.
-//! Keep links in a dense array so a hit can move an entry without
-//! allocating a tree node or hashing the keys of either neighbour.
 use std::{collections::HashMap, hash::Hash, rc::Rc};
 
 const END: usize = usize::MAX;
@@ -64,7 +61,6 @@ impl<K: Eq + Hash + ?Sized, V> Lru<K, V> {
         Some(&mut self.entries[i].value)
     }
 
-    // Callers handle expiry, replacement and capacity before adding a key.
     pub fn insert_new(&mut self, key: Rc<K>, value: V) -> &mut V {
         let i = self.entries.len();
         assert!(self.index.insert(key.clone(), i).is_none());
@@ -84,8 +80,6 @@ impl<K: Eq + Hash + ?Sized, V> Lru<K, V> {
         let item = &self.entries[i];
         self.link(item.older, item.newer);
         let removed = self.entries.swap_remove(i);
-        // Only the former final slot moved. Repair its index and links even
-        // when it was a neighbour of the removed entry.
         if let Some(moved) = self.entries.get(i) {
             *self.index.get_mut(&moved.key).expect("indexed entry") = i;
             let (older, newer) = (moved.older, moved.newer);

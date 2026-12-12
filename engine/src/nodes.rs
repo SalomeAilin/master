@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{net::TcpStream, time::timeout_at};
 
 const TTL: Duration = Duration::from_secs(300);
 const BUDGET: Duration = Duration::from_secs(10);
@@ -60,8 +60,6 @@ struct History {
     samples: Vec<(Ipv4Addr, Ticket)>,
 }
 
-// Freeze the rank before awaiting the first dial. A concurrent connection
-// may update the same ticket, but must not reorder this request's retries.
 struct Candidate {
     ip: Ipv4Addr,
     sample: Ticket,
@@ -82,8 +80,6 @@ impl History {
             if matches(&self.samples, ips) {
                 return;
             }
-            // Round-robin DNS can change the first address on every reply.
-            // Check both segments, including expiry, before moving any ticket.
             if let Some(first) = ips.first()
                 && let Some(offset) = self.samples.iter().position(|(ip, _)| ip == first)
                 && offset != 0
@@ -94,8 +90,6 @@ impl History {
                 return;
             }
         }
-        // Only carry over tickets for addresses still present, even when a
-        // removed address quickly returns.
         let mut by_ip: HashMap<_, _> = self.samples.drain(..).filter(|(_, t)| fresh(t)).collect();
         self.samples.reserve(ips.len());
         for &ip in ips {
@@ -134,8 +128,6 @@ impl History {
                 rank,
             }
         };
-        // A pair fits inline. Collect longer answers into one exact-size
-        // allocation without checking the inline capacity on every push.
         let mut ranked = match self.samples.as_slice() {
             [a, b] => Ranking::from_buf([candidate(0, a), candidate(1, b)]),
             many => Ranking::from_vec(
@@ -159,7 +151,6 @@ impl History {
             }
             self.preferred = Some(ranked[best].ip);
         }
-        // Rotate, don't swap: DNS order still breaks ties on fallback.
         ranked[..=best].rotate_right(1);
         if self.requests.is_multiple_of(8)
             && let Some((i, _)) = ranked
@@ -176,7 +167,6 @@ impl History {
     }
 }
 
-// One selector per egress. A network change invalidates all samples for that line.
 #[derive(Default)]
 pub struct Nodes {
     link: Option<Rc<Interface>>,
@@ -191,8 +181,6 @@ impl Nodes {
         ips: &[Ipv4Addr],
         now: Instant,
     ) -> (&'static str, Ranking) {
-        // Prefix the checked hostname with a fixed-width port. A borrowed
-        // lookup avoids allocating a hostname on every connection.
         let mut temp = [0; 2 + crate::config::MAX_HOST_LEN];
         let Some(key) = temp.get_mut(..2 + host.len()) else {
             return ("dns_order", Ranking::new());
@@ -231,8 +219,6 @@ impl Nodes {
 }
 
 fn order_retries(selection: &str, candidates: &mut [Candidate]) {
-    // Exploration reserves the second attempt for the regular winner,
-    // including when hysteresis kept it ahead of a slightly faster address.
     let start = if selection == "explore" { 2 } else { 1 };
     if candidates.len() > start + 1 {
         candidates[start..].sort_by_key(|c| c.rank);
@@ -245,7 +231,7 @@ pub async fn connect(
     host: &str,
     port: u16,
     #[cfg(test)] echo: Option<SocketAddrV4>,
-    ips: Vec<Ipv4Addr>,
+    ips: &[Ipv4Addr],
 ) -> Result<(TcpStream, Metrics)> {
     #[cfg(test)]
     let iface = if let Some(addr) = echo {
@@ -255,38 +241,52 @@ pub async fn connect(
         iface
     };
     let begin = Instant::now();
-    let (link, selection, mut samples) = {
+    let (link, mut prepared, selection, mut samples) = {
         let mut n = nodes.borrow_mut();
-        let link = Interface::refresh(iface, n.link.as_deref());
-        if link.as_ref().ok() != n.link.as_deref() {
+        let link = Interface::prepare(iface, n.link.as_deref());
+        if link.as_ref().ok().map(|(link, _)| link) != n.link.as_deref() {
             *n = Nodes::default();
         }
-        let new = link?;
+        let (new, prepared) = link?;
         let link = n.link.get_or_insert_with(|| Rc::new(new)).clone();
-        let (selection, samples) = n.select(host, port, &ips, Instant::now());
-        (link, selection, samples)
+        let (selection, samples) = n.select(host, port, ips, Instant::now());
+        (link, prepared, selection, samples)
     };
-    let deadline = Instant::now() + BUDGET;
+    let first_start = if prepared.is_some() {
+        begin
+    } else {
+        Instant::now()
+    };
+    let deadline = first_start + BUDGET;
     let mut last = None;
     for (i, &original) in ips.iter().enumerate() {
         let ip = samples.get(i).map_or(original, |c| c.ip);
-        let start = Instant::now();
-        if start >= deadline {
+        let now = Instant::now();
+        let start = if i == 0 { first_start } else { now };
+        if now >= deadline {
             break;
         }
-        let remaining = deadline - start;
-        let limit = if i + 1 == ips.len() {
-            remaining
+        let until = if i + 1 == ips.len() {
+            deadline
         } else {
-            remaining.min(ATTEMPT)
+            deadline.min(start + ATTEMPT)
         };
         let to = SocketAddrV4::new(ip, port);
         #[cfg(test)]
         let to = echo.unwrap_or(to);
-        let result = timeout(limit, link.connect(iface, to))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|x| x);
+        let socket = prepared.take();
+        let result = timeout_at(until.into(), async {
+            if now >= until {
+                return Err(anyhow!("dial attempt timed out"));
+            }
+            match socket {
+                Some(socket) => socket.connect(to).await,
+                None => link.connect(iface, to).await,
+            }
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|x| x);
         let end = Instant::now();
         if end < deadline
             && let Some(sample) = samples.get(i)
@@ -438,7 +438,6 @@ mod tests {
                 }
                 let (reason, mut chosen) = nodes.select(&name, 443, &ips, now);
                 assert_eq!(records[0].0, chosen[0].ip);
-                // Simulate another socket completing while our first dial is in flight.
                 for c in &chosen {
                     c.sample.borrow_mut().rtt = None;
                 }
@@ -463,7 +462,6 @@ mod tests {
         for n in 2..1024 {
             nodes.select(&format!("host-{n}"), 443, &ips, now);
         }
-        // Repeated hits must neither evict another host nor duplicate the key.
         for _ in 0..3 {
             let (_, hot) = nodes.select(&host, 443, &ips, now);
             assert!(Rc::ptr_eq(&first[0].sample, &hot[0].sample));

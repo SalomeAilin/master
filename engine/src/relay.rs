@@ -16,8 +16,6 @@ use tokio::{
 const SMALL: usize = 2048;
 const LARGE: usize = 32768;
 
-// Scratch space lives only on the polling thread's stack. A parked tunnel
-// owns just the bytes its destination could not accept.
 fn forward_ready(
     cx: &mut Context<'_>,
     source: &mut (impl AsyncRead + Unpin),
@@ -75,7 +73,6 @@ async fn pump(
 }
 
 pub async fn tunnel(client: BufReader<TcpStream>, mut upstream: TcpStream) -> io::Result<()> {
-    // Keep at most one small prefetched frame. Empty slices do not allocate.
     let first = client.buffer().to_vec();
     let mut stream = client.into_inner();
     let (read, write) = stream.split();
@@ -107,8 +104,6 @@ async fn transfer(
     tokio::pin!(upload, download);
     let (mut sent, mut received) = (false, false);
     let mut half = None;
-    // Activity extends the deadline in either direction. Rearm only on expiry
-    // or half-close, so a large transfer never allocates a timer per write.
     while !sent || !received {
         let deadline = match half {
             Some(at) if at >= moved.get() => at + linger,

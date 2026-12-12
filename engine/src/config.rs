@@ -102,14 +102,33 @@ pub struct Dns {
     pub hosts: HashMap<String, Vec<Ipv4Addr>>,
 }
 
+pub(crate) struct ParseText<F>(pub F);
+
+impl<'de, T, F: FnOnce(&str) -> Result<T>> serde::de::Visitor<'de> for ParseText<F> {
+    type Value = T;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a rule string")
+    }
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<T, E> {
+        (self.0)(s).map_err(E::custom)
+    }
+}
+
+impl<'de, T, F: FnOnce(&str) -> Result<T>> serde::de::DeserializeSeed<'de> for ParseText<F> {
+    type Value = T;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<T, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Domains<T = String> {
-    pub domain: Vec<T>,
-    pub domain_suffix: Vec<T>,
+pub struct Domains {
+    pub domain: crate::names::NameList,
+    pub domain_suffix: crate::names::NameList,
     pub domain_keyword: Vec<String>,
     pub domain_regex: Vec<String>,
-    pub ip_cidr: Vec<T>,
+    pub ip_cidr: Vec<crate::rules::Cidr>,
 }
 
 #[derive(Deserialize)]
@@ -126,7 +145,7 @@ pub struct Config {
     #[serde(default)]
     pub local_domestic: Domains,
     #[serde(default)]
-    pub china_cidr: Vec<String>,
+    pub china_cidr: Vec<crate::rules::Cidr>,
     pub cache_directory: PathBuf,
     pub rule_sources: Vec<Source>,
 }

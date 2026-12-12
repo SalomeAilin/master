@@ -6,8 +6,6 @@ use std::cell::{Cell, RefCell};
 #[test]
 fn inherited_child_signal_does_not_delay_reaping() -> Result<()> {
     use std::os::unix::process::CommandExt;
-    // Block the signals before exec so other test threads cannot receive
-    // SIGCHLD on behalf of the controller under test.
     let mut child = std::process::Command::new(std::env::current_exe()?);
     child.args([
         "--ignored",
@@ -55,8 +53,6 @@ fn masked_controller() -> Result<()> {
     unsafe { libc::alarm(12) };
     let mac = Mac::new()?;
     let t = Instant::now();
-    // Close both pipes before exiting. An EOF notification must not serve
-    // as an accidental substitute for the child's exit notification.
     let out = mac.exec(
         &[
             "/bin/sh",
@@ -530,8 +526,6 @@ fn route_confirmation_batch() -> Result<()> {
             "wrong interface"
         );
     }
-    // Keep the command-line control in the same positions as the previous
-    // benchmark. The second pair isolates the cost of reopening the socket.
     #[derive(Clone, Copy, Debug)]
     enum Query {
         Command,
@@ -660,8 +654,6 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
     let mut c = config();
     c.version = 1;
     c.status.user = user;
-    // The checkout belongs to the runner. Use a known file in its home
-    // without creating a page or granting the verifier access to other data.
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("Cargo.toml")
         .canonicalize()?;
