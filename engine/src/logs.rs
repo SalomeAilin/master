@@ -2,7 +2,7 @@ use crate::config::{Kind, Line};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Write},
     net::SocketAddr,
@@ -113,18 +113,22 @@ impl Private {
         ensure!(meta.is_file() && meta.nlink() == 1, "unsafe log");
         file.set_permissions(Permissions::from_mode(0o600))?;
         let size = meta.len();
-        let mut tail = [0u8];
-        if size > 0 {
-            file.read_exact_at(&mut tail, size - 1)?;
-        }
+        let newline = Self::unfinished(&file, size)?;
         Ok(Self {
             path,
             limit,
             backups,
             file,
             size,
-            newline: size > 0 && tail[0] != b'\n',
+            newline,
         })
+    }
+    fn unfinished(file: &File, size: u64) -> io::Result<bool> {
+        let mut tail = [0u8];
+        if size > 0 {
+            file.read_exact_at(&mut tail, size - 1)?;
+        }
+        Ok(size > 0 && tail[0] != b'\n')
     }
     fn rotate(&mut self) -> Result<()> {
         let first = empty_slot(&self.path, self.backups)?;
@@ -137,7 +141,30 @@ impl Private {
         *self = Self::new(self.path.clone(), self.limit, self.backups)?;
         Ok(())
     }
-    fn write(&mut self, mut data: &[u8]) -> Result<()> {
+    fn write(&mut self, data: &[u8]) -> Result<()> {
+        if self.newline || self.size + data.len() as u64 > self.limit {
+            return self.write_line(data);
+        }
+
+        // A short write can end inside a record. Resume at the exact byte
+        // and give subsequent records the same chance as individual writes.
+        let n = self.file.write(data).unwrap_or(0);
+        self.size += n as u64;
+        if n == data.len() {
+            return Ok(());
+        }
+        self.resume(&data[n..])
+    }
+    #[cold]
+    fn resume(&mut self, tail: &[u8]) -> Result<()> {
+        // Try every remaining line but return the first failure.
+        let mut result = Ok(());
+        for line in tail.split_inclusive(|&b| b == b'\n') {
+            result = result.and(self.write_line(line));
+        }
+        result
+    }
+    fn write_line(&mut self, mut data: &[u8]) -> Result<()> {
         if data.len() as u64 > self.limit {
             data = b"{\"event\":\"entry_truncated\"}\n";
         }
@@ -150,8 +177,9 @@ impl Private {
             self.newline = false;
         }
         if let Err(err) = self.file.write_all(data) {
-            self.size = self.file.metadata()?.len();
             self.newline = true;
+            self.size = self.file.metadata()?.len();
+            self.newline = Self::unfinished(&self.file, self.size)?;
             return Err(err.into());
         }
         self.size += data.len() as u64;
@@ -159,10 +187,17 @@ impl Private {
     }
 }
 
+// Flush early during a burst, always at a complete record boundary.
+const GROUP_LIMIT: usize = 8 * 1024;
+
 pub struct Log {
     file: RefCell<Option<Private>>,
     buf: RefCell<Vec<u8>>,
+    grouping: Cell<bool>,
+    #[cfg(test)]
+    writes: Cell<u64>,
 }
+
 impl Log {
     pub fn new(path: Option<PathBuf>, limit: u64, backups: usize) -> Result<Self> {
         let mut file = path
@@ -175,15 +210,95 @@ impl Log {
         }
         Ok(Self {
             file: RefCell::new(file),
-            buf: RefCell::new(Vec::with_capacity(512)),
+            buf: RefCell::new(Vec::with_capacity(1024)),
+            grouping: Cell::new(false),
+            #[cfg(test)]
+            writes: Cell::new(0),
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn groups(&self) -> u64 {
+        self.writes.get()
+    }
+
+    pub fn group<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Flush<'a>(&'a Log);
+        impl Drop for Flush<'_> {
+            fn drop(&mut self) {
+                self.0.grouping.set(false);
+                self.0.flush();
+            }
+        }
+        if self.grouping.replace(true) {
+            return run();
+        }
+        let _flush = Flush(self);
+        run()
+    }
+
     pub fn emit(&self, event: Event<'_>) {
-        if let Err(e) = self.record(event) {
+        // Errors and lifecycle events flush earlier records too.
+        let pending = self.grouping.get()
+            && matches!(
+                event,
+                Event::Incoming { .. } | Event::Route { .. } | Event::Connected { .. }
+            );
+        self.append(event);
+        if !pending {
+            self.flush();
+        }
+    }
+
+    fn flush(&self) {
+        let mut buf = self.buf.borrow_mut();
+        if !buf.is_empty() {
+            let file = &mut *self.file.borrow_mut();
+            self.write(file, &buf);
+            buf.clear();
+        }
+    }
+
+    fn write(&self, file: &mut Option<Private>, data: &[u8]) {
+        #[cfg(test)]
+        self.writes.set(self.writes.get() + 1);
+        let result = match file {
+            Some(f) => f.write(data),
+            None => io::stdout().lock().write_all(data).map_err(Into::into),
+        };
+        if let Err(e) = result {
             eprintln!("cannot write proxy event: {e}");
         }
     }
-    fn record(&self, event: Event<'_>) -> Result<()> {
+
+    fn append(&self, event: Event<'_>) {
+        let mut buf = self.buf.borrow_mut();
+        let start = buf.len();
+        if let Err(e) = Self::encode(&mut buf, event) {
+            buf.truncate(start);
+            eprintln!("cannot encode proxy event: {e}");
+            return;
+        }
+        let file = &mut *self.file.borrow_mut();
+        // Keep the original per-line size limit, including an unfinished
+        // line found when the file was opened.
+        if file
+            .as_ref()
+            .is_some_and(|f| f.newline || f.size + buf.len() as u64 > f.limit)
+        {
+            if start != 0 {
+                self.write(file, &buf[..start]);
+            }
+            self.write(file, &buf[start..]);
+        } else if file.is_none() || buf.len() >= GROUP_LIMIT {
+            self.write(file, &buf);
+        } else {
+            return;
+        }
+        buf.clear();
+    }
+
+    fn encode(buf: &mut Vec<u8>, event: Event<'_>) -> Result<()> {
         #[derive(Serialize)]
         struct Record<'a> {
             time: &'a str,
@@ -192,8 +307,6 @@ impl Log {
         }
         let mut stamp = io::Cursor::new([0u8; 40]);
         OffsetDateTime::now_utc().format_into(&mut stamp, &Rfc3339)?;
-        let mut buf = self.buf.borrow_mut();
-        buf.clear();
         serde_json::to_writer(
             &mut *buf,
             &Record {
@@ -202,10 +315,149 @@ impl Log {
             },
         )?;
         buf.push(b'\n');
-        match &mut *self.file.borrow_mut() {
-            Some(f) => f.write(&buf)?,
-            None => io::stdout().lock().write_all(&buf)?,
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn event(id: u64) -> Event<'static> {
+        Event::Rejected {
+            id,
+            error: "fixture",
         }
+    }
+
+    fn ids(path: &Path) -> Vec<u64> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let record: Value = serde_json::from_str(line).unwrap();
+                record["id"].as_u64().unwrap()
+            })
+            .collect()
+    }
+
+    fn incoming(id: u64) -> Event<'static> {
+        Event::Incoming {
+            id,
+            from: "127.0.0.1:8000".parse().unwrap(),
+            protocol: "http",
+        }
+    }
+
+    #[test]
+    fn ready_events_share_writes_and_rejections_flush_immediately() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events");
+        let log = Log::new(Some(path.clone()), 1024, 1)?;
+        log.group(|| {
+            log.emit(incoming(1));
+            log.group(|| log.emit(incoming(2)));
+            assert_eq!(log.groups(), 0);
+            log.emit(event(3));
+            assert_eq!(ids(&path), [1, 2, 3]);
+            log.emit(incoming(4));
+            log.emit(incoming(5));
+        });
+        assert_eq!(log.groups(), 2);
+        assert_eq!(ids(&path), [1, 2, 3, 4, 5]);
+        log.emit(incoming(6));
+        assert_eq!(ids(&path), [1, 2, 3, 4, 5, 6]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn yielding_and_cancelling_a_proxy_flush_the_pending_group() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events");
+        let log = Log::new(Some(path.clone()), 1024, 1)?;
+        let mut service = Box::pin(crate::proxy_tasks(&log, async {
+            log.emit(incoming(1));
+            std::future::pending::<()>().await;
+        }));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(service.as_mut().poll(&mut context).is_pending());
+        assert_eq!(ids(&path), [1]);
+        drop(service);
+        assert_eq!(log.groups(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rotation_preserves_whole_records_and_truncates_only_an_oversize_event() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events");
+        fs::write(&path, "previous fragment")?;
+        let log = Log::new(Some(path.clone()), 1024, 8)?;
+        for id in 1..=30 {
+            log.append(event(id));
+        }
+        log.emit(Event::Rejected {
+            id: 31,
+            error: &"x".repeat(1024),
+        });
+        log.emit(event(32));
+        let mut lines = Vec::new();
+        for i in (0..=8).rev() {
+            let part = slot(&path, i);
+            if part.exists() {
+                let data = fs::read_to_string(part)?;
+                assert!(data.len() <= 1024 && data.ends_with('\n'));
+                lines.extend(data.lines().map(str::to_owned));
+            }
+        }
+        assert_eq!(lines.len(), 33);
+        assert_eq!(lines[0], "previous fragment");
+        for (id, line) in lines.iter().enumerate().skip(1) {
+            let v: Value = serde_json::from_str(line)?;
+            if id == 31 {
+                assert_eq!(v["event"], "entry_truncated");
+            } else {
+                assert_eq!(v["id"], id);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn short_writes_resume_at_the_first_unwritten_byte() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events");
+        let mut file = Private::new(path.clone(), 1024, 1)?;
+        let data = b"first\nsecond\nthird\n";
+        let partial = 9;
+        file.file.write_all(&data[..partial])?;
+        file.size += partial as u64;
+        file.resume(&data[partial..])?;
+        assert_eq!(fs::read(&path)?, data);
+        file.file.write_all(b"fragment")?;
+        file.size += 8;
+        let writer = std::mem::replace(&mut file.file, File::open(&path)?);
+        assert!(file.resume(b" missing\n").is_err());
+        file.file = writer;
+        file.write(b"next\n")?;
+        assert_eq!(fs::read(&path)?, b"first\nsecond\nthird\nfragment\nnext\n");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_write_does_not_replay_stale_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events");
+        let log = Log::new(Some(path.clone()), 1024, 1)?;
+        let replace = |fd| std::mem::replace(&mut log.file.borrow_mut().as_mut().unwrap().file, fd);
+        let writer = replace(File::open(&path)?);
+        log.append(event(1));
+        log.emit(event(2));
+        assert!(log.buf.borrow().is_empty());
+        drop(replace(writer));
+        log.emit(event(3));
+        assert_eq!(ids(&path), [3]);
         Ok(())
     }
 }

@@ -273,8 +273,8 @@ async fn batch_worker() -> Result<()> {
         "invalid fixture"
     );
     let addr = c.listen;
-    let log = Log::new(Some(root.join("service.log")), 2 << 20, 3)?;
-    let mut e = Engine::new(c, rules, Rc::new(log))?;
+    let log = Rc::new(Log::new(Some(root.join("service.log")), 2 << 20, 3)?);
+    let mut e = Engine::new(c, rules, log.clone())?;
     e.check_dial = Some(Box::new(move |plan| {
         assert_eq!(expected.get(&plan.host), Some(&plan.line));
         echo
@@ -287,15 +287,16 @@ async fn batch_worker() -> Result<()> {
         &mut fs::OpenOptions::new().write(true).open("/dev/fd/4")?,
         &[1],
     )?;
-    LocalSet::new()
-        .run_until(async {
-            tokio::select! {
-                r=server=>r,
-                _=stop.recv()=>Ok(()),
-                _=tokio::time::sleep(lifetime)=>bail!("benchmark did not stop"),
-            }
-        })
-        .await
+    proxy_tasks(&log, async {
+        tokio::select! {
+            r=server=>r,
+            _=stop.recv()=>Ok(()),
+            _=tokio::time::sleep(lifetime)=>bail!("benchmark did not stop"),
+        }
+    })
+    .await?;
+    eprintln!("proxy_record_groups={}", log.groups());
+    Ok(())
 }
 
 #[tokio::test]

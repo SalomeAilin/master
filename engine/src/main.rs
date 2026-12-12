@@ -92,6 +92,15 @@ fn parse(cmd: &str, mut args: impl Iterator<Item = String>) -> Result<Options> {
     Ok(opts)
 }
 
+// Flush events when control returns to the I/O driver. Busy tasks can
+// share writes without a timer or an extra yield for every handshake.
+async fn proxy_tasks<T>(log: &Log, run: impl Future<Output = T>) -> T {
+    let tasks = LocalSet::new();
+    let service = tasks.run_until(run);
+    tokio::pin!(service);
+    std::future::poll_fn(|cx| log.group(|| service.as_mut().poll(cx))).await
+}
+
 async fn serve(opts: Options, config: Config, rules: Rules, log: Rc<Log>) -> Result<()> {
     let run = proxy::run(config, rules, log, opts.fd);
     let mut term = signal(SignalKind::terminate())?;
@@ -141,7 +150,7 @@ fn command() -> Result<()> {
             return Ok(());
         }
         let rt = Builder::new_current_thread().enable_all().build()?;
-        LocalSet::new().block_on(&rt, serve(opts, c, rules, log.clone()))
+        rt.block_on(proxy_tasks(&log, serve(opts, c, rules, log.clone())))
     };
     let status = start();
     if let Err(err) = &status {
