@@ -275,9 +275,28 @@ fn with_echo<T>(server: TcpListener, test: impl FnOnce() -> Result<T>) -> Result
 }
 
 fn p95(latencies: &mut [Duration]) -> Result<Duration> {
-    latencies.sort_unstable();
     ensure!(latencies.len() == 2048, "incomplete samples");
-    Ok(latencies[(latencies.len() * 95).div_ceil(100) - 1])
+    Ok(percentile95(latencies))
+}
+
+fn percentile95(latencies: &mut [Duration]) -> Duration {
+    let rank = (latencies.len() * 95).div_ceil(100) - 1;
+    *latencies.select_nth_unstable(rank).1
+}
+
+#[test]
+fn percentiles_match_the_sorted_connection_times() -> Result<()> {
+    let mut times: Vec<_> = (0..2048)
+        .map(|i| Duration::from_nanos(i * 2971 % 1024))
+        .collect();
+    for n in [512, 1536, 2048] {
+        let mut sample = times[..n].to_vec();
+        let p = percentile95(&mut sample);
+        sample.sort_unstable();
+        assert_eq!(p, sample[(95 * n).div_ceil(100) - 1]);
+    }
+    assert!(p95(&mut times[..512]).is_err());
+    Ok(())
 }
 
 fn measure(
@@ -402,9 +421,21 @@ fn paired_connections() -> Result<()> {
         let footprint = worker.footprint()?;
         worker.stop()?;
         let next = child_cpu_us()?;
+        let times = &mut samples[side];
+        ensure!(times.len() == 2048, "incomplete paired run");
+        if env::var("SPLIT_BENCH_SAMPLES").as_deref() == Ok("1") {
+            let nanos: Vec<_> = times.iter().map(Duration::as_nanos).collect();
+            println!("samples_side={side} ns={}", serde_json::to_string(&nanos)?);
+        }
+        let (first, rest) = times.split_at_mut(512);
+        println!(
+            "latency_side={side} first_p95_ns={} rest_p95_ns={}",
+            percentile95(first).as_nanos(),
+            percentile95(rest).as_nanos()
+        );
         println!(
             "side={side} workers={clients} p95_us={} cpu_us={} rss_bytes={rss} footprint={footprint} log_bytes={}",
-            p95(&mut samples[side])?.as_micros(),
+            p95(times)?.as_micros(),
             next - cpu,
             verified_log_size(dir.path())?
         );

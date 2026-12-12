@@ -57,7 +57,7 @@ struct History {
     used: Instant,
     requests: u64,
     preferred: Option<Ipv4Addr>,
-    samples: Vec<(Ipv4Addr, Ticket)>,
+    samples: smallvec::SmallVec<[(Ipv4Addr, Ticket); 2]>,
 }
 
 struct Candidate {
@@ -70,6 +70,27 @@ impl History {
     fn reconcile(&mut self, ips: &[Ipv4Addr], now: Instant) {
         let cutoff = now.checked_sub(TTL);
         let fresh = |s: &Ticket| s.borrow().measured.is_none_or(|t| Some(t) > cutoff);
+        if let [a, b] = *ips {
+            if let [(x, first), (y, second)] = &self.samples[..]
+                && *x == a
+                && *y == b
+                && fresh(first)
+                && fresh(second)
+            {
+                return;
+            }
+            let find = |addr| {
+                self.samples
+                    .iter()
+                    .find(|(ip, ticket)| *ip == addr && fresh(ticket))
+                    .map(|(_, ticket)| ticket.clone())
+                    .unwrap_or_default()
+            };
+            let first = find(a);
+            let second = if a == b { first.clone() } else { find(b) };
+            self.samples = smallvec::SmallVec::from_buf([(a, first), (b, second)]);
+            return;
+        }
         if self.samples.len() == ips.len() {
             let matches = |entries: &[(Ipv4Addr, Ticket)], addresses: &[Ipv4Addr]| {
                 entries
@@ -211,7 +232,7 @@ impl Nodes {
                 used: now,
                 requests: 0,
                 preferred: None,
-                samples: Vec::new(),
+                samples: smallvec::SmallVec::new(),
             },
         );
         history.order(ips, now)
@@ -356,6 +377,35 @@ mod tests {
         assert_eq!(nodes.select("host", 443, &ips, at + TTL).0, "dns_order");
         assert!(nodes.select("host", 443, &[b], at + TTL).1.is_empty());
         assert_eq!(nodes.hosts.len(), 0);
+    }
+
+    #[test]
+    fn two_answers_share_duplicates_and_discard_stale_tickets() {
+        let [a, b, c] = [1, 2, 3].map(|n| Ipv4Addr::new(1, 1, 1, n));
+        let start = Instant::now();
+        let mut history = History {
+            used: start,
+            requests: 0,
+            preferred: None,
+            samples: smallvec::SmallVec::new(),
+        };
+        history.reconcile(&[a, b, c], start);
+        let old = history.samples.clone();
+        history.reconcile(&[c, a], start);
+        assert!(!history.samples.spilled());
+        assert!(Rc::ptr_eq(&history.samples[0].1, &old[2].1));
+        assert!(Rc::ptr_eq(&history.samples[1].1, &old[0].1));
+        history.reconcile(&[a, a], start);
+        for (_, ticket) in &history.samples {
+            assert!(Rc::ptr_eq(ticket, &old[0].1));
+        }
+        old[0].1.borrow_mut().observe(start, start, true);
+        history.reconcile(&[a, a], start + TTL);
+        assert!(!Rc::ptr_eq(&history.samples[0].1, &old[0].1));
+        assert!(Rc::ptr_eq(&history.samples[0].1, &history.samples[1].1));
+        history.reconcile(&[c, a, b], start + TTL);
+        assert!(!Rc::ptr_eq(&history.samples[0].1, &old[2].1));
+        assert!(!Rc::ptr_eq(&history.samples[2].1, &old[1].1));
     }
 
     #[test]

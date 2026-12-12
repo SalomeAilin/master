@@ -150,13 +150,47 @@ pub struct Config {
     pub rule_sources: Vec<Source>,
 }
 
+pub(super) struct InputBuffer(memmap2::MmapMut);
+
+impl InputBuffer {
+    pub fn new(limit: usize) -> Result<Self> {
+        Ok(Self(memmap2::MmapMut::map_anon(
+            limit.checked_add(1).context("input limit overflow")?,
+        )?))
+    }
+
+    pub fn read(&mut self, source: impl Read, error: &'static str) -> Result<&[u8]> {
+        let size = self.0.len();
+        let used = std::io::copy(&mut source.take(size as u64), &mut &mut self.0[..])? as usize;
+        ensure!(used < size, error);
+        Ok(&self.0[..used])
+    }
+}
+
+#[test]
+fn input_buffer_checks_real_length_and_reuses_only_the_read_prefix() -> Result<()> {
+    let mut input = InputBuffer::new(4)?;
+    assert_eq!(input.read(&b"1234"[..], "oversize")?, b"1234");
+    assert_eq!(input.read(&b"1"[..], "oversize")?, b"1");
+    assert_eq!(input.read(std::io::empty(), "oversize")?, b"");
+    assert_eq!(
+        input
+            .read(&b"12345"[..], "oversize")
+            .unwrap_err()
+            .to_string(),
+        "oversize"
+    );
+    assert!(input.read(std::io::repeat(0), "oversize").is_err());
+    assert_eq!(input.read(&b"ok"[..], "oversize")?, b"ok");
+    assert!(InputBuffer::new(usize::MAX).is_err());
+    Ok(())
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        const LIMIT: u64 = 4 << 20;
-        let mut data = Vec::new();
-        File::open(path)?.take(LIMIT + 1).read_to_end(&mut data)?;
-        ensure!(data.len() <= LIMIT as usize, "configuration too large");
-        let mut c: Config = serde_json::from_slice(&data)?;
+        let mut c: Config = serde_json::from_slice(
+            InputBuffer::new(4 << 20)?.read(File::open(path)?, "configuration too large")?,
+        )?;
         ensure!(
             c.version == 1 && c.listen.ip().is_loopback() && c.listen.port() != 0,
             "invalid version or listener"

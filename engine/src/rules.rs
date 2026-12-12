@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Domains, Kind, Line, ParseText},
+    config::{Config, Domains, InputBuffer, Kind, Line, ParseText},
     dns::Ips,
     names::{Decisions, NameList, Names},
 };
@@ -17,7 +17,7 @@ use std::{
 pub const LIMIT: usize = 16 << 20;
 pub(crate) const VERIFIED: &str = "# network-domain-engine verified IPv4 list v1\n";
 
-fn read_into(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
+fn open_rules(path: &Path) -> Result<(fs::File, usize)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -27,16 +27,14 @@ fn read_into(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
         meta.is_file() && meta.len() <= LIMIT as u64,
         "unsafe or oversized rule file"
     );
-    buf.clear();
-    buf.reserve_exact(meta.len() as usize + 1);
-    file.take(LIMIT as u64 + 1).read_to_end(buf)?;
-    ensure!(buf.len() <= LIMIT, "oversized rule file");
-    Ok(())
+    Ok((file, meta.len() as usize))
 }
 
 pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    read_into(path, &mut buf)?;
+    let (file, size) = open_rules(path)?;
+    let mut buf = Vec::with_capacity(size + 1);
+    file.take(LIMIT as u64 + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() <= LIMIT, "oversized rule file");
     Ok(buf)
 }
 
@@ -220,9 +218,8 @@ impl Set {
         ensure!((1..=3).contains(&doc.version), "invalid rule version");
         Self::compile(doc.rules, Some(kind))
     }
-    fn load(kind: Kind, path: &Path, buf: &mut Vec<u8>) -> Result<Self> {
-        read_into(path, buf)?;
-        Self::parse(kind, buf)
+    fn load(kind: Kind, path: &Path, buf: &mut InputBuffer) -> Result<Self> {
+        Self::parse(kind, buf.read(open_rules(path)?.0, "oversized rule file")?)
     }
     fn matches(&self, name: &str) -> bool {
         self.exact.contains(name)
@@ -312,7 +309,7 @@ pub struct Rules {
 impl Rules {
     pub fn new(c: &mut Config, path: &Path) -> Result<Self> {
         let (mut domestic, mut foreign, mut china) = (None, None, None);
-        let mut buf = Vec::new();
+        let mut buf = InputBuffer::new(LIMIT)?;
         for src in &c.rule_sources {
             let set = Set::load(src.kind, &c.cache_directory.join(src.kind.file()), &mut buf)
                 .or_else(|_| Set::load(src.kind, &src.seed, &mut buf))
@@ -544,7 +541,7 @@ mod tests {
     fn reusing_the_read_buffer_preserves_validation_across_files() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("rules");
-        let mut buf = Vec::new();
+        let mut buf = InputBuffer::new(LIMIT)?;
         for (kind, valid, body) in [
             (
                 Kind::China,

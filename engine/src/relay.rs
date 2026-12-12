@@ -16,15 +16,15 @@ use tokio::{
 const SMALL: usize = 2048;
 const LARGE: usize = 32768;
 
-fn forward_ready(
+#[inline(never)]
+fn forward_ready<const N: usize>(
     cx: &mut Context<'_>,
     source: &mut (impl AsyncRead + Unpin),
     dest: &mut (impl AsyncWrite + Unpin),
-    limit: usize,
     moved: &Cell<Instant>,
 ) -> Poll<io::Result<(usize, Vec<u8>)>> {
-    let mut space = [MaybeUninit::uninit(); LARGE];
-    let mut frame = ReadBuf::uninit(&mut space[..limit]);
+    let mut space = [MaybeUninit::uninit(); N];
+    let mut frame = ReadBuf::uninit(&mut space);
     ready!(Pin::new(source).poll_read(cx, &mut frame))?;
     let mut rest = frame.filled();
     while !rest.is_empty() {
@@ -46,11 +46,16 @@ async fn pump(
     mut dest: impl AsyncWrite + Unpin,
     moved: &Cell<Instant>,
 ) -> io::Result<()> {
-    let mut limit = SMALL;
-    let mut full = false;
+    let mut full = 0;
     loop {
-        let (n, pending) =
-            poll_fn(|cx| forward_ready(cx, &mut source, &mut dest, limit, moved)).await?;
+        let (n, pending) = poll_fn(|cx| {
+            if full < 2 {
+                forward_ready::<SMALL>(cx, &mut source, &mut dest, moved)
+            } else {
+                forward_ready::<LARGE>(cx, &mut source, &mut dest, moved)
+            }
+        })
+        .await?;
         if n == 0 {
             return dest.shutdown().await;
         }
@@ -63,11 +68,8 @@ async fn pump(
             sent += m;
             moved.set(Instant::now());
         }
-        if limit == SMALL {
-            if full && n == SMALL {
-                limit = LARGE;
-            }
-            full = n == SMALL;
+        if full < 2 {
+            full = if n == SMALL { full + 1 } else { 0 };
         }
     }
 }
@@ -125,6 +127,33 @@ async fn transfer(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn larger_reads_require_two_consecutive_full_frames() {
+        struct Frames(usize);
+        impl AsyncRead for Frames {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let n = [SMALL, 1, SMALL, SMALL, LARGE, 1, 0][self.0];
+                assert_eq!(buf.remaining(), if self.0 < 4 { SMALL } else { LARGE });
+                buf.put_slice(&vec![self.0 as u8; n]);
+                self.0 += 1;
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut output = Vec::new();
+        pump(Frames(0), &mut output, &Cell::new(Instant::now()))
+            .await
+            .unwrap();
+        let expected = [SMALL, 1, SMALL, SMALL, LARGE, 1]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, n)| std::iter::repeat_n(i as u8, n));
+        assert!(output.into_iter().eq(expected));
+    }
 
     #[tokio::test]
     async fn stalled_writes_preserve_the_unsent_tail_in_both_directions() {

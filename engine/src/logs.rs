@@ -479,6 +479,22 @@ mod tests {
     }
 
     #[test]
+    fn bursts_write_complete_records_before_the_end_of_a_group() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events");
+        let log = Log::new(Some(path.clone()), 1 << 20, 1)?;
+        log.group(|| {
+            for id in 1..=512 {
+                log.emit(incoming(id));
+                assert!(log.buf.borrow().len() < GROUP_LIMIT);
+            }
+            assert!((1..512).contains(&log.groups()));
+        });
+        assert_eq!(ids(&path), (1..=512).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
     fn ready_events_share_writes_and_rejections_flush_immediately() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("events");
