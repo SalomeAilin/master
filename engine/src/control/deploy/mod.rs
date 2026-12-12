@@ -7,6 +7,7 @@ mod maintenance;
 mod verify;
 pub(super) use install::upgrade;
 pub(super) use maintenance::clean_residues;
+pub(super) use verify::page_as_user;
 const DB: &str = "/var/db";
 const DAEMONS: &str = "/Library/LaunchDaemons";
 const NEWS: &str = "/etc/newsyslog.d/network-split.conf";

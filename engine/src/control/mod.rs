@@ -503,6 +503,9 @@ fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
         "service" | "prepare-service" | "check-service" => service::command(mac, cmd, args),
         "worker" => {
             let (role, rest) = args.split_first().context("missing worker role")?;
+            if role == "verify-page" {
+                return status::page_worker(rest);
+            }
             if role == "status" {
                 ensure!(uid() != 0, "status must be unprivileged");
                 return status::run(mac, rest);

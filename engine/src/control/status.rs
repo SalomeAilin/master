@@ -603,10 +603,41 @@ impl Snapshot {
         Ok(!issue)
     }
 }
-pub(super) fn accept(c: &Service, since: Option<OffsetDateTime>) -> Result<bool> {
+fn verify_page(home: &str, owner: u32, path: &str, size: usize, digest: &str) -> Result<()> {
+    ensure!(
+        uid() == owner && owner > 0 && owner < NOBODY,
+        "wrong status page reader"
+    );
+    ensure!((1..=4 << 20).contains(&size), "invalid status page size");
+    let mut buf = Vec::with_capacity(size);
+    home_open(home, path, owner)?
+        .take(size as u64 + 1)
+        .read_to_end(&mut buf)?;
+    ensure!(
+        buf.len() == size && sha(&buf) == digest,
+        "page changed after publication"
+    );
+    Ok(())
+}
+
+pub(super) fn page_worker(args: &[String]) -> Result<()> {
+    let [owner, path, size, digest] = args else {
+        bail!("invalid page check arguments")
+    };
+    let (id, _, _, home) = service::account(None)?;
+    ensure!(id == owner.parse::<u32>()?, "wrong status account");
+    verify_page(&home, id, path, size.parse()?, digest)
+}
+
+pub(super) fn accept(
+    mac: &Mac,
+    bin: &str,
+    c: &Service,
+    since: Option<OffsetDateTime>,
+) -> Result<bool> {
     let user = &c.status;
     let owner = service::account(Some(&user.user))?.0;
-    let f = home_open(&user.home, &user.state, owner)?;
+    let f = home_open(&user.home, &user.state, owner).context("open status receipt")?;
     let m = f.metadata()?;
     if since.is_some_and(|t| {
         OffsetDateTime::from(m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH)) <= t
@@ -617,29 +648,26 @@ pub(super) fn accept(c: &Service, since: Option<OffsetDateTime>) -> Result<bool>
     f.take((4 << 20) + 1).read_to_end(&mut buf)?;
     ensure!(buf.len() <= 4 << 20, "oversized receipt");
     let report: Snapshot = serde_json::from_slice(&buf)?;
-    if let Some(t) = since {
-        if OffsetDateTime::parse(&report.checked, &Rfc3339)? <= t
-            || OffsetDateTime::parse(&report.published, &Rfc3339)? <= t
-        {
-            return Ok(false);
-        }
+    if let Some(t) = since
+        && (OffsetDateTime::parse(&report.checked, &Rfc3339)? <= t
+            || OffsetDateTime::parse(&report.published, &Rfc3339)? <= t)
+    {
+        return Ok(false);
+    }
+    if since.is_some() || !report.published.is_empty() {
         ensure!(
             report.path == user.output
                 && (1..=4 << 20).contains(&report.size)
-                && report.digest.len() == 64,
+                && report.digest.len() == 64
+                && report.digest.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid page receipt"
         );
-        buf.clear();
-        home_open(&user.home, &user.output, owner)?
-            .take((4 << 20) + 1)
-            .read_to_end(&mut buf)?;
-        ensure!(
-            buf.len() == report.size && sha(&buf) == report.digest,
-            "page changed after publication"
-        );
-    }
-    if since.is_some() || !report.published.is_empty() {
         report.coverage(c.version == 2, &routes::lines(DOMAINS)?)?;
+        if uid() == 0 {
+            deploy::page_as_user(mac, bin, user, owner, report.size, &report.digest)?;
+        } else {
+            verify_page(&user.home, owner, &user.output, report.size, &report.digest)?;
+        }
     }
     report.outcome()
 }
@@ -740,6 +768,29 @@ pub(super) fn run(mac: &Mac, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn page_check_requires_the_owner_exact_content_and_a_single_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().to_str().unwrap();
+        let path = format!("{home}/status.html");
+        let digest = sha(b"ok");
+        atomic(&path, b"ok", 0o600, true)?;
+        let verify = || verify_page(home, uid(), &path, 2, &digest);
+        verify()?;
+        assert!(verify_page(home, 0, &path, 2, &digest).is_err());
+        assert!(verify_page(home, uid(), &path, 1, &digest).is_err());
+        fs::write(&path, b"no")?;
+        assert!(verify().is_err());
+        fs::write(&path, b"ok")?;
+        let alias = format!("{home}/alias");
+        fs::hard_link(&path, &alias)?;
+        assert!(verify().is_err());
+        fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(&path, &alias)?;
+        assert!(verify_page(home, uid(), &alias, 2, &digest).is_err());
+        Ok(())
+    }
+
     #[test]
     fn receipt_cannot_hide_missing_checks_or_changed_routes() -> Result<()> {
         let mut s = Snapshot {

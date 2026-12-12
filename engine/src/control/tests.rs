@@ -556,7 +556,7 @@ fn installed_definitions_read_only() -> Result<()> {
         ensure!(j.inspect(&host)?, "{} not loaded", j.label());
     }
     ensure!(
-        status::accept(&c, Some(OffsetDateTime::UNIX_EPOCH))?,
+        status::accept(&host, BIN, &c, Some(OffsetDateTime::UNIX_EPOCH))?,
         "installed status receipt not accepted"
     );
     let default = routes::lookup(&host, "default")?.context("no default")?;
@@ -593,10 +593,8 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
         "requires isolated CI runner"
     );
     let user = std::env::var("SUDO_USER")?;
-    ensure!(
-        service::account(Some(&user))?.0 > 0,
-        "unprivileged runner required"
-    );
+    let (owner, _, _, home) = service::account(Some(&user))?;
+    ensure!(owner > 0, "unprivileged runner required");
     let h = Mac::new()?;
     let d = tempfile::Builder::new()
         .prefix("network-job-test.")
@@ -604,6 +602,31 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
     let mut c = config();
     c.version = 1;
     c.status.user = user;
+    // The checkout belongs to the runner. Use a known file in its home
+    // without creating a page or granting the verifier access to other data.
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("Cargo.toml")
+        .canonicalize()?;
+    ensure!(
+        file.starts_with(&home),
+        "runner checkout must be inside its home"
+    );
+    c.status.output = file.to_str().context("invalid runner path")?.into();
+    let bin = std::env::current_exe()?
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("network-domain-engine");
+    let bin = bin.to_str().context("invalid test executable path")?;
+    let data = include_bytes!("../../Cargo.toml");
+    deploy::page_as_user(&h, bin, &c.status, owner, data.len(), &sha(data))?;
+    let err =
+        deploy::page_as_user(&h, bin, &c.status, owner, data.len(), &"0".repeat(64)).unwrap_err();
+    ensure!(
+        format!("{err:#}").contains("verifier exited with 1"),
+        "unexpected digest rejection: {err:#}"
+    );
     for (i, mut job) in c.jobs().into_iter().chain([service::parent()]).enumerate() {
         let test_user = job.label() == STATUS;
         let name = format!("com.local.network-split-test.{}.{i}", std::process::id());

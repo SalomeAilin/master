@@ -359,6 +359,77 @@ pub(super) fn preflight(mac: &Mac, bin: &str, c: &Service) -> Result<()> {
     Ok(())
 }
 
+fn page_check_done(info: &Launch, args: &Value) -> Result<bool> {
+    ensure!(
+        json!(info.args) == *args,
+        "unexpected status page verifier arguments"
+    );
+    match info.exit.as_str() {
+        "" | "(never exited)" => Ok(false),
+        "0" => Ok(info.state == "not running" && info.pid == 0),
+        code => bail!("status page verifier exited with {code}"),
+    }
+}
+
+// Documents can be readable by the publisher but closed to the installer.
+// Run the same bounded file check as the publisher's account and return only
+// its exit status. The one-shot job lives outside the startup directories.
+pub(in crate::control) fn page_as_user(
+    h: &Mac,
+    bin: &str,
+    user: &service::User,
+    owner: u32,
+    size: usize,
+    digest: &str,
+) -> Result<()> {
+    root()?;
+    let tmp = tempfile::Builder::new()
+        .prefix("network-split-page-check.")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(DB)?;
+    let dir = tmp.path().canonicalize()?;
+    let label = format!("com.local.{}", dir.file_name().unwrap().to_string_lossy());
+    let path = dir.join(format!("{label}.plist"));
+    let args = json!([
+        bin,
+        "worker",
+        "verify-page",
+        owner.to_string(),
+        user.output,
+        size.to_string(),
+        digest
+    ]);
+    let definition = json!({"Label":label,"UserName":user.user,"RunAtLoad":true,
+        "KeepAlive":false,"ExitTimeOut":5,"ProgramArguments":args});
+    atomic(&path, &service::plist(&definition)?, 0o600, true)?;
+    let job = install::Installed::system(
+        &label,
+        path.to_str().context("invalid page verifier path")?,
+        bin,
+    );
+    let result = (|| -> Result<()> {
+        job.start(h)?;
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            running()?;
+            let current = job.inspect(h)?.context("missing status page verifier")?;
+            if page_check_done(&current, &args)? {
+                return Ok(());
+            }
+            ensure!(Instant::now() < end, "status page verifier timed out");
+            h.wait(Duration::from_millis(100))?;
+        }
+    })();
+    if let Err(e) = job.stop(h) {
+        return Err(e.context(format!(
+            "could not remove page verifier, retained {}",
+            tmp.keep().display()
+        )));
+    }
+    tmp.close()?;
+    result.context("status page verification as publishing user")
+}
+
 fn workers(h: &dyn Host, c: &Service, end: Instant) -> Result<()> {
     let jobs = c.jobs();
     for _ in 0..90 {
@@ -436,7 +507,8 @@ fn round(h: &Mac, c: &Service, prior: i64, since: OffsetDateTime, end: Instant) 
     }
     for i in 0..46 {
         ensure!(Instant::now() < end, "acceptance timeout");
-        match status::accept(c, Some(since)) {
+        match status::accept(h, BIN, c, Some(since)).context("verify fresh status receipt and page")
+        {
             Ok(true) => break,
             Ok(false) if i == 45 => return Ok(false),
             Err(e) if !missing(&e) || i == 45 => return Err(e),
@@ -500,6 +572,28 @@ pub(super) fn accept(
         }
     }
     bail!("three acceptance rounds failed")
+}
+
+#[test]
+fn page_verifier_must_complete_the_expected_job_successfully() -> Result<()> {
+    let args = json!(["bin", "worker", "verify-page"]);
+    let mut info = Launch {
+        args: serde_json::from_value(args.clone())?,
+        state: "running".into(),
+        exit: "(never exited)".into(),
+        pid: 42,
+        ..Default::default()
+    };
+    assert!(!page_check_done(&info, &args)?);
+    info.exit = "0".into();
+    assert!(!page_check_done(&info, &args)?);
+    info.state = "not running".into();
+    info.pid = 0;
+    assert!(page_check_done(&info, &args)?);
+    assert!(page_check_done(&info, &json!(["other"])).is_err());
+    info.exit = "1".into();
+    assert!(page_check_done(&info, &args).is_err());
+    Ok(())
 }
 
 #[test]

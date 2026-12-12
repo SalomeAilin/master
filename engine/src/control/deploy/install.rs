@@ -387,7 +387,10 @@ pub(in crate::control) fn upgrade(
         "candidate changed during preflight"
     );
     if preflight_only {
-        ensure!(status::accept(&prior, None)?, "unhealthy status receipt");
+        ensure!(
+            status::accept(h, bin, &prior, None)?,
+            "unhealthy status receipt"
+        );
         println!("Unified candidate preflight accepted. Installed services unchanged.");
         return Ok(());
     }
