@@ -50,6 +50,22 @@ pub struct Connected {
     pub destination: SocketAddr,
 }
 
+// Let established clients drain while the listener is short of resources.
+// Unknown or persistent errors must still reach the service supervisor.
+fn accept_backoff(errno: Option<i32>, failures: usize) -> Option<(i32, Duration)> {
+    let errno = errno?;
+    let delays = match errno {
+        libc::ECONNABORTED | libc::ECONNRESET | libc::EINTR | libc::EAGAIN => {
+            [1, 2, 4, 8, 16, 32, 64, 128]
+        }
+        libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => {
+            [10, 20, 40, 80, 160, 320, 640, 1000]
+        }
+        _ => return None,
+    };
+    Some((errno, Duration::from_millis(*delays.get(failures)?)))
+}
+
 impl Engine {
     pub fn new(c: Config, rules: Rules, log: Rc<Log>) -> Result<Self> {
         Ok(Self {
@@ -228,8 +244,24 @@ impl Engine {
             version: crate::VERSION,
             listener: listener.local_addr()?,
         });
+        let mut failures = 0;
         loop {
-            let (client, from) = listener.accept().await?;
+            let (client, from) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let Some((errno, delay)) = accept_backoff(error.raw_os_error(), failures)
+                    else {
+                        return Err(error).context("accept proxy connection");
+                    };
+                    if failures == 0 {
+                        self.log.emit(Event::AcceptRetry { errno });
+                    }
+                    failures += 1;
+                    sleep(delay).await;
+                    continue;
+                }
+            };
+            failures = 0;
             let Ok(token) = capacity.clone().try_acquire_owned() else {
                 continue;
             };
@@ -303,4 +335,41 @@ pub async fn run(mut c: Config, rules: Rules, log: Rc<Log>, inherited: Option<i3
         spawn_local(engine.clone().update(source, period));
     }
     engine.accept(listener, cap).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_retries_are_bounded_and_only_for_transient_failures() {
+        for errno in [
+            libc::ECONNABORTED,
+            libc::ECONNRESET,
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+        ] {
+            let mut total = Duration::ZERO;
+            for prior in 0..8 {
+                let (code, delay) = accept_backoff(Some(errno), prior).unwrap();
+                assert_eq!(code, errno);
+                assert!(!delay.is_zero());
+                total += delay;
+            }
+            assert!(total < Duration::from_secs(3));
+            assert_eq!(accept_backoff(Some(errno), 8), None);
+        }
+        for error in [
+            None,
+            Some(libc::EBADF),
+            Some(libc::EINVAL),
+            Some(libc::EACCES),
+        ] {
+            assert_eq!(accept_backoff(error, 0), None);
+        }
+    }
 }

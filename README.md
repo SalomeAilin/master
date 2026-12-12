@@ -2,9 +2,13 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-12，Rust 0.5.5。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-12，Rust 0.5.6。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.6 在接收新连接遇到临时错误时保留已有会话。** 代理记录本轮首次 `accept_retry` 的错误码，逐步延长等待时间，最多重试 8 次。成功接收连接后计数归零。未知错误或用尽重试次数时仍会退出，由 launchd 重启。重试只发生在接收本机连接时，不重放应用请求，也不改变出口。
+
+隔离测试把代理子进程的文件描述符数量限制为 32。触发 `EMFILE` 时，0.5.5 退出。相同条件下，0.5.6 在释放占用后继续回应之前的 SOCKS5 会话，并在同一进程中接收新连接。
 
 **0.5.5 减少了确认现有路由的耗时。** 国内路由巡检和 DNS 观察器用 Darwin 的 `RTM_GET` 逐次读取内核路由。只有回执与查询匹配、目标落在返回网段内、网卡和网关都正确时，才省去启动 `/sbin/route` 的开销。其余情况沿用原命令核查，修复后的复查和 Wi-Fi 断线保护流程不变。
 
@@ -249,7 +253,9 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
 
 `nodes::select_batch` 固定 DNS 答案和历史样本，测量首选地址的计算。连接测试另起代理进程，每批 512 条连接，CONNECT 和 SOCKS5 各半，连续运行 4 批。逐条核对出口选择、1 KiB 回传和同一编号下的三条日志。用 `SPLIT_BENCH_WORKERS` 选择 1 至 128 个并发客户端，默认 8 个。只比较已知来源的两个测试程序时，`SPLIT_BENCH_PROGRAM` 可指定另一版 Rust 测试程序的绝对路径。多组对照应交换先后顺序，等待回环连接回收后再开始下一组。
 
-在 `engine/` 下运行 `SPLIT_BENCH_ROUNDS=60 cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact batch::held_tunnels --nocapture`，保持 128 条回环隧道约 60 秒。每轮逐条核对双向各 32 KiB 的内容，记录单独代理进程的常驻内存。已安装双线服务的 Mac 可另跑 `control::tests::route_confirmation_batch`，用同样的测试参数比较两种本机路由查询。该测试要求国内检测目标已使用同一网关，不改写路由。
+用 `batch::direct` 做 TCP 直连对照。它与 `batch::connections` 共用客户端、回传服务及计时逻辑，直接连接回传端口，省去代理握手、分流和代理日志。可用它估算测试本身的耗时。两者的差值还包括多建一段 TCP 连接的时间。
+
+在 `engine/` 下运行 `SPLIT_BENCH_ROUNDS=60 cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact batch::held_tunnels --nocapture`，保持 128 条回环隧道约 60 秒。每轮逐条核对双向各 32 KiB 的内容，记录单独代理进程的常驻内存。默认连续 4 轮，设置为 5 至 600 轮时每秒开始一轮。已安装双线服务的 Mac 可另跑 `control::tests::route_confirmation_batch`，用同样的测试参数比较两种本机路由查询。该测试要求国内检测目标已使用同一网关，不改写路由。
 
 [GitHub 检查](.github/workflows/checks.yml) 在一次性 macOS 运行器上验证 Rust 构建、服务定义和 DNS 套接字交接。测试给任务换上临时标签，使用无业务行为的程序验证注册。另一次测试由 launchd 将临时低端口交给 nobody，验证 UDP、TCP 回答和日志，再卸载任务。
 

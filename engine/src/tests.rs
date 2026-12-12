@@ -282,6 +282,7 @@ async fn batch_worker() -> Result<()> {
     let listener = net::listener(addr, Some(3)).await?;
     let server = Rc::new(e).accept(listener, 512);
     let mut stop = signal(SignalKind::interrupt())?;
+    let lifetime = Duration::from_secs((crate::batch::tunnel_rounds()? as u64 + 30).max(90));
     std::io::Write::write_all(
         &mut fs::OpenOptions::new().write(true).open("/dev/fd/4")?,
         &[1],
@@ -291,7 +292,7 @@ async fn batch_worker() -> Result<()> {
             tokio::select! {
                 r=server=>r,
                 _=stop.recv()=>Ok(()),
-                _=tokio::time::sleep(Duration::from_secs(90))=>bail!("benchmark did not stop"),
+                _=tokio::time::sleep(lifetime)=>bail!("benchmark did not stop"),
             }
         })
         .await

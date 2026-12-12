@@ -21,6 +21,9 @@ pub enum Event<'a> {
         version: &'static str,
         listener: SocketAddr,
     },
+    AcceptRetry {
+        errno: i32,
+    },
     Incoming {
         id: u64,
         from: SocketAddr,

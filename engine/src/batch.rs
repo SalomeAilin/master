@@ -150,12 +150,17 @@ fn start(dir: &Path, listener: &TcpListener, echo: SocketAddr) -> Result<Worker>
     Ok(worker)
 }
 
-fn open(addr: SocketAddr, name: &str, socks: bool) -> Result<TcpStream> {
+fn connect(addr: SocketAddr) -> Result<TcpStream> {
     let limit = Duration::from_secs(5);
-    let mut stream = TcpStream::connect_timeout(&addr, limit)?;
+    let stream = TcpStream::connect_timeout(&addr, limit)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(limit))?;
     stream.set_write_timeout(Some(limit))?;
+    Ok(stream)
+}
+
+fn open(addr: SocketAddr, name: &str, socks: bool) -> Result<TcpStream> {
+    let mut stream = connect(addr)?;
     if socks {
         stream.write_all(&[5, 1, 0])?;
         let mut method = [0; 2];
@@ -202,8 +207,7 @@ async fn echo(server: TcpListener) -> Result<()> {
 }
 
 fn run(
-    addr: SocketAddr,
-    names: &[String],
+    open_client: &(impl Fn(usize) -> Result<TcpStream> + Sync),
     clients: usize,
     latencies: &mut Vec<Duration>,
 ) -> Result<()> {
@@ -211,10 +215,10 @@ fn run(
         let workers: Vec<_> = (0..clients)
             .map(|n| {
                 scope.spawn(move || -> Result<Vec<Duration>> {
-                    let mut elapsed = Vec::with_capacity(names.len().div_ceil(clients));
-                    for i in (n..names.len()).step_by(clients) {
+                    let mut elapsed = Vec::with_capacity(512usize.div_ceil(clients));
+                    for i in (n..512).step_by(clients) {
                         let start = Instant::now();
-                        let mut client = open(addr, &names[i], i % 2 == 1)?;
+                        let mut client = open_client(i)?;
                         client.write_all(&PAYLOAD)?;
                         let mut reply = [0; 1024];
                         client.read_exact(&mut reply)?;
@@ -235,18 +239,12 @@ fn run(
     })
 }
 
-#[test]
-#[ignore = "explicit loopback benchmark"]
-fn connections() -> Result<()> {
+fn measure(
+    server: TcpListener,
+    open_client: impl Fn(usize) -> Result<TcpStream> + Sync,
+) -> Result<(usize, Duration, Duration)> {
     let clients = env::var("SPLIT_BENCH_WORKERS").map_or(Ok(8), |v| v.parse::<usize>())?;
     ensure!((1..=128).contains(&clients), "invalid client count");
-    let dir = tempfile::tempdir()?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
-    let names = prepare(dir.path(), addr)?;
-    let server = TcpListener::bind("127.0.0.1:0")?;
-    let mut worker = start(dir.path(), &listener, server.local_addr()?)?;
-    drop(listener);
     let (stop, end) = tokio::sync::oneshot::channel();
     let echo = thread::spawn(move || {
         Builder::new_current_thread()
@@ -259,11 +257,45 @@ fn connections() -> Result<()> {
     let mut latencies = Vec::with_capacity(2048);
     let start = Instant::now();
     for _ in 0..4 {
-        run(addr, &names, clients, &mut latencies)?;
+        run(&open_client, clients, &mut latencies)?;
     }
     let duration = start.elapsed();
     let _ = stop.send(());
     echo.join().expect("echo service panic")?;
+    latencies.sort_unstable();
+    ensure!(latencies.len() == 2048, "incomplete samples");
+    Ok((
+        clients,
+        duration / 4,
+        latencies[(latencies.len() * 95).div_ceil(100) - 1],
+    ))
+}
+
+#[test]
+#[ignore = "direct TCP control for the loopback connection benchmark"]
+fn direct() -> Result<()> {
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let addr = server.local_addr()?;
+    let (clients, batch, p95) = measure(server, |_| connect(addr))?;
+    println!(
+        "direct_ns={} connections=512 batches=4 workers={clients} p95_us={}",
+        batch.as_nanos(),
+        p95.as_micros()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "explicit loopback benchmark"]
+fn connections() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let names = prepare(dir.path(), addr)?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let mut worker = start(dir.path(), &listener, server.local_addr()?)?;
+    drop(listener);
+    let (clients, batch, p95) = measure(server, |i| open(addr, &names[i], i % 2 == 1))?;
     let rss = worker.rss()?;
     worker.stop()?;
     // Run this test alone so the child totals include only the proxy process.
@@ -274,8 +306,6 @@ fn connections() -> Result<()> {
     );
     let stats = unsafe { stats.assume_init() };
     let micros = |t: libc::timeval| t.tv_sec * 1_000_000 + i64::from(t.tv_usec);
-    latencies.sort_unstable();
-    ensure!(latencies.len() == 2048, "incomplete samples");
     let log = fs::read_to_string(dir.path().join("service.log"))?;
     let mut events = [0u8; 2048];
     for line in log.lines() {
@@ -297,19 +327,24 @@ fn connections() -> Result<()> {
     ensure!(events.iter().all(|&n| n == 3), "incomplete connection log");
     println!(
         "batch_ns={} connections=512 batches=4 workers={clients} p95_us={} cpu_us={} rss_bytes={rss} log_bytes={}",
-        duration.as_nanos() / 4,
-        latencies[(latencies.len() * 95).div_ceil(100) - 1].as_micros(),
+        batch.as_nanos(),
+        p95.as_micros(),
         micros(stats.ru_utime) + micros(stats.ru_stime),
         log.len()
     );
     Ok(())
 }
 
+pub fn tunnel_rounds() -> Result<usize> {
+    let rounds = env::var("SPLIT_BENCH_ROUNDS").map_or(Ok(4), |s| s.parse::<usize>())?;
+    ensure!((1..=600).contains(&rounds), "invalid round count");
+    Ok(rounds)
+}
+
 #[test]
 #[ignore = "bounded loopback test of idle and active tunnel memory"]
 fn held_tunnels() -> Result<()> {
-    let rounds = env::var("SPLIT_BENCH_ROUNDS").map_or(Ok(4), |s| s.parse::<usize>())?;
-    ensure!((1..=60).contains(&rounds), "invalid round count");
+    let rounds = tunnel_rounds()?;
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;

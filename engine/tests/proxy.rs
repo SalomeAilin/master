@@ -49,6 +49,15 @@ async fn until(mut condition: impl FnMut() -> bool) -> Result<()> {
 
 impl Worker {
     async fn start(dir: &Path, listener: &TcpListener, limit: u64) -> Result<Self> {
+        Self::spawn(dir, listener, limit, None).await
+    }
+
+    async fn spawn(
+        dir: &Path,
+        listener: &TcpListener,
+        limit: u64,
+        fd_limit: Option<libc::rlim_t>,
+    ) -> Result<Self> {
         let file = fs::File::open(dir.join("input.json"))?;
         let log = dir.join("service.log");
         let dup = |fd| -> Result<OwnedFd> {
@@ -78,6 +87,16 @@ impl Worker {
                 if libc::dup2(config.as_raw_fd(), 3) < 0 || libc::dup2(socket.as_raw_fd(), 4) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // Only the disposable child inherits the smaller descriptor budget.
+                if let Some(n) = fd_limit {
+                    let bounds = libc::rlimit {
+                        rlim_cur: n,
+                        rlim_max: n,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &bounds) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 Ok(())
             });
         }
@@ -101,6 +120,60 @@ impl Worker {
         ensure!(self.0.wait()?.success(), "proxy did not exit cleanly");
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn descriptor_pressure_preserves_existing_clients_and_resumes_accept() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let listener = setup(dir, "127.0.0.1:1".parse()?)?;
+    let addr = listener.local_addr()?;
+    let log = dir.join("service.log");
+    let worker = Worker::spawn(dir, &listener, 1 << 20, Some(32)).await?;
+    drop(listener);
+    let greet = async || -> Result<TcpStream> {
+        let mut client = TcpStream::connect(addr).await?;
+        client.write_all(&[5, 1, 0]).await?;
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await?;
+        ensure!(method == [5, 0], "unexpected SOCKS5 method");
+        Ok(client)
+    };
+    timeout(WAIT, async {
+        let mut first = greet().await?;
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            match TcpStream::connect(addr).await {
+                Ok(s) => held.push(s),
+                Err(_) => break,
+            }
+        }
+        until(|| {
+            fs::read_to_string(&log).is_ok_and(|s| {
+                s.contains("\"event\":\"accept_retry\"")
+                    || s.contains("\"event\":\"startup_failed\"")
+            })
+        })
+        .await?;
+        drop(held);
+        let events = fs::read_to_string(&log)?;
+        let retry = events
+            .lines()
+            .find(|l| l.contains("\"event\":\"accept_retry\""))
+            .with_context(|| format!("proxy did not retry: {:?}", events.lines().last()))?;
+        let record: Value = serde_json::from_str(retry)?;
+        ensure!(record["errno"] == libc::EMFILE, "wrong accept failure");
+        // BIND is rejected locally. Receiving that reply proves the original
+        // session survived without opening a connection outside the fixture.
+        first.write_all(&[5, 2, 0, 1, 127, 0, 0, 1, 1, 187]).await?;
+        let mut response = [0; 10];
+        first.read_exact(&mut response).await?;
+        ensure!(response[0..2] == [5, 7], "old session did not survive");
+        drop(greet().await?);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    worker.stop().await
 }
 
 fn rules(kind: &str, revision: usize) -> String {
