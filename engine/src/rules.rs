@@ -104,19 +104,38 @@ struct Set {
     ranges: Ranges,
 }
 
+// Large rule downloads usually contain plain ASCII. Borrow those strings
+// until the index is built. JSON escapes still need an owned decoded value.
+#[derive(Default, Deserialize)]
+struct Text<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+impl AsRef<str> for Text<'_> {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct Document<'a> {
     version: u8,
-    rules: Vec<Domains>,
+    #[serde(borrow)]
+    rules: Vec<Domains<Text<'a>>>,
 }
 
 impl Set {
-    fn compile(rules: Vec<Domains>, kind: Option<Kind>) -> Result<Self> {
-        let mut set = Set::default();
+    fn compile<T: AsRef<str>>(rules: Vec<Domains<T>>, kind: Option<Kind>) -> Result<Self> {
+        let mut set = Set {
+            exact: Names::build(rules.iter().flat_map(|d| &d.domain).map(AsRef::as_ref))?,
+            suffix: Names::build(
+                rules
+                    .iter()
+                    .flat_map(|d| &d.domain_suffix)
+                    .map(AsRef::as_ref),
+            )?,
+            ..Self::default()
+        };
         let mut patterns = Vec::new();
-        let mut exact = Vec::new();
-        let mut suffix = Vec::new();
         for d in rules {
             let domains = d.domain.len()
                 + d.domain_suffix.len()
@@ -132,8 +151,6 @@ impl Set {
                     "wrong rule type"
                 );
             }
-            exact.extend(d.domain);
-            suffix.extend(d.domain_suffix);
             ensure!(
                 d.domain_keyword.iter().all(|s| !s.is_empty()),
                 "empty keyword"
@@ -141,11 +158,9 @@ impl Set {
             set.keywords.extend(d.domain_keyword);
             patterns.extend(d.domain_regex);
             for cidr in d.ip_cidr {
-                set.ranges.add(&cidr, false)?;
+                set.ranges.add(cidr.as_ref(), false)?;
             }
         }
-        set.exact = Names::build(exact)?;
-        set.suffix = Names::build(suffix)?;
         if !patterns.is_empty() {
             set.regex = Some(RegexSetBuilder::new(patterns).unicode(false).build()?);
         }
@@ -352,6 +367,59 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn borrowed_and_escaped_rules_outlive_the_source_buffer() -> Result<()> {
+        let rules = {
+            let json = br#"{"version":2,"rules":[{"domain":["MiXed.Example.","a\u002eb"]},{"domain_suffix":["Sub.Example"],"domain_regex":["^vid[0-9]+[.]example$"],"domain_keyword":["needle"]}]}"#.to_vec();
+            let doc: Document = serde_json::from_slice(&json)?;
+            assert!(matches!(
+                doc.rules[0].domain[0].0,
+                std::borrow::Cow::Borrowed(_)
+            ));
+            assert!(matches!(
+                doc.rules[0].domain[1].0,
+                std::borrow::Cow::Owned(_)
+            ));
+            Set::parse(Kind::Domestic, &json)?
+        };
+        for host in [
+            "mixed.example",
+            "a.b",
+            "a.sub.example",
+            "sub.example",
+            "vid3.example",
+            "needle.test",
+        ] {
+            assert!(rules.matches(host), "{host}");
+        }
+        for host in [
+            "a.mixed.example",
+            "a.sub.example.com",
+            "notsub.example",
+            "vid.example",
+        ] {
+            assert!(!rules.matches(host), "{host}");
+        }
+        let ip = br#"{"version":2,"rules":[{"ip_cidr":["223.5.5.0\/24"]}]}"#;
+        assert!(
+            Set::parse(Kind::China, ip)?
+                .ranges
+                .contains(Ipv4Addr::new(223, 5, 5, 5))
+        );
+        assert!(Set::parse(Kind::Foreign, ip).is_err());
+        for invalid in [
+            br#"{"domain":["a..b"]}"#.as_slice(),
+            br#"{"extra":[]}"#,
+            br#"{"domain_regex":["("]}"#,
+        ] {
+            let doc = format!(
+                r#"{{"version":2,"rules":[{}]}}"#,
+                std::str::from_utf8(invalid)?
+            );
+            assert!(Set::parse(Kind::Domestic, doc.as_bytes()).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn verified_ranges_survive_partial_replacement_and_refresh_atomically() -> Result<()> {
         let root = tempfile::tempdir()?;

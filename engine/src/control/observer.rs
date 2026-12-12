@@ -260,11 +260,12 @@ pub(super) fn run(h: &dyn Host, c: &Service) -> Result<()> {
                 return Ok(false);
             }
             r.offset += n as u64;
+            let mut queries = crate::rejects::RouteQueries::default();
             r.consume(&data[..n], |line| {
                 if !stopping()
                     && let Some((domain, ip)) = correlator.process(line, Instant::now())
                 {
-                    match policy.bind(h, &c.routes, ip, false) {
+                    match policy.bind(h, &c.routes, &mut queries, ip, false) {
                         Ok(true) => log(LOG, format!("route bound domain={domain} ip={ip}")),
                         Err(e) => log(
                             LOG,

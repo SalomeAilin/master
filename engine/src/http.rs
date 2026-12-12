@@ -315,13 +315,17 @@ pub async fn serve(
             Ok::<_, Infallible>(result)
         }
     });
-    let _ = hyper::server::conn::http1::Builder::new()
-        .timer(TokioTimer::new())
-        .max_buf_size(64 << 10)
-        .header_read_timeout(Duration::from_secs(10))
-        .serve_connection(TokioIo::new(stream), handler)
-        .with_upgrades()
-        .await;
+    // A plain CONNECT can live for hours. Only allocate Hyper's connection
+    // state when the request actually needs the full HTTP parser.
+    let _ = Box::pin(
+        hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .max_buf_size(64 << 10)
+            .header_read_timeout(Duration::from_secs(10))
+            .serve_connection(TokioIo::new(stream), handler)
+            .with_upgrades(),
+    )
+    .await;
 }
 
 #[cfg(test)]

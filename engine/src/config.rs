@@ -104,12 +104,12 @@ pub struct Dns {
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Domains {
-    pub domain: Vec<String>,
-    pub domain_suffix: Vec<String>,
+pub struct Domains<T = String> {
+    pub domain: Vec<T>,
+    pub domain_suffix: Vec<T>,
     pub domain_keyword: Vec<String>,
     pub domain_regex: Vec<String>,
-    pub ip_cidr: Vec<String>,
+    pub ip_cidr: Vec<T>,
 }
 
 #[derive(Deserialize)]

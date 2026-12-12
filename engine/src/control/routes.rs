@@ -585,7 +585,14 @@ impl Policy {
         }
         Ok(self.ranges.contains(ip))
     }
-    pub fn bind(&mut self, h: &dyn Host, r: &Routes, ip: Ipv4Addr, scan: bool) -> Result<bool> {
+    pub fn bind(
+        &mut self,
+        h: &dyn Host,
+        r: &Routes,
+        queries: &mut crate::rejects::RouteQueries,
+        ip: Ipv4Addr,
+        scan: bool,
+    ) -> Result<bool> {
         let Some(_guard) = lock(BIND_LOCK, true)? else {
             return Ok(false);
         };
@@ -594,7 +601,7 @@ impl Policy {
         }
         // Only skip the command when a fresh kernel reply confirms the exact
         // wired path. Every repair still uses the original checks and readback.
-        if h.confirms_wired(ip, r) {
+        if h.confirms_wired(queries, ip, r) {
             return Ok(false);
         }
         let ip = ip.to_string();
@@ -642,6 +649,7 @@ pub(super) fn lookup_dns(h: &dyn Host, ip: Ipv4Addr, domain: &str) -> Result<Vec
 }
 fn scan(h: &dyn Host, r: &Routes, mut on_lookup: impl FnMut()) -> Result<()> {
     let mut policy = Policy::default();
+    let mut queries = crate::rejects::RouteQueries::default();
     let mut failed = false;
     for domain in lines(DOMAINS)? {
         running()?;
@@ -656,7 +664,7 @@ fn scan(h: &dyn Host, r: &Routes, mut on_lookup: impl FnMut()) -> Result<()> {
             );
         }
         for ip in ips {
-            match policy.bind(h, r, ip, true) {
+            match policy.bind(h, r, &mut queries, ip, true) {
                 Ok(true) => log(
                     GUARD_LOG,
                     format!("domestic route restored domain={domain} ip={ip}"),

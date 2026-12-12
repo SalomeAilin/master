@@ -12,25 +12,30 @@ pub(super) struct Names {
 }
 
 impl Names {
-    pub fn build(mut names: Vec<String>) -> Result<Self> {
-        if names.is_empty() {
+    pub fn build<'a>(names: impl Iterator<Item = &'a str> + Clone) -> Result<Self> {
+        let (count, total) = names
+            .clone()
+            .fold((0usize, 0usize), |(n, sum), s| (n + 1, sum + s.len() + 1));
+        if count == 0 {
             return Ok(Self::default());
         }
-        let total: usize = names.iter().map(|s| s.len() + 1).sum();
         ensure!(u32::try_from(total).is_ok(), "name table too large");
         let mut table = Self {
             hash: RandomState::new(),
-            slots: vec![0; names.len() + names.len().div_ceil(3)].into_boxed_slice(),
+            slots: vec![0; count + count.div_ceil(3)].into_boxed_slice(),
             bytes: Vec::with_capacity(total),
         };
-        for raw in &mut names {
-            raw.make_ascii_lowercase();
+        for raw in names {
             let name = checked(raw)?;
-            let slot = table.slot(name);
+            let start = table.bytes.len();
+            table.bytes.push(name.len() as u8);
+            table.bytes.extend_from_slice(name.as_bytes());
+            table.bytes[start + 1..].make_ascii_lowercase();
+            let slot = table.slot(&table.bytes[start + 1..]);
             if table.slots[slot] == 0 {
-                table.bytes.push(name.len() as u8);
-                table.slots[slot] = table.bytes.len() as u32;
-                table.bytes.extend_from_slice(name.as_bytes());
+                table.slots[slot] = (start + 1) as u32;
+            } else {
+                table.bytes.truncate(start);
             }
         }
         table.bytes.shrink_to_fit();
@@ -42,17 +47,17 @@ impl Names {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        !self.is_empty() && self.slots[self.slot(name)] != 0
+        !self.is_empty() && self.slots[self.slot(name.as_bytes())] != 0
     }
 
-    fn slot(&self, name: &str) -> usize {
+    fn slot(&self, name: &[u8]) -> usize {
         let mut i = self.hash.hash_one(name) as usize % self.slots.len();
         // The load factor never exceeds 3/4, so every probe finds an empty
         // slot or a full byte match, including when two names hash alike.
         while self.slots[i] != 0 {
             let start = self.slots[i] as usize;
             let len = self.bytes[start - 1] as usize;
-            if self.bytes[start..start + len] == *name.as_bytes() {
+            if self.bytes[start..start + len] == *name {
                 break;
             }
             i += 1;
@@ -114,13 +119,13 @@ mod tests {
     fn packed_matches_full_name_and_validates_before_publish() -> Result<()> {
         let mut list: Vec<_> = (0..32_768).map(|n| format!("Edge-{n}.Example.")).collect();
         list.push("edge-0.example".into());
-        let table = Names::build(list)?;
+        let table = Names::build(list.iter().map(String::as_str))?;
         for n in 0..32_768 {
             assert!(table.contains(&format!("edge-{n}.example")));
             assert!(!table.contains(&format!("other-{n}.example")));
         }
         assert!(!table.contains("example"));
-        assert!(Names::build(vec!["ok.test".into(), "a..test".into()]).is_err());
+        assert!(Names::build(["ok.test", "a..test"].into_iter()).is_err());
         assert!(!Names::default().contains("x"));
         Ok(())
     }

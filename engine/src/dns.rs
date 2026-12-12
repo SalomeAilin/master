@@ -188,7 +188,8 @@ impl Outbound {
         timeout(
             Duration::from_secs(5),
             self.flights.lookup(host, async {
-                let (ips, ttl) = self.query(host).await?;
+                // Keep TLS and HTTP state out of tunnels that hit the DNS cache.
+                let (ips, ttl) = Box::pin(self.query(host)).await?;
                 validate(&ips)?;
                 if !ttl.is_zero() {
                     self.answers

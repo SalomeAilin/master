@@ -518,30 +518,47 @@ fn route_confirmation_batch() -> Result<()> {
     ensure!(!expected.reject, "rejected control target");
     r.wired_interface = expected.interface.clone();
     r.wired_gateway = expected.gateway.parse()?;
+    let mut queries = crate::rejects::RouteQueries::default();
     for ip in targets {
         ensure!(lookup(ip)? == expected, "control paths differ");
         ensure!(
-            crate::rejects::confirms(ip, &r.wired_interface, r.wired_gateway)?,
+            queries.confirms(ip, &r.wired_interface, r.wired_gateway)?,
             "route mismatch"
         );
         ensure!(
-            !crate::rejects::confirms(ip, "missing", r.wired_gateway)?,
+            !queries.confirms(ip, "missing", r.wired_gateway)?,
             "wrong interface"
         );
     }
-    for native in [false, true, true, false] {
+    // Keep the command-line control in the same positions as the previous
+    // benchmark. The second pair isolates the cost of reopening the socket.
+    #[derive(Clone, Copy, Debug)]
+    enum Query {
+        Command,
+        Single,
+        Batch,
+    }
+    use Query::{Batch, Command, Single};
+    for method in [Command, Batch, Batch, Command, Single, Batch, Batch, Single] {
         let mut fallback = 0;
         let start = Instant::now();
+        let mut queries = crate::rejects::RouteQueries::default();
         for i in 0..512 {
             let ip = targets[i % targets.len()];
-            if native && mac.confirms_wired(ip, &r) {
+            let confirmed = match method {
+                Command => false,
+                Single => mac.confirms_wired(&mut Default::default(), ip, &r),
+                Batch => mac.confirms_wired(&mut queries, ip, &r),
+            };
+            if confirmed {
                 continue;
             }
-            fallback += usize::from(native);
+            fallback += usize::from(!matches!(method, Command));
             ensure!(lookup(ip)? == expected, "route changed during sample");
         }
+        drop(queries);
         println!(
-            "native={native} checks=512 total_us={} fallback={fallback}",
+            "method={method:?} checks=512 total_us={} fallback={fallback}",
             start.elapsed().as_micros()
         );
     }

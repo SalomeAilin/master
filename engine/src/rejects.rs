@@ -132,48 +132,85 @@ fn netmask(raw: &[u8]) -> Result<u32> {
     Ok(mask)
 }
 
-// One unscoped RTM_GET per check. Never reuse a result across DNS answers,
-// even if the same peer was reachable on the wired interface a moment ago.
-pub(crate) fn confirms(ip: Ipv4Addr, iface: &str, gateway: Ipv4Addr) -> Result<bool> {
-    use socket2::{Domain, Socket, Type};
-    use std::{
-        io::{Read, Write},
-        sync::atomic::{AtomicI32, Ordering},
-    };
-    static SEQ: AtomicI32 = AtomicI32::new(1);
-    const DST: usize = size_of::<Header>();
-    const IFP: usize = DST + size_of::<sys::sockaddr_in>();
-    const SIZE: usize = IFP + size_of::<sys::sockaddr_dl>();
-    let mut query = [0u8; SIZE];
-    query[..2].copy_from_slice(&(SIZE as u16).to_ne_bytes());
-    query[offset_of!(Header, rtm_version)] = sys::RTM_VERSION as u8;
-    query[offset_of!(Header, rtm_type)] = sys::RTM_GET as u8;
-    let pid = std::process::id() as i32;
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    for (offset, value) in [
-        (
-            offset_of!(Header, rtm_flags),
-            sys::RTF_UP | sys::RTF_GATEWAY | sys::RTF_HOST,
-        ),
-        (offset_of!(Header, rtm_addrs), sys::RTA_DST | sys::RTA_IFP),
-        (offset_of!(Header, rtm_pid), pid),
-        (offset_of!(Header, rtm_seq), seq),
-    ] {
-        query[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+// Share the descriptor within one scan or one read of the DNS journal.
+// Each address still needs a fresh, unscoped RTM_GET with its own sequence.
+const DST: usize = size_of::<Header>();
+const IFP: usize = DST + size_of::<sys::sockaddr_in>();
+const SIZE: usize = IFP + size_of::<sys::sockaddr_dl>();
+pub(crate) struct RouteQueries {
+    socket: Option<std::fs::File>,
+    query: [u8; SIZE],
+    reply: [u8; 1024],
+    pid: i32,
+}
+
+impl Default for RouteQueries {
+    fn default() -> Self {
+        let mut query = [0u8; SIZE];
+        query[..2].copy_from_slice(&(SIZE as u16).to_ne_bytes());
+        query[offset_of!(Header, rtm_version)] = sys::RTM_VERSION as u8;
+        query[offset_of!(Header, rtm_type)] = sys::RTM_GET as u8;
+        let pid = std::process::id() as i32;
+        for (offset, value) in [
+            (
+                offset_of!(Header, rtm_flags),
+                sys::RTF_UP | sys::RTF_GATEWAY | sys::RTF_HOST,
+            ),
+            (offset_of!(Header, rtm_addrs), sys::RTA_DST | sys::RTA_IFP),
+            (offset_of!(Header, rtm_pid), pid),
+        ] {
+            query[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        query[DST] = size_of::<sys::sockaddr_in>() as u8;
+        query[DST + 1] = sys::AF_INET as u8;
+        query[IFP] = size_of::<sys::sockaddr_dl>() as u8;
+        query[IFP + 1] = sys::AF_LINK as u8;
+        Self {
+            socket: None,
+            query,
+            reply: [0; 1024],
+            pid,
+        }
     }
-    query[DST] = size_of::<sys::sockaddr_in>() as u8;
-    query[DST + 1] = sys::AF_INET as u8;
-    query[DST + 4..DST + 8].copy_from_slice(&ip.octets());
-    query[IFP] = size_of::<sys::sockaddr_dl>() as u8;
-    query[IFP + 1] = sys::AF_LINK as u8;
-    let mut sock = Socket::new(Domain::from(sys::PF_ROUTE), Type::from(sys::SOCK_RAW), None)?;
-    sock.set_nonblocking(true)?;
-    ensure!(sock.write(&query)? == SIZE, "short route query");
-    // An asynchronous notification or a delayed reply is inconclusive. The
-    // caller falls back to /sbin/route instead of waiting on a routing socket.
-    let mut reply = [0u8; 1024];
-    let n = sock.read(&mut reply)?;
-    matches_reply(&reply[..n], pid, seq, ip, iface, gateway)
+}
+impl RouteQueries {
+    pub(crate) fn confirms(
+        &mut self,
+        ip: Ipv4Addr,
+        iface: &str,
+        gateway: Ipv4Addr,
+    ) -> Result<bool> {
+        use socket2::{Domain, Socket, Type};
+        use std::{
+            io::{Read, Write},
+            sync::atomic::{AtomicI32, Ordering},
+        };
+        static SEQ: AtomicI32 = AtomicI32::new(1);
+        const AT: usize = offset_of!(Header, rtm_seq);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        self.query[AT..AT + 4].copy_from_slice(&seq.to_ne_bytes());
+        self.query[DST + 4..DST + 8].copy_from_slice(&ip.octets());
+        let mut sock = match self.socket.take() {
+            Some(sock) => sock,
+            None => {
+                let sock =
+                    Socket::new(Domain::from(sys::PF_ROUTE), Type::from(sys::SOCK_RAW), None)?;
+                sock.set_nonblocking(true)?;
+                std::fs::File::from(std::os::fd::OwnedFd::from(sock))
+            }
+        };
+        ensure!(sock.write(&self.query)? == SIZE, "short route query");
+        // An asynchronous notification or a delayed reply is inconclusive. The
+        // caller falls back to /sbin/route instead of waiting on a routing socket.
+        let n = sock.read(&mut self.reply)?;
+        let confirmed = matches_reply(&self.reply[..n], self.pid, seq, ip, iface, gateway)?;
+        // A notification can precede the reply. Drop that queue on any mismatch
+        // so the next query cannot consume this request's delayed response.
+        if confirmed {
+            self.socket = Some(sock);
+        }
+        Ok(confirmed)
+    }
 }
 
 fn matches_reply(
@@ -367,8 +404,7 @@ mod tests {
             _ => bail!("unknown index"),
         }
     }
-    #[test]
-    fn confirmation_requires_the_same_request_and_usable_path() {
+    fn wired_reply() -> Vec<u8> {
         let mut raw = fixture(
             false,
             7,
@@ -394,6 +430,46 @@ mod tests {
         ]);
         let len = raw.len() as u16;
         raw[..2].copy_from_slice(&len.to_ne_bytes());
+        raw
+    }
+    #[test]
+    fn route_socket_reuse_requires_a_new_reply_even_for_the_same_prefix() -> Result<()> {
+        use std::{
+            os::{fd::OwnedFd, unix::net::UnixDatagram},
+            time::Duration,
+        };
+        let (client, kernel) = UnixDatagram::pair()?;
+        let limit = Some(Duration::from_secs(2));
+        client.set_read_timeout(limit)?;
+        kernel.set_read_timeout(limit)?;
+        let mut queries = RouteQueries {
+            socket: Some(std::fs::File::from(OwnedFd::from(client))),
+            ..Default::default()
+        };
+        let ips = [Ipv4Addr::new(12, 1, 2, 3), Ipv4Addr::new(12, 1, 2, 4)];
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let mut request = [0; SIZE];
+            let mut reply = wired_reply();
+            ensure!(kernel.recv(&mut request)? == SIZE);
+            assert_eq!(request[DST + 4..DST + 8], ips[0].octets());
+            reply[16..24].copy_from_slice(&request[16..24]);
+            kernel.send(&reply)?;
+            ensure!(kernel.recv(&mut request)? == SIZE);
+            assert_eq!(request[DST + 4..DST + 8], ips[1].octets());
+            assert_ne!(request[20..24], reply[20..24]);
+            kernel.send(&reply)?;
+            Ok(())
+        });
+        let gateway = Ipv4Addr::new(198, 51, 100, 1);
+        assert!(queries.confirms(ips[0], "en1", gateway)?);
+        assert!(queries.socket.is_some());
+        assert!(!queries.confirms(ips[1], "en1", gateway)?);
+        assert!(queries.socket.is_none());
+        worker.join().unwrap()
+    }
+    #[test]
+    fn confirmation_requires_the_same_request_and_usable_path() {
+        let mut raw = wired_reply();
         let ok = |buf: &[u8]| {
             matches_reply(
                 buf,

@@ -307,7 +307,12 @@ impl Response {
 }
 
 trait Host {
-    fn confirms_wired(&self, _ip: Ipv4Addr, _r: &Routes) -> bool {
+    fn confirms_wired(
+        &self,
+        _queries: &mut crate::rejects::RouteQueries,
+        _ip: Ipv4Addr,
+        _r: &Routes,
+    ) -> bool {
         false
     }
     fn exec(&self, args: &[&str], seconds: u64) -> Result<Response>;
@@ -463,8 +468,15 @@ impl Mac {
     }
 }
 impl Host for Mac {
-    fn confirms_wired(&self, ip: Ipv4Addr, r: &Routes) -> bool {
-        crate::rejects::confirms(ip, &r.wired_interface, r.wired_gateway).unwrap_or(false)
+    fn confirms_wired(
+        &self,
+        queries: &mut crate::rejects::RouteQueries,
+        ip: Ipv4Addr,
+        r: &Routes,
+    ) -> bool {
+        queries
+            .confirms(ip, &r.wired_interface, r.wired_gateway)
+            .unwrap_or(false)
     }
     fn exec(&self, args: &[&str], seconds: u64) -> Result<Response> {
         self.pipe(args, seconds, &[])
