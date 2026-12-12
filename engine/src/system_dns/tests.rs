@@ -8,7 +8,10 @@ use hickory_proto::rr::rdata::{
 use std::{
     fs,
     net::{Ipv6Addr, SocketAddr},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{PermissionsExt, symlink},
+    },
     sync::Arc,
 };
 use tokio::{
@@ -671,6 +674,74 @@ async fn log_append_rechecks_size_after_observer_reclaim() -> Result<()> {
     Ok(())
 }
 
+// A concurrent fork may retain a close-on-exec descriptor until exec.
+// Fail immediately if this process still holds the original listener. Once
+// it is gone, require a successful exclusive bind within a short deadline.
+async fn rebind_udp(fd: i32, addr: SocketAddr) -> Result<std::net::UdpSocket> {
+    let mut local: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // The number can already have been reused. Do not borrow or close it.
+    if unsafe {
+        libc::getsockname(
+            fd,
+            (&mut local as *mut libc::sockaddr_storage).cast(),
+            &mut len,
+        )
+    } == 0
+    {
+        if local.ss_family as i32 == libc::AF_INET && len as usize >= size_of::<libc::sockaddr_in>()
+        {
+            let v4 =
+                unsafe { &*(&local as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            ensure!(
+                u16::from_be(v4.sin_port) != addr.port()
+                    || u32::from_be(v4.sin_addr.s_addr) != u32::from(LOCAL),
+                "server still owns its UDP descriptor"
+            );
+        }
+    } else {
+        let e = std::io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EBADF | libc::ENOTSOCK)) {
+            return Err(e.into());
+        }
+    }
+    timeout(Duration::from_millis(500), async {
+        loop {
+            match std::net::UdpSocket::bind(addr) {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                other => return other,
+            }
+        }
+    })
+    .await
+    .context("UDP port still in use after shutdown")?
+    .context("rebind DNS fixture")
+}
+
+#[tokio::test]
+async fn shutdown_check_distinguishes_a_live_server_from_a_transient_duplicate() -> Result<()> {
+    let listener = std::net::UdpSocket::bind((LOCAL, 0))?;
+    let addr = listener.local_addr()?;
+    let fd = listener.as_raw_fd();
+    let duplicate = listener.try_clone()?;
+    assert!(
+        rebind_udp(fd, addr)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("still owns")
+    );
+    drop(listener);
+    let (bound, ()) = tokio::join!(rebind_udp(fd, addr), async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        drop(duplicate);
+    });
+    assert_eq!(bound?.local_addr()?, addr);
+    Ok(())
+}
+
 #[tokio::test]
 async fn activated_listeners_serve_both_protocols_then_release_the_port() -> Result<()> {
     tokio::task::LocalSet::new()
@@ -682,6 +753,7 @@ async fn activated_listeners_serve_both_protocols_then_release_the_port() -> Res
             let addr = tcp.local_addr()?;
             r.policy.listen = vec![LOCAL];
             r.policy.port = addr.port();
+            let udp_fd = udp.as_raw_fd();
             let sockets = activation::listeners(&r.policy, vec![udp.into()], vec![tcp.into()])?;
             let (tx, rx) = tokio::sync::oneshot::channel();
             let service = tokio::task::spawn_local(server::serve(
@@ -721,8 +793,7 @@ async fn activated_listeners_serve_both_protocols_then_release_the_port() -> Res
                     .count(),
                 3
             );
-            let _rebind =
-                std::net::UdpSocket::bind(addr).context("UDP port still in use after shutdown")?;
+            let _rebind = rebind_udp(udp_fd, addr).await?;
             assert!(TcpStream::connect(addr).await.is_err());
             Ok(())
         })
