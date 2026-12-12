@@ -8,6 +8,7 @@ mod dns_policy;
 mod flights;
 mod http;
 mod logs;
+mod lru;
 mod names;
 mod net;
 mod nodes;

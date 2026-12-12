@@ -1,8 +1,13 @@
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::lru::Lru;
+use std::collections::BTreeSet;
 use std::time::Instant;
 
-pub(super) fn key(q: &Message) -> Option<String> {
+// A DNS name takes at most 255 bytes on the wire, including its root.
+// The suffix adds two four-digit fields and one digit of request flags.
+pub(super) const KEY_LIMIT: usize = 255 + 9;
+
+pub(super) fn key<'a>(q: &Message, bytes: &'a mut [u8; KEY_LIMIT]) -> Option<&'a str> {
     if !q.recursion_desired() || !q.signature().is_empty() || !q.additionals().is_empty() {
         return None;
     }
@@ -20,25 +25,32 @@ pub(super) fn key(q: &Message) -> Option<String> {
     }
     // Lengths distinguish a literal dot in a label from a label separator.
     // Binary labels are forwarded without caching.
-    let mut key = String::with_capacity(10 + query.name().len());
+    let mut len = 0;
     for label in query.name().iter() {
-        if !label.is_ascii() {
+        if label.len() > 63 || !label.is_ascii() {
             return None;
         }
-        key.push(label.len() as u8 as char);
-        key.push_str(std::str::from_utf8(label).ok()?);
+        let end = len + 1 + label.len();
+        let out = bytes.get_mut(len..end)?;
+        out[0] = label.len() as u8;
+        out[1..].copy_from_slice(label);
+        len = end;
     }
-    key.make_ascii_lowercase();
-    use std::fmt::Write;
-    write!(
-        key,
-        "\0{:04x}{:04x}{:x}",
-        u16::from(query.query_type()),
-        u16::from(query.query_class()),
-        flags
-    )
-    .ok()?;
-    Some(key)
+    bytes[..len].make_ascii_lowercase();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digits = |n: u16| [12, 8, 4, 0].map(|shift| HEX[usize::from((n >> shift) & 15)]);
+    let suffix = bytes.get_mut(len..len + 10)?;
+    suffix[0] = 0;
+    suffix[1..5].copy_from_slice(&digits(query.query_type().into()));
+    suffix[5..9].copy_from_slice(&digits(query.query_class().into()));
+    suffix[9] = HEX[usize::from(flags)];
+    std::str::from_utf8(&bytes[..len + 10]).ok()
+}
+
+pub(super) enum Lookup {
+    Bypass,
+    Hit(Answer),
+    Miss(String),
 }
 
 pub(super) const BUDGET: usize = 32 << 20;
@@ -46,30 +58,21 @@ struct Entry {
     value: Rc<Packet>,
     stored: Instant,
     expires: Instant,
-    last: u64,
     cost: usize,
 }
 
 #[derive(Default)]
 pub(super) struct Cache {
-    by_key: HashMap<Rc<str>, Entry>,
-    by_use: BTreeMap<u64, Rc<str>>,
+    entries: Lru<str, Entry>,
     by_expiry: BTreeSet<(Instant, Rc<str>)>,
     bytes: usize,
-    serial: u64,
 }
 
 impl Cache {
     fn remove(&mut self, k: &str) {
-        if let Some((key, entry)) = self.by_key.remove_entry(k) {
-            self.by_use.remove(&entry.last);
+        if let Some((key, entry)) = self.entries.remove(k) {
             self.by_expiry.remove(&(entry.expires, key));
             self.bytes -= entry.cost;
-        }
-        // Drop the hash table left by a burst, but keep small tables for
-        // clients that repeatedly request a few short-lived records.
-        if self.by_key.is_empty() && self.by_key.capacity() > 64 {
-            self.by_key = HashMap::new();
         }
     }
     pub fn next_expiry(&self) -> Option<Instant> {
@@ -87,16 +90,24 @@ impl Cache {
             self.remove(&k.clone());
         }
     }
+    // Only a miss needs to own the key across an upstream request.
+    pub fn lookup(&mut self, q: &Message, now: Instant) -> Lookup {
+        let mut scratch = [0; KEY_LIMIT];
+        let Some(key) = key(q, &mut scratch) else {
+            return Lookup::Bypass;
+        };
+        match self.get(key, now) {
+            Some(answer) => Lookup::Hit(answer),
+            None => Lookup::Miss(key.to_owned()),
+        }
+    }
+
     pub fn get(&mut self, key: &str, now: Instant) -> Option<Answer> {
-        let e = self.by_key.get_mut(key)?;
+        let e = self.entries.get_mut(key)?;
         if now >= e.expires {
             self.remove(key);
             return None;
         }
-        self.serial += 1;
-        let k = self.by_use.remove(&e.last)?;
-        e.last = self.serial;
-        self.by_use.insert(e.last, k);
         Some(Answer {
             packet: e.value.clone(),
             cached: true,
@@ -112,24 +123,21 @@ impl Cache {
             return;
         }
         self.remove(key);
-        while self.by_key.len() >= limit || self.bytes + cost > BUDGET {
-            let Some((_, k)) = self.by_use.first_key_value() else {
+        while self.entries.len() >= limit || self.bytes + cost > BUDGET {
+            let Some(k) = self.entries.oldest() else {
                 return;
             };
             self.remove(&k.clone());
         }
-        self.serial += 1;
         let expires = now + Duration::from_secs(ttl.into());
         let k: Rc<str> = key.into();
-        self.by_use.insert(self.serial, k.clone());
         self.by_expiry.insert((expires, k.clone()));
-        self.by_key.insert(
+        self.entries.insert_new(
             k,
             Entry {
                 value,
                 stored: now,
                 expires,
-                last: self.serial,
                 cost,
             },
         );
@@ -138,14 +146,14 @@ impl Cache {
 
     #[cfg(test)]
     pub fn capacity(&self) -> usize {
-        self.by_key.capacity()
+        self.entries.capacity()
     }
 
     #[cfg(test)]
     pub fn accounting(&self) -> (usize, usize, usize, usize) {
         (
-            self.by_key.len(),
-            self.by_use.len(),
+            self.entries.len(),
+            self.entries.indexed(),
             self.by_expiry.len(),
             self.bytes,
         )

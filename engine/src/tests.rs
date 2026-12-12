@@ -171,6 +171,41 @@ async fn local_proxy(
 }
 
 #[tokio::test]
+async fn a_full_listener_preserves_existing_clients_and_reuses_the_slot() -> Result<()> {
+    LocalSet::new()
+        .run_until(timeout(Duration::from_secs(4), async {
+            let root = tempfile::tempdir()?;
+            let (c, rules, log) = fixture(root.path())?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let engine = Rc::new(Engine::new(c, rules, log)?);
+            let service = spawn_local(engine.accept(listener, 1));
+            let greet = async || -> Result<TcpStream> {
+                let mut stream = TcpStream::connect(addr).await?;
+                stream.write_all(&[5, 1, 0]).await?;
+                assert_eq!(stream.read_u16().await?, 0x0500);
+                Ok(stream)
+            };
+            let mut first = greet().await?;
+            let mut extra = Vec::new();
+            for _ in 0..17 {
+                extra.push(TcpStream::connect(addr).await?);
+            }
+            for mut stream in extra {
+                assert_eq!(stream.read(&mut [0]).await?, 0);
+            }
+            // BIND is rejected during negotiation, before DNS or a remote dial.
+            first.write_all(&[5, 2, 0, 1]).await?;
+            assert_eq!(first.read_u16().await?, 0x0507);
+            drop(greet().await?);
+            service.abort();
+            assert!(service.await.unwrap_err().is_cancelled());
+            Ok(())
+        }))
+        .await?
+}
+
+#[tokio::test]
 async fn connect_and_socks_preserve_early_payload_and_half_close() -> Result<()> {
     LocalSet::new()
         .run_until(timeout(Duration::from_secs(5), async {

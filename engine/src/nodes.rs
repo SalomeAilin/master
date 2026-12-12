@@ -1,8 +1,8 @@
-use crate::{logs::Metrics, net::Interface};
+use crate::{logs::Metrics, lru::Lru, net::Interface};
 use anyhow::{Result, anyhow};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     net::{Ipv4Addr, SocketAddrV4},
     rc::Rc,
     time::{Duration, Instant},
@@ -22,7 +22,6 @@ struct Sample {
     failures: u8,
 }
 type Ticket = Rc<RefCell<Sample>>;
-type Key = Rc<[u8]>;
 type Ranking = smallvec::SmallVec<[Candidate; 2]>;
 
 impl Sample {
@@ -56,7 +55,6 @@ impl Sample {
 
 struct History {
     used: Instant,
-    stamp: u64,
     requests: u64,
     preferred: Option<Ipv4Addr>,
     samples: Vec<(Ipv4Addr, Ticket)>,
@@ -74,17 +72,30 @@ impl History {
     fn reconcile(&mut self, ips: &[Ipv4Addr], now: Instant) {
         let cutoff = now.checked_sub(TTL);
         let fresh = |s: &Ticket| s.borrow().measured.is_none_or(|t| Some(t) > cutoff);
-        if self.samples.len() == ips.len()
-            && self
-                .samples
-                .iter()
-                .zip(ips)
-                .all(|((ip, ticket), new)| ip == new && fresh(ticket))
-        {
-            return;
+        if self.samples.len() == ips.len() {
+            let matches = |entries: &[(Ipv4Addr, Ticket)], addresses: &[Ipv4Addr]| {
+                entries
+                    .iter()
+                    .zip(addresses)
+                    .all(|((ip, ticket), new)| ip == new && fresh(ticket))
+            };
+            if matches(&self.samples, ips) {
+                return;
+            }
+            // Round-robin DNS can change the first address on every reply.
+            // Check both segments, including expiry, before moving any ticket.
+            if let Some(first) = ips.first()
+                && let Some(offset) = self.samples.iter().position(|(ip, _)| ip == first)
+                && offset != 0
+                && matches(&self.samples[offset..], &ips[..ips.len() - offset])
+                && matches(&self.samples[..offset], &ips[ips.len() - offset..])
+            {
+                self.samples.rotate_left(offset);
+                return;
+            }
         }
-        // DNS changes are infrequent. Only carry over tickets for addresses
-        // still present, even when a removed address quickly returns.
+        // Only carry over tickets for addresses still present, even when a
+        // removed address quickly returns.
         let mut by_ip: HashMap<_, _> = self.samples.drain(..).filter(|(_, t)| fresh(t)).collect();
         self.samples.reserve(ips.len());
         for &ip in ips {
@@ -169,9 +180,7 @@ impl History {
 #[derive(Default)]
 pub struct Nodes {
     link: Option<Rc<Interface>>,
-    hosts: HashMap<Key, History>,
-    lru: BTreeMap<u64, Key>,
-    clock: u64,
+    hosts: Lru<[u8], History>,
 }
 
 impl Nodes {
@@ -192,9 +201,7 @@ impl Nodes {
         key[2..].copy_from_slice(host.as_bytes());
         let key: &[u8] = key;
         if !(2..=64).contains(&ips.len()) {
-            if let Some(old) = self.hosts.remove(key) {
-                self.lru.remove(&old.stamp);
-            }
+            self.hosts.remove(key);
             return ("dns_order", Ranking::new());
         }
         if let Some(history) = self.hosts.get_mut(key) {
@@ -203,34 +210,22 @@ impl Nodes {
                 history.preferred = None;
                 history.samples.clear();
             }
-            // Consecutive hits are already the newest entry. For any other
-            // hit, move the existing key to the end without copying its bytes.
-            if history.stamp != self.clock {
-                let entry = self
-                    .lru
-                    .remove(&history.stamp)
-                    .expect("indexed node history");
-                self.clock += 1;
-                history.stamp = self.clock;
-                self.lru.insert(self.clock, entry);
-            }
             return history.order(ips, now);
         }
-        if self.lru.len() >= 1024
-            && let Some((_, old)) = self.lru.pop_first()
+        if self.hosts.len() >= 1024
+            && let Some(old) = self.hosts.oldest().cloned()
         {
             self.hosts.remove(&old);
         }
-        self.clock += 1;
-        let key = Key::from(key);
-        self.lru.insert(self.clock, key.clone());
-        let history = self.hosts.entry(key).or_insert_with(|| History {
-            used: now,
-            stamp: self.clock,
-            requests: 0,
-            preferred: None,
-            samples: Vec::new(),
-        });
+        let history = self.hosts.insert_new(
+            Rc::from(key),
+            History {
+                used: now,
+                requests: 0,
+                preferred: None,
+                samples: Vec::new(),
+            },
+        );
         history.order(ips, now)
     }
 }
@@ -360,7 +355,29 @@ mod tests {
         assert!(!Rc::ptr_eq(&tickets[1], &after[1].sample));
         assert_eq!(nodes.select("host", 443, &ips, at + TTL).0, "dns_order");
         assert!(nodes.select("host", 443, &[b], at + TTL).1.is_empty());
-        assert!(nodes.hosts.is_empty());
+        assert_eq!(nodes.hosts.len(), 0);
+    }
+
+    #[test]
+    fn rotated_answers_keep_only_live_tickets_for_the_same_address() {
+        let mut nodes = Nodes::default();
+        let start = Instant::now();
+        let [a, b, c, d] = [1, 2, 3, 4].map(|n| Ipv4Addr::new(1, 1, 1, n));
+        let name = "round-robin.test";
+        let (_, old) = nodes.select(name, 443, &[a, b, c], start);
+        let (_, shifted) = nodes.select(name, 443, &[c, a, b], start + TTL / 2);
+        for (i, j) in [(0, 2), (1, 0), (2, 1)] {
+            assert!(Rc::ptr_eq(&shifted[i].sample, &old[j].sample));
+        }
+        old[0].sample.borrow_mut().observe(start, start, false);
+        let (_, expired) = nodes.select(name, 443, &[b, c, a], start + TTL);
+        assert!(!Rc::ptr_eq(&expired[2].sample, &old[0].sample));
+        assert!(Rc::ptr_eq(&expired[0].sample, &old[1].sample));
+        nodes.select(name, 443, &[c, d, b], start + TTL);
+        let (_, returned) = nodes.select(name, 443, &[a, b, c], start + TTL);
+        assert!(!Rc::ptr_eq(&returned[0].sample, &expired[2].sample));
+        assert!(Rc::ptr_eq(&returned[1].sample, &old[1].sample));
+        assert!(Rc::ptr_eq(&returned[2].sample, &old[2].sample));
     }
 
     #[test]
@@ -459,9 +476,9 @@ mod tests {
         assert!(!Rc::ptr_eq(&other_port[0].sample, &replaced[0].sample));
         other_port[0].sample.borrow_mut().observe(now, now, true);
         assert!(replaced[0].sample.borrow().rtt.is_none());
-        assert_eq!((nodes.hosts.len(), nodes.lru.len()), (1024, 1024));
+        assert_eq!((nodes.hosts.len(), nodes.hosts.indexed()), (1024, 1024));
         nodes.select(&host, 443, &ips[..1], now);
-        assert_eq!((nodes.hosts.len(), nodes.lru.len()), (1023, 1023));
+        assert_eq!((nodes.hosts.len(), nodes.hosts.indexed()), (1023, 1023));
     }
 
     #[test]
@@ -477,7 +494,7 @@ mod tests {
         assert_eq!(why, "dns_order");
         old[0].sample.borrow_mut().observe(now, now + TTL, true);
         assert!(new[0].sample.borrow().rtt.is_none());
-        assert_eq!(nodes.lru.len(), 1);
+        assert_eq!(nodes.hosts.indexed(), 1);
         let larger = [ips[1], ips[0], Ipv4Addr::new(8, 8, 8, 8)];
         let (_, expanded) = nodes.select("late", 443, &larger, now + TTL);
         assert!(expanded.spilled());
@@ -528,6 +545,66 @@ fn select_batch() {
         println!(
             "nodes={count} ns={:.2}",
             started.elapsed().as_nanos() as f64 / 50_000.
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit rotating-host selector benchmark"]
+fn rotating_hosts() {
+    use std::hint::black_box;
+    let now = Instant::now();
+    let ips = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
+    for count in [1, 128, 1024] {
+        let mut nodes = Nodes::default();
+        let hosts: Vec<_> = (0..count)
+            .map(|i| format!("edge-{i}.example.test"))
+            .collect();
+        for name in &hosts {
+            let (_, ranking) = nodes.select(name, 443, &ips, now);
+            for candidate in ranking {
+                candidate
+                    .sample
+                    .borrow_mut()
+                    .observe(now, now + Duration::from_millis(5), true);
+            }
+        }
+        let start = Instant::now();
+        for name in hosts.iter().cycle().take(65536) {
+            black_box(nodes.select(black_box(name), 443, black_box(&ips), now));
+        }
+        println!(
+            "selector_hosts={count} ns={:.2}",
+            start.elapsed().as_nanos() as f64 / 65536.0
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit DNS rotation and node selection benchmark"]
+fn rotating_answers() {
+    use std::hint::black_box;
+    let now = Instant::now();
+    for count in [2u8, 8, 64] {
+        let mut ips: Vec<_> = (1..=count).map(|i| Ipv4Addr::new(1, 1, 1, i)).collect();
+        let mut nodes = Nodes::default();
+        let (_, initial) = nodes.select("round-robin.example.test", 443, &ips, now);
+        for candidate in initial {
+            candidate
+                .sample
+                .borrow_mut()
+                .observe(now, now + Duration::from_millis(5), true);
+        }
+        let start = Instant::now();
+        for _ in 0..16_384 {
+            ips.rotate_left(1);
+            black_box(nodes.select("round-robin.example.test", 443, black_box(&ips), now));
+        }
+        println!(
+            "rotating_ips={count} ns={:.2}",
+            start.elapsed().as_nanos() as f64 / 16384.0
         );
     }
 }

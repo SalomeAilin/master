@@ -46,6 +46,7 @@ jobs:
           cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact batch::connections --nocapture
           cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact control::observer::journal_batch --nocapture
           cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact nodes::select_batch --nocapture
+          cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture dns_policy::worker::tests::cached_lookups nodes::rotating_hosts nodes::rotating_answers
           "$CARGO_TARGET_DIR/release/network-domain-engine" check-dns -c ../config/dnsmasq-network-split.conf
       - name: Validate the health lock and generated service definitions in launchd
         run: |

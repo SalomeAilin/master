@@ -339,26 +339,57 @@ fn wire_cache_preserves_client_id_ttls_case_and_sections() -> Result<()> {
     Ok(())
 }
 
+fn cache_key(q: &Message) -> Option<String> {
+    cache::key(q, &mut [0; cache::KEY_LIMIT]).map(str::to_owned)
+}
+
+#[test]
+fn key_encoding_matches_the_wire_limits_and_original_flags() -> Result<()> {
+    let label = "X".repeat(63);
+    let longest = format!("{label}.{label}.{label}.{}.", "Y".repeat(61));
+    let mut q = query(&longest);
+    let mut scratch = [0; cache::KEY_LIMIT];
+    let key = cache::key(&q, &mut scratch).unwrap();
+    assert_eq!(key.len(), cache::KEY_LIMIT);
+    assert!(key.ends_with("\x00000100010"));
+    q.queries_mut()[0]
+        .set_query_type(RecordType::Unknown(0xabcd))
+        .set_query_class(DNSClass::Unknown(0x1ef2));
+    q.set_checking_disabled(true)
+        .set_authentic_data(true)
+        .set_edns(Edns::new());
+    q.extensions_mut().as_mut().unwrap().set_dnssec_ok(true);
+    assert!(
+        cache::key(&q, &mut scratch)
+            .unwrap()
+            .ends_with("\x00abcd1ef2f")
+    );
+    assert_eq!(cache::key(&query("."), &mut scratch), Some("\x00000100010"));
+    q.queries_mut()[0].set_name(Name::from_labels([b"\xc3\xa9".as_slice()])?);
+    assert!(cache::key(&q, &mut scratch).is_none());
+    Ok(())
+}
+
 #[test]
 fn cache_key_isolation_eviction_and_idle_expiry() -> Result<()> {
     let mut q = query("A.test.");
-    let base = cache::key(&q);
-    assert_eq!(base, cache::key(&query("a.Test.")));
+    let base = cache_key(&q);
+    assert_eq!(base, cache_key(&query("a.Test.")));
     q.set_checking_disabled(true);
-    assert_ne!(base, cache::key(&q));
+    assert_ne!(base, cache_key(&q));
     q.set_checking_disabled(false).set_authentic_data(true);
-    assert_ne!(base, cache::key(&q));
+    assert_ne!(base, cache_key(&q));
     q.set_authentic_data(false).set_edns(Edns::new());
-    let edns = cache::key(&q);
+    let edns = cache_key(&q);
     assert_ne!(base, edns);
     q.extensions_mut().as_mut().unwrap().set_dnssec_ok(true);
-    assert_ne!(cache::key(&q), edns);
+    assert_ne!(cache_key(&q), edns);
     q.extensions_mut()
         .as_mut()
         .unwrap()
         .options_mut()
         .insert(EdnsOption::Unknown(10, vec![5; 8]));
-    assert!(cache::key(&q).is_none());
+    assert!(cache_key(&q).is_none());
     let mut m = answer(&q, PUBLIC);
     m.set_edns(q.extensions().clone().unwrap());
     assert_eq!(Packet::new(&m)?.ttl, 0);
@@ -898,6 +929,36 @@ fn cached_packets() -> Result<()> {
             median[1],
             median[0] / median[1],
             packet.bytes()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "explicit in-memory DNS cache benchmark"]
+fn cached_lookups() -> Result<()> {
+    use std::hint::black_box;
+    let policy = Policy::parse(FIXTURE)?;
+    let now = Instant::now();
+    let mut cache = cache::Cache::default();
+    for count in [1, 128, 4096] {
+        let requests: Vec<_> = (0..count)
+            .map(|i| query(&format!("edge-{i}.example.test.")))
+            .collect();
+        for q in &requests {
+            let packet = Rc::new(Packet::new(&answer(q, PUBLIC))?);
+            cache.insert(&cache_key(q).unwrap(), packet, &policy, now);
+        }
+        let start = Instant::now();
+        for q in requests.iter().cycle().take(65536) {
+            let cache::Lookup::Hit(answer) = cache.lookup(black_box(q), now) else {
+                panic!("missing live answer");
+            };
+            black_box(answer);
+        }
+        println!(
+            "dns_hosts={count} ns={:.2}",
+            start.elapsed().as_nanos() as f64 / 65536.0
         );
     }
     Ok(())

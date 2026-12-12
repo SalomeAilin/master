@@ -2,9 +2,36 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-12，Rust 0.5.9。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-12，Rust 0.5.10。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.10 优化了 DNS 缓存和节点选择。** 两处都用哈希表定位记录，用数组下标维护最近使用顺序。命中时只更新相邻位置，连续查询同一项时可直接比较键。系统 DNS 在栈上拼出查询键，未命中时才为上游请求分配字符串。缓存仍按原来的时间、条数和字节数限制回收，过期记录不会被当作命中。
+
+遇到循环换序的 DNS 答案，代理先核对完整的地址序列和样本有效期，再原地调整顺序。地址增减、样本过期或其他重排仍逐个核对。两条线路各自保留历史，网卡变化时清空对应样本。接收连接时，连续接收 8 个套接字后就主动让出执行机会。超出连接上限而被拒绝的套接字也计入这 8 个，等待下一次接入时重新计数。
+
+在临时目录为 0.5.9 补入相同的基准测试。两版均以 release 模式构建，在同一台 Mac 上交替测试，各测 8 组。下表列出每次操作的耗时中位数。DNS 缓存测试包含查询键生成和查询，不含实际网络请求。前两项测试每组各执行 65,536 次。IP 换序测试每组执行 16,384 次，每次将同一组地址左移一位后重新选节点。DNS 答案若新增或移除地址，不能套用换序测试的倍数。
+
+| 测试 | 0.5.9 | 0.5.10 | 原耗时 / 新耗时 |
+|---|---:|---:|---:|
+| 轮换 4,096 个域名查询 DNS 缓存 | 174.11 ns | 61.33 ns | 2.84 倍 |
+| 轮换 1,024 个域名选节点 | 81.98 ns | 54.64 ns | 1.50 倍 |
+| 2 个 IP 循环换序 | 107.10 ns | 30.38 ns | 3.53 倍 |
+| 8 个 IP 循环换序 | 396.40 ns | 82.98 ns | 4.78 倍 |
+| 64 个 IP 循环换序 | 2,512.97 ns | 326.93 ns | 7.69 倍 |
+
+同一台 Mac 上用 0.5.9 的测试客户端、相同的分流规则、固定 DNS 答案和本机回传服务交替测两版代理。每版每档测 3 组，组间至少间隔 34 秒。每组 4 批，每批 512 条新连接，HTTP CONNECT 和 SOCKS5 各半。共核对 24,576 条连接的选路、双向数据和日志顺序。
+
+| 版本 | 并发 | 三组的每批平均耗时（ms） | 连接数 / 秒 | 每批 CPU 时间（ms） | P95（ms） |
+|---|---:|---|---:|---:|---:|
+| 0.5.9 | 8 | 37.533、37.802、35.936 | 13,641 | 32.48 | 1.241 |
+| 0.5.10 | 8 | 33.241、42.796、36.523 | 14,019 | 32.71 | 1.198 |
+| 0.5.9 | 64 | 35.963、32.117、34.481 | 14,849 | 31.66 | 9.325 |
+| 0.5.10 | 64 | 32.819、37.553、33.661 | 15,211 | 31.06 | 8.791 |
+
+吞吐按三组每批耗时的中位数换算。单连接 P95 和每批 CPU 时间各取三组中位数，CPU 时间包括代理子进程的启动和退出。8 路和 64 路吞吐分别提高 2.8% 和 2.4%，8 路 CPU 时间增加 0.7%。各组耗时有波动，按各档测试顺序配对比较，8 路有两次、64 路有一次比旧版慢。回环测试不经过系统 DNS 缓存，也不轮换 IP，无法据此推算访问外部网站的提速比例。
+
+两版各保持 128 条回环隧道，收发合计 8 MiB 后空闲 60 秒。0.5.9 和 0.5.10 的代理常驻内存首秒为 12.55 和 12.38 MiB，末秒为 6.36 和 6.30 MiB。两版分别在第 32 秒和第 31 秒出现明显下降，刚好跨过采样中点。60 秒中位数虽为 12.55 和 9.49 MiB，但对下降时点很敏感。这一轮不足以说明长期内存占用有明显改善。
 
 **0.5.9 合并写入同一轮处理的连接日志。** 单线程代理每次处理完已经就绪的任务，就把这期间的接入、选路和建连事件一起写入私有日志。缓冲达到 8 KiB 时提前写入，文件轮转仍以单条记录为界。拒绝连接、服务启动和错误等事件会立即连同前面的记录一起写入。遇到部分写入时，从第一个未写入的字节继续。没有新增后台线程或定时器。
 
@@ -293,6 +320,7 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
   cargo test --offline --locked --release
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact dns_policy::worker::tests::cached_packets --nocapture
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact nodes::select_batch --nocapture
+  cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture dns_policy::worker::tests::cached_lookups nodes::rotating_hosts nodes::rotating_answers
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact batch::connections --nocapture
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact control::observer::journal_batch --nocapture
   "$CARGO_TARGET_DIR/release/network-domain-engine" check-dns -c ../config/dnsmasq-network-split.conf

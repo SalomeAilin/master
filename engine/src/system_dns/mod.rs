@@ -334,12 +334,14 @@ impl Resolver {
         if !q.recursion_desired() {
             return Answer::local(&reply(q, Refused));
         }
-        let Some(key) = cache::key(q) else {
-            return Ok(Answer::fresh(timeout(FORWARD, self.forward(q)).await??));
+        let lookup = self.cache.borrow_mut().lookup(q, Instant::now());
+        let key = match lookup {
+            cache::Lookup::Hit(answer) => return Ok(answer),
+            cache::Lookup::Bypass => {
+                return Ok(Answer::fresh(timeout(FORWARD, self.forward(q)).await??));
+            }
+            cache::Lookup::Miss(key) => key,
         };
-        if let Some(answer) = self.cache.borrow_mut().get(&key, Instant::now()) {
-            return Ok(answer);
-        }
         let value = self
             .flights
             .lookup(&key, async {

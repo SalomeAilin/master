@@ -249,9 +249,24 @@ impl Engine {
             listener: listener.local_addr()?,
         });
         let mut failures = 0;
-        let mut burst = 0;
+        const ACCEPT_BURST: usize = 8;
+        let mut remaining = ACCEPT_BURST;
         loop {
-            let (client, from) = match listener.accept().await {
+            if remaining == 0 {
+                tokio::task::yield_now().await;
+                remaining = ACCEPT_BURST;
+            }
+            // Only a continuously ready listener needs a forced yield. A
+            // pending accept already lets established connections run.
+            let accepted = std::future::poll_fn(|cx| {
+                let next = listener.poll_accept(cx);
+                if next.is_pending() {
+                    remaining = ACCEPT_BURST;
+                }
+                next
+            })
+            .await;
+            let (client, from) = match accepted {
                 Ok(pair) => pair,
                 Err(error) => {
                     let Some((errno, delay)) = accept_backoff(error.raw_os_error(), failures)
@@ -262,11 +277,14 @@ impl Engine {
                         self.log.emit(Event::AcceptRetry { errno });
                     }
                     failures += 1;
+                    remaining = ACCEPT_BURST;
                     sleep(delay).await;
                     continue;
                 }
             };
             failures = 0;
+            // Rejected sockets also consume time at the connection limit.
+            remaining -= 1;
             let Ok(token) = capacity.clone().try_acquire_owned() else {
                 continue;
             };
@@ -290,17 +308,6 @@ impl Engine {
                     }
                 }
             });
-            // Give established streams a turn when the accept queue stays full.
-            // An idle listener incurs no extra timer or wakeup.
-            if limit - capacity.available_permits() < 8 {
-                burst = 0;
-            } else {
-                burst += 1;
-                if burst == 8 {
-                    burst = 0;
-                    tokio::task::yield_now().await;
-                }
-            }
         }
     }
 }
