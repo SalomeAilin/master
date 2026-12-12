@@ -9,6 +9,9 @@ use routes::{Route, cidr, prefix_arg};
 const REFRESH: &str = "/var/db/china-route.flock.refresh.json";
 const FEED: &str =
     "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.json";
+const REFERENCE: &str =
+    "https://raw.githubusercontent.com/mayaxcn/china-ip-list/master/chnroute.txt";
+const CROSS_CHECK_INTERVAL: i64 = 86400;
 type Table = HashMap<Prefix, bool>;
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +24,16 @@ struct Schedule {
     hash: String,
 }
 impl Schedule {
+    fn refresh_after(&mut self, tag: Option<String>, held: u64) -> i64 {
+        if held > 0 {
+            // A 304 from the primary says nothing about a newer reference.
+            self.etag.clear();
+            CROSS_CHECK_INTERVAL
+        } else {
+            self.etag = tag.unwrap_or_default();
+            3600
+        }
+    }
     fn postpone(&mut self, secs: i64) -> Result<()> {
         self.next = OffsetDateTime::from_unix_timestamp(now() + secs)?.format(&Rfc3339)?;
         save(REFRESH, self)
@@ -33,7 +46,7 @@ pub(super) fn due() -> bool {
     match optional(state::<Schedule>(REFRESH)) {
         Ok(None) => true,
         Ok(Some(s)) => OffsetDateTime::parse(&s.next, &Rfc3339)
-            .is_ok_and(|t| !(1..=7200).contains(&(t.unix_timestamp() - now()))),
+            .is_ok_and(|t| !(1..=CROSS_CHECK_INTERVAL).contains(&(t.unix_timestamp() - now()))),
         Err(e) => {
             log(GUARD_LOG, format!("invalid address refresh schedule {e}"));
             false
@@ -302,7 +315,10 @@ fn apply(
     Ok(())
 }
 fn encode(plan: &addresses::Plan) -> String {
-    let mut next = String::from("# network-domain-engine verified IPv4 list v1\n");
+    let mut next = String::from(crate::rules::VERIFIED);
+    if plan.held > 0 {
+        next.push_str(addresses::GUARDED);
+    }
     for &p in &plan.next {
         next.push_str(&cidr(p));
         next.push('\n');
@@ -331,27 +347,60 @@ pub(super) fn sync(mac: &Mac, r: &Routes) -> Result<()> {
             && cfg.cache_directory == Path::new("/var/db/network-domain-proxy/independent-cache"),
         "unexpected address source"
     );
-    let src = cfg
+    let mut src = cfg
         .rule_sources
-        .iter()
+        .into_iter()
         .find(|s| s.kind == crate::config::Kind::China && s.url == FEED)
         .context("unapproved address source")?;
     let resolver = crate::dns::Outbound::new(cfg.foreign)?;
     let etag = (!s.etag.is_empty()).then_some(s.etag.as_str());
-    let fetched =
-        mac.local(async { timeout(Duration::from_secs(20), resolver.fetch(src, etag)).await? })?;
+    let fetch = |source: &crate::config::Source, etag: Option<&str>, limit| {
+        mac.local(async {
+            timeout(
+                Duration::from_secs(20),
+                resolver.fetch_limited(source, etag, limit),
+            )
+            .await?
+        })
+    };
+    let fetched = fetch(&src, etag, 4 << 20)?;
     if let Some((data, tag)) = fetched {
         ensure!(
             !data.is_empty() && data.len() <= 4 << 20,
             "invalid feed size"
         );
-        let plan = addresses::plan(&base, &extra, &data)?;
+        let plan = addresses::plan(&base, &extra, &data, || {
+            // Back off even if the second download or validation fails.
+            s.etag.clear();
+            s.postpone(CROSS_CHECK_INTERVAL)?;
+            src.url = REFERENCE.into();
+            Ok(fetch(&src, None, addresses::REFERENCE_LIMIT)?
+                .context("missing address reference")?
+                .0)
+        })?;
+        let delay = s.refresh_after(tag, plan.held);
+        if plan.held > 0 && plan.changed == 0 {
+            log(
+                GUARD_LOG,
+                format!("domestic cross-check changed=0 held={}", plan.held),
+            );
+            return s.postpone(delay);
+        }
         let next = encode(&plan);
         if next.as_bytes() != base {
             apply(mac, r, &base, &extra, next.as_bytes(), &plan)?;
         }
-        s.etag = tag.unwrap_or_default();
+        if plan.held > 0 {
+            log(
+                GUARD_LOG,
+                format!(
+                    "domestic cross-check changed={} held={}",
+                    plan.changed, plan.held
+                ),
+            );
+        }
         s.hash = sha(next.as_bytes()) + &sha(&extra);
+        return s.postpone(delay);
     }
     s.postpone(3600)
 }
@@ -360,18 +409,89 @@ pub(super) fn sync(mac: &Mac, r: &Routes) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn small_remainder_cannot_slip_through_on_retry() -> Result<()> {
+        let mut rows: Vec<_> = addresses::HEALTH
+            .into_iter()
+            .map(|ip| format!("{ip}/32"))
+            .collect();
+        rows.push(format!("{}/32", addresses::GUARD));
+        rows.extend(
+            [
+                "101.0.0.0/26",
+                "101.0.0.64/28",
+                "101.0.0.80/29",
+                "101.0.0.88/30",
+                "101.0.0.92/31",
+            ]
+            .map(str::to_owned),
+        );
+        let base = rows.join("\n"); // Exactly 100 addresses including all probes.
+        let doc =
+            |entries: &[String]| json!({"version":2,"rules":[{"ip_cidr":entries}]}).to_string();
+        rows.push("102.0.0.0/31".to_string());
+        let other = rows.join("\n");
+        let direct = addresses::plan(base.as_bytes(), b"", doc(&rows).as_bytes(), || {
+            panic!("within limit")
+        })?;
+        assert_eq!((direct.changed, direct.held), (2, 0));
+        rows.push("102.0.0.2/32".to_string());
+        let primary = doc(&rows);
+        let run = |base: &str| {
+            addresses::plan(base.as_bytes(), b"", primary.as_bytes(), || {
+                Ok(other.clone().into())
+            })
+        };
+        let first = run(&base)?;
+        assert_eq!((first.changed, first.held), (2, 1));
+        let saved = encode(&first);
+        let repeat = run(&saved)?;
+        assert_eq!((repeat.changed, repeat.held), (0, 1));
+        assert!(repeat.add.is_empty() && repeat.retire.is_empty());
+        assert_eq!(encode(&repeat), saved);
+        let resolved = addresses::plan(saved.as_bytes(), b"", primary.as_bytes(), || {
+            Ok(rows.join("\n").into())
+        })?;
+        assert_eq!((resolved.changed, resolved.held), (1, 0));
+        assert!(!encode(&resolved).contains(addresses::GUARDED));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_updates_never_cache_a_primary_304() -> Result<()> {
+        let mut s: Schedule =
+            serde_json::from_str(r#"{"Next":"","ETag":"old","PolicyHash":"v1"}"#)?;
+        assert_eq!(s.refresh_after(Some("new".into()), 1), 86400);
+        assert!(s.etag.is_empty());
+        assert_eq!(s.refresh_after(Some("verified".into()), 0), 3600);
+        assert_eq!(s.etag, "verified");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "local address files and read-only kernel snapshot"]
     fn local_address_plan() -> Result<()> {
         let dir = std::env::var_os("NETWORK_TEST_ADDRESS_DIR").context("no address directory")?;
         let data = |file: &str| fs::read(Path::new(&dir).join(file));
         let old = data("china_ip_list.txt")?;
         let extra = data("domestic_extra_routes.txt")?;
-        let src = data("network-domain-rules-independent/china.json")?;
-        let plan = addresses::plan(&old, &extra, &src)?;
+        let src = match std::env::var_os("NETWORK_TEST_ADDRESS_SOURCE") {
+            Some(path) => fs::read(path)?,
+            None => data("network-domain-rules-independent/china.json")?,
+        };
+        let reference = || {
+            let path =
+                std::env::var_os("NETWORK_TEST_ADDRESS_REFERENCE").context("no reference")?;
+            Ok(fs::read(path)?.into())
+        };
+        let plan = addresses::plan(&old, &extra, &src, reference)?;
         let next = encode(&plan);
-        let second = addresses::plan(next.as_bytes(), &extra, &src)?;
+        let second = addresses::plan(next.as_bytes(), &extra, &src, reference)?;
         ensure!(
-            next == encode(&second) && second.add.is_empty() && second.retire.is_empty(),
+            next == encode(&second)
+                && second.changed == 0
+                && second.held == plan.held
+                && second.add.is_empty()
+                && second.retire.is_empty(),
             "unstable second pass"
         );
         if std::env::var("NETWORK_TEST_ADDRESS_TABLE").as_deref() == Ok("1") {
@@ -383,9 +503,11 @@ mod tests {
             overrides(&table, &old, next.as_bytes(), &extra, &plan.retire)?;
         }
         println!(
-            "add={} retire={} repeated_changes=0",
+            "add={} retire={} changed={} held={} repeated_changes=0",
             plan.add.len(),
-            plan.retire.len()
+            plan.retire.len(),
+            plan.changed,
+            plan.held
         );
         Ok(())
     }

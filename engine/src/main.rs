@@ -128,7 +128,7 @@ fn command() -> Result<()> {
     }
     if matches!(cmd.as_str(), "" | "--help" | "-h") {
         println!(
-            "network-domain-engine: version | service | worker | prepare-service | check-service | upgrade | maintenance | status | evidence | wired-app | inspect-blocks | check-dns -c POLICY [NAME ...] | check-addresses BASE EXTRA SOURCE | config [options] OUTPUT | check -c CONFIG | run -c CONFIG"
+            "network-domain-engine: version | service | worker | prepare-service | check-service | upgrade | maintenance | status | evidence | wired-app | inspect-blocks | check-dns -c POLICY [NAME ...] | check-addresses BASE EXTRA SOURCE [REFERENCE] | config [options] OUTPUT | check -c CONFIG | run -c CONFIG"
         );
         return Ok(());
     }

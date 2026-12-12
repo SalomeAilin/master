@@ -305,6 +305,58 @@ async fn refresh_rejects_bad_data_and_restart_uses_cache() -> Result<()> {
     worker.stop().await
 }
 
+// With an empty DNS cache the missing interface blocks DoH before the proxy
+// has an address to route. Match the rejection to this CONNECT request.
+async fn assert_doh_blocked(dir: &Path, addr: SocketAddr, host: &str) -> Result<()> {
+    let path = dir.join("service.log");
+    let offset = fs::metadata(&path)?.len() as usize;
+    request(addr, host).await?;
+    let log = fs::read_to_string(path)?;
+    let mut incoming = None;
+    let mut rejected = None;
+    for line in log.get(offset..).context("log rotated")?.lines() {
+        let v: Value = serde_json::from_str(line)?;
+        match v["event"].as_str() {
+            Some("incoming") => {
+                ensure!(incoming.is_none(), "multiple incoming connections");
+                incoming = Some(v["id"].as_u64().context("missing connection id")?);
+            }
+            Some("rejected") => {
+                ensure!(
+                    v["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("no such network interface")),
+                    "unexpected reason for rejection"
+                );
+                rejected = v["id"].as_u64();
+            }
+            Some("route" | "connected") => {
+                anyhow::bail!("missing interface allowed an outbound attempt")
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        incoming.is_some() && incoming == rejected,
+        "missing interface rejection"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_interface_blocks_protected_dns_before_routing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let listener = setup(dir, "127.0.0.1:1".parse()?)?;
+    let path = dir.join("input.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    cfg["foreign"]["dns"] = json!({"address":"1.1.1.1","server_name":"cloudflare-dns.com"});
+    fs::write(path, serde_json::to_vec(&cfg)?)?;
+    let worker = Worker::start(dir, &listener, 1 << 20).await?;
+    assert_doh_blocked(dir, listener.local_addr()?, "protected.test").await?;
+    worker.stop().await
+}
+
 // Use a separate listener and cache even when explicitly testing the real links.
 #[tokio::test]
 #[ignore = "requires opt-in for real HTTPS HEAD requests on both interfaces"]
@@ -343,6 +395,10 @@ async fn live_binding_and_fail_closed() -> Result<()> {
         let worker = Worker::start(dir, &listener, 1 << 20).await?;
         drop(listener);
         for (host, line) in [("github.com", "foreign"), ("www.douyin.com", "domestic")] {
+            if closed && line == "foreign" {
+                assert_doh_blocked(dir, listen, host).await?;
+                continue;
+            }
             let iface = cfg[line]["interface"]
                 .as_str()
                 .context("missing interface")?;
@@ -386,19 +442,6 @@ async fn live_binding_and_fail_closed() -> Result<()> {
             let connected = rows
                 .iter()
                 .find(|v| v["event"] == "connected" && v["id"] == id);
-            if closed && line == "foreign" {
-                ensure!(
-                    !output.status.success()
-                        && connected.is_none()
-                        && rows.iter().any(|v| v["event"] == "rejected"
-                            && v["id"] == id
-                            && v["error"]
-                                .as_str()
-                                .is_some_and(|e| e.contains("no such network interface"))),
-                    "missing pin did not block the foreign connection"
-                );
-                continue;
-            }
             ensure!(
                 output.status.success()
                     && std::str::from_utf8(&output.stdout)?.parse::<u16>()? >= 100,

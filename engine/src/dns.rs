@@ -206,6 +206,15 @@ impl Outbound {
         source: &Source,
         etag: Option<&str>,
     ) -> Result<Option<(Bytes, Option<String>)>> {
+        self.fetch_limited(source, etag, LIMIT).await
+    }
+
+    pub(crate) async fn fetch_limited(
+        &self,
+        source: &Source,
+        etag: Option<&str>,
+        limit: usize,
+    ) -> Result<Option<(Bytes, Option<String>)>> {
         let uri = source.uri()?;
         let host = uri.host().context("missing server")?;
         let secure = uri.scheme_str() == Some("https");
@@ -266,7 +275,7 @@ impl Outbound {
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty() && s.len() <= 1024)
             .map(str::to_owned);
-        Ok(Some((body(resp, LIMIT).await?, next)))
+        Ok(Some((body(resp, limit).await?, next)))
     }
 }
 

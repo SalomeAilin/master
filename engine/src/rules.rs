@@ -15,7 +15,7 @@ use std::{
 };
 
 pub const LIMIT: usize = 16 << 20;
-const VERIFIED: &str = "# network-domain-engine verified IPv4 list v1\n";
+pub(crate) const VERIFIED: &str = "# network-domain-engine verified IPv4 list v1\n";
 
 pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let file = OpenOptions::new()

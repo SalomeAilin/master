@@ -7,6 +7,9 @@ use std::{
     path::Path,
 };
 
+pub(crate) const REFERENCE_LIMIT: usize = 512 << 10;
+pub(crate) const GUARDED: &str = "# require IPv4 cross-check v1\n";
+
 // A pair stores the inclusive endpoints of one canonical IPv4 prefix.
 pub(crate) type Prefix = (u32, u32);
 pub(crate) const GUARD: Ipv4Addr = Ipv4Addr::new(163, 181, 253, 200);
@@ -82,22 +85,33 @@ fn target(data: &[u8]) -> Result<Ranges> {
         (1..=3).contains(&doc.version),
         "invalid address rule version"
     );
+    validate(doc.rules.into_iter().flat_map(|v| v.ip_cidr), true)
+}
+
+fn reference(data: &[u8]) -> Result<Ranges> {
+    ensure!(data.len() <= REFERENCE_LIMIT, "oversized address reference");
+    validate(std::str::from_utf8(data)?.lines(), false)
+}
+
+fn validate(entries: impl Iterator<Item = impl AsRef<str>>, allow_v6: bool) -> Result<Ranges> {
     let mut ranges = Ranges::default();
-    for raw in doc.rules.into_iter().flat_map(|v| v.ip_cidr) {
+    for entry in entries {
+        let raw = entry.as_ref();
         let (addr, mask) = raw.split_once('/').context("missing address prefix")?;
         ensure!(mask.bytes().all(|x| x.is_ascii_digit()), "invalid prefix");
         let bits = mask.parse::<u32>()?;
         if addr.contains(':') {
             let ip = addr.parse::<Ipv6Addr>()?;
             ensure!(
-                bits <= 128
+                allow_v6
+                    && bits <= 128
                     && ip.to_ipv4_mapped().is_none()
                     && u128::from(ip) & u128::MAX.checked_shr(bits).unwrap_or(0) == 0,
                 "invalid IPv6 rule"
             );
             continue;
         }
-        let (ip, _) = network(&raw, true)?.context("IPv4 required")?;
+        let (ip, _) = network(raw, true)?.context("IPv4 required")?;
         ensure!(
             bits >= 8 && ranges.0.len() < 32768 && public_network(ip, bits),
             "unsafe IPv4 address set"
@@ -189,21 +203,96 @@ pub(crate) struct Plan {
     pub add: Vec<Prefix>,
     pub retire: Vec<Prefix>,
     pub changed: u64,
+    pub held: u64,
 }
-pub(crate) fn plan(base: &[u8], extra: &[u8], source: &[u8]) -> Result<Plan> {
+
+// Each merged range contributes just two events. Consume coincident boundaries
+// together, including the exclusive endpoint just beyond u32::MAX.
+fn sweep<const N: usize>(sets: [&Ranges; N], mut visit: impl FnMut(u64, u64, [bool; N])) {
+    let mut edges = sets.map(|r| {
+        r.0.iter()
+            .flat_map(|&(lo, hi)| [u64::from(lo), u64::from(hi) + 1])
+            .peekable()
+    });
+    let mut inside = [false; N];
+    let mut start = 0;
+    while let Some(end) = edges.iter_mut().filter_map(|it| it.peek().copied()).min() {
+        if start < end {
+            visit(start, end, inside);
+        }
+        for (it, bit) in edges.iter_mut().zip(&mut inside) {
+            if it.next_if_eq(&end).is_some() {
+                *bit = !*bit;
+            }
+        }
+        start = end;
+    }
+}
+
+fn difference(a: &Ranges, b: &Ranges) -> u64 {
+    let mut changed = 0;
+    sweep([a, b], |lo, end, [left, right]| {
+        if left != right {
+            changed += end - lo;
+        }
+    });
+    changed
+}
+
+fn reconcile(old: &Ranges, primary: &Ranges, other: &Ranges) -> Ranges {
+    let mut result = Ranges::default();
+    sweep([old, primary, other], |lo, end, [prior, a, b]| {
+        let keep = if a == b { a } else { prior };
+        if keep {
+            let hi = (end - 1) as u32;
+            if let Some(last) = result.0.last_mut()
+                && u64::from(last.1) + 1 == lo
+            {
+                last.1 = hi;
+            } else {
+                result.0.push((lo as u32, hi));
+            }
+        }
+    });
+    result
+}
+
+pub(crate) fn plan(
+    base: &[u8],
+    extra: &[u8],
+    source: &[u8],
+    confirm: impl FnOnce() -> Result<bytes::Bytes>,
+) -> Result<Plan> {
     let old = prefixes(base)?;
     let extra = prefixes(extra)?;
-    let target = target(source)?;
+    let primary = target(source)?;
     let mut current = Ranges(old.clone());
     current.merge();
     let before = count(&current);
-    current.0.extend_from_slice(&target.0);
-    current.merge();
-    let changed = 2 * count(&current) - before - count(&target);
-    ensure!(
-        before > 0 && changed * 100 <= 2 * before,
-        "address change exceeds two percent"
-    );
+    ensure!(before > 0, "empty current address policy");
+    let requested = difference(&current, &primary);
+    let within_limit = |n: u64| n * 100 <= 2 * before;
+    // A partial commit can leave less than 2% disputed. Require agreement
+    // again until the primary actually matches the verified coverage.
+    let guarded = base
+        .strip_prefix(crate::rules::VERIFIED.as_bytes())
+        .is_some_and(|body| body.starts_with(GUARDED.as_bytes()));
+    let (target, changed) = if !within_limit(requested) || (guarded && requested != 0) {
+        let other = reference(&confirm()?)?;
+        ensure!(
+            within_limit(difference(&current, &other)),
+            "reference change exceeds two percent"
+        );
+        let agreed = reconcile(&current, &primary, &other);
+        let changed = difference(&current, &agreed);
+        ensure!(
+            within_limit(changed) && changed <= requested,
+            "unsafe reconciled address change"
+        );
+        (agreed, changed)
+    } else {
+        (primary, requested)
+    };
     let next = retain(&old, &target);
     let add = diff(&next, &old, &extra);
     let retire = diff(&old, &next, &extra);
@@ -219,19 +308,30 @@ pub(crate) fn plan(base: &[u8], extra: &[u8], source: &[u8]) -> Result<Plan> {
         add,
         retire,
         changed,
+        held: requested - changed,
     })
 }
 
 pub fn check(files: &[String]) -> Result<()> {
-    ensure!(files.len() == 3, "check-addresses BASE EXTRA SOURCE");
+    ensure!(
+        (3..=4).contains(&files.len()),
+        "check-addresses BASE EXTRA SOURCE [REFERENCE]"
+    );
     let get = |i: usize| read(Path::new(&files[i]));
-    let p = plan(&get(0)?, &get(1)?, &get(2)?)?;
+    let p = plan(&get(0)?, &get(1)?, &get(2)?, || {
+        ensure!(
+            files.len() == 4,
+            "address change requires cross-check, supply REFERENCE"
+        );
+        Ok(get(3)?.into())
+    })?;
     println!(
-        "prefixes={} add={} retire={} changed_addresses={}",
+        "prefixes={} add={} retire={} changed_addresses={} held_addresses={}",
         p.next.len(),
         p.add.len(),
         p.retire.len(),
-        p.changed
+        p.changed,
+        p.held
     );
     Ok(())
 }
@@ -253,12 +353,108 @@ mod tests {
     }
 
     #[test]
+    fn agreement_preserves_every_disputed_span_even_at_ipv4_boundaries() {
+        let table = |mask: u8| {
+            let mut r = Ranges::default();
+            for (i, ip) in [0, 1, u32::MAX - 1, u32::MAX].into_iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    r.0.push((ip, ip));
+                }
+            }
+            r.merge();
+            r
+        };
+        for old in 0..16u8 {
+            for first in 0..16u8 {
+                assert_eq!(
+                    difference(&table(old), &table(first)),
+                    u64::from((old ^ first).count_ones())
+                );
+                for other in 0..16u8 {
+                    let wanted = (old & (first ^ other)) | (first & other);
+                    let got = reconcile(&table(old), &table(first), &table(other));
+                    assert_eq!(got.0, table(wanted).0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn neither_bad_source_can_substitute_for_the_other() -> Result<()> {
+        let (base, source) = fixture();
+        let large = source.replace("103.0.0.0/24", "103.0.0.0/16");
+        let bad = large.replace("223.5.5.5", "1.1.1.1");
+        assert!(
+            plan(base.as_bytes(), b"", bad.as_bytes(), || panic!(
+                "invalid primary"
+            ))
+            .is_err()
+        );
+        assert!(
+            plan(base.as_bytes(), b"", large.as_bytes(), || anyhow::bail!(
+                "offline"
+            ))
+            .is_err()
+        );
+        for entry in [
+            "10.0.0.0/8",
+            "8.8.8.8/32",
+            "2001:db8::/32",
+            "103.1.1.1/16",
+            "101.0.0.0/24",
+            "103.0.0.0/16",
+            "not a prefix",
+        ] {
+            let other = format!("{base}{entry}\n");
+            assert!(
+                plan(base.as_bytes(), b"", large.as_bytes(), || Ok(other.into())).is_err(),
+                "{entry}"
+            );
+        }
+        assert!(reference(b"103.0.0.0/24\n").is_err());
+        assert!(reference(&vec![0; REFERENCE_LIMIT + 1]).is_err());
+        let p = plan(base.as_bytes(), b"", large.as_bytes(), || {
+            Ok(base.clone().into())
+        })?;
+        assert_eq!((p.changed, p.held), (0, 65536 + 256));
+        assert!(p.add.is_empty() && p.retire.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn route_budget_still_applies_to_corroborated_changes() -> Result<()> {
+        let mut rows: Vec<_> = HEALTH.into_iter().map(|ip| format!("{ip}/32")).collect();
+        rows.extend([format!("{GUARD}/32"), "101.0.0.0/8".to_string()]);
+        let base = rows.join("\n");
+        rows.extend((0..2048).map(|i| format!("{}/32", Ipv4Addr::from(0x66000000u32 + i * 2))));
+        let mut other = rows.join("\n");
+        rows.extend(["102.1.0.0/32".to_string(), "103.0.0.0/13".to_string()]);
+        let source = json!({"version":2,"rules":[{"ip_cidr":rows}]}).to_string();
+        let check = |s: &str| {
+            plan(base.as_bytes(), b"", source.as_bytes(), || {
+                Ok(s.to_owned().into())
+            })
+        };
+        assert_eq!(check(&other)?.add.len(), 2048);
+        other.push_str("\n102.1.0.0/32");
+        assert!(
+            check(&other)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("excessive route changes")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pinned_extra_and_guard_are_not_retired() -> Result<()> {
         let (base, source) = fixture();
         let p = plan(
             base.as_bytes(),
             b"102.0.0.0/24\n102.0.0.5/32",
             source.as_bytes(),
+            || panic!("unexpected cross-check"),
         )?;
         assert_eq!(p.add, vec![prefix([103, 0, 0, 0], 24)]);
         assert!(p.retire.is_empty());
@@ -272,7 +468,10 @@ mod tests {
         let (base, source) = fixture();
         let bad = |data: &str| {
             assert!(
-                plan(base.as_bytes(), b"", data.as_bytes()).is_err(),
+                plan(base.as_bytes(), b"", data.as_bytes(), || anyhow::bail!(
+                    "no reference"
+                ))
+                .is_err(),
                 "{data}"
             )
         };
