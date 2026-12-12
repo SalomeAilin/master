@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,9 +20,11 @@ import (
 )
 
 type planKey struct{}
+type connectErrorKey struct{}
 type bufferedConn struct {
 	net.Conn
-	reader *bufio.Reader
+	reader       *bufio.Reader
+	connectError string
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
@@ -53,7 +56,14 @@ func (q *httpQueue) Addr() net.Addr { return q.address }
 func (e *engine) serve(ctx context.Context, listener net.Listener) error {
 	queue := &httpQueue{connections: make(chan net.Conn, e.config.MaxClients), done: make(chan struct{}), address: listener.Addr()}
 	server := &http.Server{Handler: http.HandlerFunc(e.http), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10,
-		BaseContext: func(net.Listener) context.Context { return ctx }}
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if b, ok := c.(*bufferedConn); ok && b.connectError != "" {
+				return context.WithValue(ctx, connectErrorKey{}, &b.connectError)
+			}
+			return ctx
+		},
+	}
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.Serve(queue) }()
 	stop := make(chan struct{})
@@ -110,6 +120,9 @@ func (e *engine) serve(ctx context.Context, listener net.Listener) error {
 				e.socks(ctx, wrapped)
 				return
 			}
+			if first[0] == 'C' && e.prefetchedTunnel(ctx, wrapped) {
+				return
+			}
 			select {
 			case queue.connections <- wrapped:
 			case <-ctx.Done():
@@ -119,9 +132,84 @@ func (e *engine) serve(ctx context.Context, listener net.Listener) error {
 	}
 }
 
-func (e *engine) http(w http.ResponseWriter, request *http.Request) {
+// The fast path only accepts an entire HTTP/1.1 CONNECT header already in
+// the first read. Require a plain Host field and ordinary header names, as
+// ReadRequest omits Host and HTTP Server validates it separately.
+var plainCONNECT = regexp.MustCompile(`^CONNECT [a-zA-Z0-9._-]+:[0-9]+ HTTP/1\.1\r\n(?i:host):[ \t]*[a-zA-Z0-9._-]+:[0-9]+\r\n(?:[a-zA-Z0-9-]+:[\t -~]*\r\n)*\r\n$`)
+
+func peekCONNECT(r *bufio.Reader) (string, int) {
+	data, _ := r.Peek(r.Buffered())
+	end := bytes.Index(data, []byte("\r\n\r\n"))
+	if end < 0 || end+4 == r.Size() || !plainCONNECT.Match(data[:end+4]) {
+		return "", 0
+	}
+	// Parse a bounded copy. Header normalization must not change the bytes
+	// passed to http.Server on fallback or consume pipelined tunnel data.
+	req, err := http.ReadRequest(bufio.NewReaderSize(bytes.NewReader(data[:end+4]), end+4))
+	if err != nil || req.Body != http.NoBody || req.Header["Expect"] != nil || req.Header["Content-Length"] != nil || len(req.TransferEncoding) != 0 {
+		return "", 0
+	}
+	return req.Host, end + 4
+}
+
+func (e *engine) incomingHTTP(from string) uint64 {
 	id := e.ids.Add(1)
-	e.log.write("incoming", id, &logEntry{From: request.RemoteAddr, Protocol: "http"})
+	e.log.write("incoming", id, &logEntry{From: from, Protocol: "http"})
+	return id
+}
+
+func (e *engine) prefetchedTunnel(ctx context.Context, client *bufferedConn) bool {
+	target, n := peekCONNECT(client.reader)
+	if n == 0 {
+		return false
+	}
+	id := e.incomingHTTP(client.RemoteAddr().String())
+	// Like http.Server, cancel a pending dial if the client goes away.
+	// Peek leaves both the header and the first tunnel byte available.
+	if client.reader.Buffered() == n {
+		// The initial deadline covers the header only. DNS and dialing use
+		// their own deadlines once the complete header has arrived.
+		client.SetReadDeadline(time.Time{})
+		pending, cancel := context.WithCancel(ctx)
+		var peek sync.WaitGroup
+		peek.Go(func() {
+			if pending.Err() == nil {
+				if _, err := client.reader.Peek(n + 1); err != nil {
+					cancel()
+				}
+			}
+		})
+		upstream, failure := e.openTunnel(pending, target, id)
+		cancel()
+		client.SetReadDeadline(time.Unix(1, 0))
+		peek.Wait()
+		return finishPrefetched(client, n, upstream, failure)
+	}
+	upstream, failure := e.openTunnel(ctx, target, id)
+	return finishPrefetched(client, n, upstream, failure)
+}
+
+func finishPrefetched(client *bufferedConn, n int, upstream net.Conn, failure string) bool {
+	if failure != "" {
+		// Leave the request untouched so http.Server sends the usual 502
+		// and can handle the next request on the same connection.
+		client.connectError = failure
+		return false
+	}
+	defer client.Close()
+	defer upstream.Close()
+	client.reader.Discard(n)
+	serveTunnel(client, client, upstream)
+	return true
+}
+
+func (e *engine) http(w http.ResponseWriter, request *http.Request) {
+	if failure, _ := request.Context().Value(connectErrorKey{}).(*string); failure != nil && *failure != "" {
+		http.Error(w, *failure, http.StatusBadGateway)
+		*failure = ""
+		return
+	}
+	id := e.incomingHTTP(request.RemoteAddr)
 	if request.Method == http.MethodConnect {
 		e.connectHTTP(w, request, id)
 		return
@@ -226,17 +314,24 @@ func stripHopHeaders(headers http.Header) {
 	}
 }
 
-func (e *engine) connectHTTP(w http.ResponseWriter, request *http.Request, id uint64) {
-	p, err := e.resolve(request.Context(), request.Host)
+func (e *engine) openTunnel(ctx context.Context, target string, id uint64) (net.Conn, string) {
+	p, err := e.resolve(ctx, target)
 	if err != nil {
 		e.failure(id, err)
-		http.Error(w, "destination unavailable", http.StatusBadGateway)
-		return
+		return nil, "destination unavailable"
 	}
-	upstream, err := e.connect(request.Context(), p, id)
+	upstream, err := e.connect(ctx, p, id)
 	if err != nil {
 		e.failure(id, err)
-		http.Error(w, "upstream unavailable", http.StatusBadGateway)
+		return nil, "upstream unavailable"
+	}
+	return upstream, ""
+}
+
+func (e *engine) connectHTTP(w http.ResponseWriter, request *http.Request, id uint64) {
+	upstream, failure := e.openTunnel(request.Context(), request.Host, id)
+	if failure != "" {
+		http.Error(w, failure, http.StatusBadGateway)
 		return
 	}
 	defer upstream.Close()
@@ -245,14 +340,16 @@ func (e *engine) connectHTTP(w http.ResponseWriter, request *http.Request, id ui
 		return
 	}
 	defer client.Close()
+	serveTunnel(client, buffer.Reader, upstream)
+}
+
+var tunnelEstablished = []byte("HTTP/1.1 200 Connection Established\r\n\r\n")
+
+func serveTunnel(client net.Conn, reader io.Reader, upstream net.Conn) {
 	client.SetDeadline(time.Time{})
-	if _, err = buffer.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
-		return
+	if n, err := client.Write(tunnelEstablished); err == nil && n == len(tunnelEstablished) {
+		relay(client, reader, upstream)
 	}
-	if err = buffer.Flush(); err != nil {
-		return
-	}
-	relay(client, buffer.Reader, upstream)
 }
 
 // A tunnel closes after relayIdle without bytes in either direction. After one
@@ -274,34 +371,17 @@ func relayWithLimits(client net.Conn, reader io.Reader, upstream io.ReadWriteClo
 	var closing sync.Once
 	closeBoth := func() { closing.Do(func() { client.Close(); upstream.Close() }) }
 	defer closeBoth()
-	ended := make(chan bool, 2)
-	pump := func(destination io.Writer, source io.Reader) {
-		err := moved.copyTo(destination, source)
-		if half, ok := destination.(interface{ CloseWrite() error }); ok && err == nil && half.CloseWrite() == nil {
-			ended <- true
-			return
-		}
-		closeBoth()
-		ended <- false
-	}
-	go pump(upstream, reader)
-	go pump(client, upstream)
-	timer := time.NewTimer(idle)
-	defer timer.Stop()
-	expired := timer.C
+	// Check the clock only on expiry or half-close. Active traffic updates
+	// one timestamp without resetting the timer on every write.
+	var mu sync.Mutex
+	var timer *time.Timer
 	halfClosed := time.Duration(-1)
-	for running := 2; running > 0; {
-		select {
-		case clean := <-ended:
-			running--
-			if running == 0 || !clean {
-				continue
-			}
-			halfClosed = moved.elapsed()
-		case <-expired:
-		}
-		if expired == nil {
-			continue
+	mu.Lock()
+	timer = time.AfterFunc(idle, func() {
+		mu.Lock()
+		if timer == nil {
+			mu.Unlock()
+			return
 		}
 		since, limit := time.Duration(moved.last.Load()), idle
 		if halfClosed >= since {
@@ -309,11 +389,40 @@ func relayWithLimits(client net.Conn, reader io.Reader, upstream io.ReadWriteClo
 		}
 		if wait := limit - (moved.elapsed() - since); wait > 0 {
 			timer.Reset(wait)
-			continue
+			mu.Unlock()
+			return
 		}
+		timer = nil
+		mu.Unlock()
 		closeBoth()
-		expired = nil
+	})
+	mu.Unlock()
+	pump := func(destination io.Writer, source io.Reader) {
+		err := moved.copyTo(destination, source)
+		half, ok := destination.(interface{ CloseWrite() error })
+		if err != nil || !ok || half.CloseWrite() != nil {
+			closeBoth()
+			return
+		}
+		mu.Lock()
+		if timer != nil && halfClosed < 0 {
+			halfClosed = moved.elapsed()
+			timer.Reset(linger)
+		}
+		mu.Unlock()
 	}
+	// The serving goroutine owns one direction and waits for its peer
+	// before any of the caller's connection state can be released.
+	var upload sync.WaitGroup
+	upload.Go(func() { pump(upstream, reader) })
+	pump(client, upstream)
+	upload.Wait()
+	mu.Lock()
+	if timer != nil {
+		timer.Stop()
+		timer = nil
+	}
+	mu.Unlock()
 }
 
 // activity records when bytes last moved, on the monotonic clock.
@@ -324,13 +433,16 @@ type activity struct {
 
 func (a *activity) elapsed() time.Duration { return time.Since(a.start) }
 
-var relayBuffers = sync.Pool{New: func() any { return new([4 << 10]byte) }}
+type relayBuffer [2 << 10]byte
 
-// Each direction starts small. Streams that fill the buffer switch to the
-// usual 32 KiB copy size, independently of traffic in the other direction.
+var relayBuffers = sync.Pool{New: func() any { return new(relayBuffer) }}
+
+// Keep quiet directions small. Two consecutive full reads account for
+// 4 KiB before a sustained transfer switches to the larger buffer.
 func (a *activity) copyTo(dst io.Writer, src io.Reader) error {
 	const streamBuffer = 32 << 10
-	small := relayBuffers.Get().(*[4 << 10]byte)
+	small := relayBuffers.Get().(*relayBuffer)
+	previousFull := false
 	buf := small[:]
 	release := func() {
 		if small != nil {
@@ -358,9 +470,13 @@ func (a *activity) copyTo(dst io.Writer, src io.Reader) error {
 		if readErr != nil {
 			return readErr
 		}
-		if n == len(buf) && n < streamBuffer {
-			release()
-			buf = make([]byte, streamBuffer)
+		if small != nil {
+			full := n == len(buf)
+			if full && previousFull {
+				release()
+				buf = make([]byte, streamBuffer)
+			}
+			previousFull = full
 		}
 	}
 }

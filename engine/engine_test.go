@@ -401,6 +401,31 @@ func TestStrictConfig(t *testing.T) {
 	}
 }
 
+func TestReadRulesHonorsFileLimits(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "test.json")
+	content := bytes.Repeat([]byte("a"), 1025)
+	if err := os.WriteFile(name, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := readRules(name); err != nil || !bytes.Equal(data, content) {
+		t.Fatal("rule bytes changed", err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(name, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRules(link); err == nil {
+		t.Fatal("read symlinked rules")
+	}
+	if err := os.Truncate(name, maxRuleBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRules(name); err == nil {
+		t.Fatal("read oversized rules")
+	}
+}
+
 func TestRulesAcrossGroupsKeepMembershipAndValidation(t *testing.T) {
 	document := []byte(`{"version":2,"rules":[{"domain":["EXACT.Test."]},{"domain_suffix":["123.test"],"domain_keyword":["needle"]}]}`)
 	m, err := parseRuleData(document, "domestic")
@@ -583,6 +608,105 @@ func TestHTTPRequestsTraceTheirAssignedSocket(t *testing.T) {
 	}
 	if incoming != 2 || routes != 2 || connected != 2 {
 		t.Fatal(text)
+	}
+}
+
+func TestCONNECTPrefetchBoundaries(t *testing.T) {
+	const line = "CONNECT edge.test:443 HTTP/1.1\r\nHost: edge.test:443\r\n"
+	check := func(data string, want int) {
+		t.Helper()
+		r := bufio.NewReaderSize(strings.NewReader(data), 256)
+		r.Peek(1)
+		host, n := peekCONNECT(r)
+		if n != want || n != 0 && host != "edge.test:443" {
+			t.Fatalf("peeked %q, %d bytes, want %d", host, n, want)
+		}
+		original, err := io.ReadAll(r)
+		if err != nil || string(original) != data {
+			t.Fatal("peek altered subsequent input", err)
+		}
+	}
+	header := line + "User-Agent: tunnel-test\r\nProxy-Connection: keep-alive\r\n\r\n"
+	check(header+"early data", len(header))
+	check(line, 0)
+	check(line+"Host: second.test:443\r\n\r\n", 0)
+	check(line+"Expect: 100-continue\r\n\r\n", 0)
+	check(line+"Transfer-Encoding: chunked\r\n\r\n", 0)
+	check(line+"Content-Length: 1\r\n\r\nx", 0)
+	check(line+"Invalid Field: value\r\n\r\n", 0)
+	check(line+"X-Test: "+strings.Repeat("a", 256)+"\r\n\r\n", 0)
+}
+
+func TestCONNECTFailureIsNotDialedTwiceOnKeepAlive(t *testing.T) {
+	e := fixtureEngine(t)
+	echo := echoServer(t)
+	mapTestDial(e, echo.Addr().String())
+	var dials atomic.Int32
+	dial := e.dial
+	e.dial = func(ctx context.Context, p plan) (net.Conn, dialMetrics, error) {
+		if dials.Add(1) == 1 {
+			return nil, dialMetrics{}, errors.New("first dial failed")
+		}
+		return dial(ctx, p)
+	}
+	c, err := net.DialTimeout("tcp4", proxyFixture(t, e), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(4 * time.Second))
+	r := bufio.NewReader(c)
+	request := func(want int) *http.Response {
+		t.Helper()
+		if _, err := io.WriteString(c, "CONNECT edge.test:443 HTTP/1.1\r\nHost: edge.test:443\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.ReadResponse(r, &http.Request{Method: http.MethodConnect})
+		if err != nil || res.StatusCode != want {
+			t.Fatal(want, res, err)
+		}
+		return res
+	}
+	first := request(502)
+	data, err := io.ReadAll(first.Body)
+	first.Body.Close()
+	if err != nil || string(data) != "upstream unavailable\n" || first.Close || dials.Load() != 1 {
+		t.Fatal(first.Close, string(data), dials.Load(), err)
+	}
+	request(200)
+	if dials.Load() != 2 || e.ids.Load() != 2 {
+		t.Fatal("replayed dial or extra event", dials.Load(), e.ids.Load())
+	}
+}
+
+func TestCONNECTDisconnectCancelsPendingDial(t *testing.T) {
+	e := fixtureEngine(t)
+	mapTestDial(e, "")
+	started, canceled := make(chan struct{}), make(chan struct{})
+	e.dial = func(ctx context.Context, _ plan) (net.Conn, dialMetrics, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return nil, dialMetrics{}, ctx.Err()
+	}
+	c, err := net.DialTimeout("tcp4", proxyFixture(t, e), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err = io.WriteString(c, "CONNECT edge.test:443 HTTP/1.1\r\nHost: edge.test:443\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not start dialing")
+	}
+	c.Close()
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dial continued after disconnect")
 	}
 }
 
@@ -913,7 +1037,7 @@ type testWriteFunc func([]byte) (int, error)
 
 func (f testWriteFunc) Write(p []byte) (int, error) { return f(p) }
 
-func TestRelayBufferGrowsOnlyAfterAFullRead(t *testing.T) {
+func TestRelayBufferGrowsOnlyAfterConsecutiveFullReads(t *testing.T) {
 	for _, terminal := range []error{io.EOF, io.ErrUnexpectedEOF} {
 		payload := bytes.Repeat([]byte("abcdef"), 1600)
 		var received bytes.Buffer
@@ -921,7 +1045,7 @@ func TestRelayBufferGrowsOnlyAfterAFullRead(t *testing.T) {
 		offset := 0
 		src := testReadFunc(func(p []byte) (int, error) {
 			sizes = append(sizes, len(p))
-			if len(sizes) == 1 {
+			if len(sizes) == 2 {
 				p = p[:23]
 			}
 			n := copy(p, payload[offset:])
@@ -937,7 +1061,7 @@ func TestRelayBufferGrowsOnlyAfterAFullRead(t *testing.T) {
 		if terminal == io.EOF {
 			wantErr = nil
 		}
-		if err != wantErr || !bytes.Equal(received.Bytes(), payload) || !slices.Equal(sizes, []int{4096, 4096, 32768}) {
+		if err != wantErr || !bytes.Equal(received.Bytes(), payload) || !slices.Equal(sizes, []int{2048, 2048, 2048, 2048, 32768}) {
 			t.Fatalf("terminal=%v: got %v, %d bytes, buffer sizes %v", terminal, err, received.Len(), sizes)
 		}
 	}

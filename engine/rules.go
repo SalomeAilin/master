@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,7 +32,10 @@ type matcher struct {
 }
 
 func compileRules(rules DomainRules) (*matcher, error) {
-	m := &matcher{exact: map[string]bool{}, suffix: map[string]bool{}}
+	m := &matcher{
+		exact: make(map[string]bool, len(rules.Domain)), suffix: make(map[string]bool, len(rules.Suffix)),
+		networks: make(policy.IPv4Ranges, 0, len(rules.CIDR)),
+	}
 	for _, item := range []struct {
 		values []string
 		target map[string]bool
@@ -207,10 +211,19 @@ func readRules(path string) ([]byte, error) {
 	}
 	defer f.Close()
 	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) {
+	if err != nil || !os.SameFile(info, opened) || opened.Size() > maxRuleBytes {
 		return nil, errors.New("rule file changed while opening")
 	}
-	return io.ReadAll(io.LimitReader(f, maxRuleBytes+1))
+	// Reserve room for ReadFrom's final EOF check without doubling a full buffer.
+	var data bytes.Buffer
+	data.Grow(int(opened.Size()) + bytes.MinRead)
+	if _, err = data.ReadFrom(io.LimitReader(f, maxRuleBytes+1)); err != nil {
+		return nil, err
+	}
+	if data.Len() > maxRuleBytes {
+		return nil, errors.New("oversized rule file")
+	}
+	return data.Bytes(), nil
 }
 
 func (r *ruleStore) domainSlots(host string) (*atomic.Pointer[domainMatch], *atomic.Pointer[domainMatch]) {
