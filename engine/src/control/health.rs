@@ -8,7 +8,57 @@ use tokio_native_tls::{TlsConnector, native_tls};
 use url::Url;
 const STATE: &str = "/var/db/network-split-domestic-health.state";
 const LOG: &str = "/var/log/network-split-domestic-health.log";
-pub(super) const LOCK: &str = "/var/run/network-split-domestic-health.flock";
+const LOCK: &str = "/var/run/network-split-domestic-health.flock";
+
+// macOS can inherit the daemon group from /var/run. Only this lock lives
+// there. The group must still have no access to it.
+fn lock_owner(uid: u32, gid: u32) -> bool {
+    const WHEEL: u32 = 0;
+    const DAEMON: u32 = 1;
+    uid == 0 && matches!(gid, WHEEL | DAEMON)
+}
+
+fn validate_lock(m: &fs::Metadata) -> Result<()> {
+    ensure!(
+        m.is_file() && m.nlink() == 1 && m.mode() & 0o7777 == 0o600 && lock_owner(m.uid(), m.gid()),
+        "expected a single regular domestic health lock owned by root:wheel or root:daemon with mode 0600"
+    );
+    Ok(())
+}
+
+fn open_lock(path: &Path, create: bool) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(PRIVATE)
+        .open(path)?;
+    validate_lock(&f.metadata()?)?;
+    Ok(f)
+}
+
+pub(super) fn writer_lock() -> Result<Option<File>> {
+    let f = open_lock(Path::new(LOCK), true).context("open domestic health lock")?;
+    try_record_lock(f)
+}
+
+pub(super) fn check_lock() -> Result<()> {
+    check_lock_at(Path::new(LOCK))
+}
+
+fn check_lock_at(path: &Path) -> Result<()> {
+    // The installed worker may hold the lock. Do not contend with it or
+    // create a file on a first installation.
+    if let Some(m) = optional(fs::symlink_metadata(path).map_err(Into::into))? {
+        validate_lock(&m)?;
+        if uid() == 0 {
+            let _file = open_lock(path, false).context("open domestic health lock")?;
+        }
+    }
+    Ok(())
+}
+
 const KEYS: [&str; 8] = [
     "version",
     "failure_count",
@@ -361,7 +411,7 @@ fn verify(h: &dyn Host, p: &Probe, r: &Routes) -> Result<bool> {
     Ok(actual == want)
 }
 pub(super) fn run(mac: &Mac, c: &Service) -> Result<()> {
-    let Some(_lock) = record_lock(LOCK)? else {
+    let Some(_lock) = writer_lock()? else {
         return Ok(());
     };
     if let Err(e) = deploy::clean_residues(mac, true) {
@@ -482,6 +532,73 @@ pub(super) fn sample() -> Result<(i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn health_lock_requires_root_and_a_known_group() -> Result<()> {
+        for gid in [0, 1] {
+            assert!(lock_owner(0, gid));
+            assert!(!lock_owner(1, gid));
+        }
+        for gid in [2, 20, u32::MAX] {
+            assert!(!lock_owner(0, gid));
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("health.flock");
+        check_lock_at(&path)?;
+        assert!(!path.try_exists()?);
+        std::os::unix::fs::symlink(dir.path().join("missing"), &path)?;
+        assert!(check_lock_at(&path).is_err());
+        assert!(open_lock(&path, true).is_err());
+        assert!(!dir.path().join("missing").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses root-owned fixtures in a disposable macOS runner"]
+    fn health_lock_preflight_and_writer_agree() -> Result<()> {
+        use std::os::unix::fs::{chown, symlink};
+        root()?;
+        ensure!(
+            std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true"),
+            "CI only"
+        );
+        let dir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")?;
+        let path = dir.path().join("health.flock");
+        let alias = dir.path().join("alias");
+        atomic(&path, b"unchanged", 0o600, true)?;
+        let inode = fs::metadata(&path)?.ino();
+        for group in [0, 1] {
+            chown(&path, Some(0), Some(group))?;
+            check_lock_at(&path)?;
+            let f = open_lock(&path, true)?;
+            assert_eq!(f.metadata()?.ino(), inode);
+            assert!(try_record_lock(f)?.is_some());
+            assert_eq!(private(&path).is_ok(), group == 0);
+        }
+        let reject = |p: &Path| {
+            assert!(check_lock_at(p).is_err());
+            assert!(open_lock(p, true).is_err());
+        };
+        symlink(&path, &alias)?;
+        reject(&alias);
+        fs::remove_file(&alias)?;
+        fs::hard_link(&path, &alias)?;
+        reject(&path);
+        fs::remove_file(&alias)?;
+        for mode in [0o400, 0o640, 0o660, 0o4600] {
+            fs::set_permissions(&path, Permissions::from_mode(mode))?;
+            reject(&path);
+        }
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        chown(&path, Some(0), Some(20))?;
+        reject(&path);
+        chown(&path, Some(1), Some(1))?;
+        reject(&path);
+        assert_eq!(fs::read(path)?, b"unchanged");
+        Ok(())
+    }
+
     #[test]
     fn adaptive_schedule_roundtrips_and_backs_off() -> Result<()> {
         let mut s = State::default();

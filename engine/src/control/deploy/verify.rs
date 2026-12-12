@@ -351,6 +351,7 @@ fn preflight_dns(h: &Mac, bin: &str, c: &Service) -> Result<()> {
     result
 }
 pub(super) fn preflight(mac: &Mac, bin: &str, c: &Service) -> Result<()> {
+    health::check_lock()?;
     preflight_proxy(mac, bin, c)?;
     if c.version == 2 {
         preflight_dns(mac, bin, c)?;

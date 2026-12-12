@@ -510,6 +510,7 @@ fn logs_accept_existing_rotations_without_weakening_state_or_following_links() -
 #[test]
 #[ignore = "read-only compatibility check against the existing macOS deployment"]
 fn installed_definitions_read_only() -> Result<()> {
+    health::check_lock()?;
     let host = Mac::new()?;
     let read = |label: &str| service::read_plist(&host, &format!("{JOBS}/{label}.plist"));
     let status = read(STATUS)?;

@@ -78,7 +78,7 @@ pub(in crate::control) fn clean_residues(h: &Mac, health_only: bool) -> Result<(
     let _writer = if health_only {
         None
     } else {
-        Some(record_lock(health::LOCK)?.context("health writer busy")?)
+        Some(health::writer_lock()?.context("health writer busy")?)
     };
     let items = residues(health_only)?;
     let selected: Vec<_> = items.iter().filter(|r| r.skipped.is_empty()).collect();

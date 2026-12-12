@@ -223,7 +223,9 @@ fn lock(path: impl AsRef<Path>, shared: bool) -> Result<Option<File>> {
     Ok(try_lock(&f, shared)?.then_some(f))
 }
 fn record_lock(path: &str) -> Result<Option<File>> {
-    let f = private(path)?;
+    try_record_lock(private(path)?)
+}
+fn try_record_lock(f: File) -> Result<Option<File>> {
     let mut l: libc::flock = unsafe { std::mem::zeroed() };
     l.l_type = libc::F_WRLCK;
     if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLK, &l) } == 0 {
