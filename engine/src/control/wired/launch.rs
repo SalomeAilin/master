@@ -80,7 +80,7 @@ fn signature(mac: &Mac, s: &State, a: &Account) -> Result<()> {
     let mut cmd = tokio::process::Command::from(cmd);
     cmd.kill_on_drop(true);
     let result = mac
-        .0
+        .runtime
         .block_on(async { timeout(Duration::from_secs(30), cmd.status()).await })??;
     ensure!(
         result.success(),

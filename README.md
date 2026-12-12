@@ -2,7 +2,7 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-12，Rust 0.5.0 候选版。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-12，Rust 0.5.1 候选版。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
 
@@ -296,7 +296,7 @@ sudo "$STAGE/network-domain-engine" check-service -c "$STAGE/service.json" -live
 sudo "$STAGE/network-domain-engine" upgrade "$STAGE/service.json"
 ```
 
-- `-live` 临时启动隔离代理，检查国内和境外连接。使用内置 DNS 的版本还在临时端口验证 DNS。预检结束后退出，原服务保持运行。
+- `-live` 临时启动隔离代理，检查国内和境外连接。使用内置 DNS 的版本还在临时端口验证 DNS。预检结束后退出，原服务保持运行。从 0.5.1 起，预检结束时会显示启动时是否屏蔽了子进程退出通知（`inherited_sigchld_blocked`）和预检耗时（`elapsed_ms`）。耗时不含等待管理员授权的时间。
 - `upgrade` 复用现有代理配置、种子、DNS 和路由策略，先预检、快照，再停止旧任务并原子安装。迁移会中断当前连接，不能称无感升级。
 - 验收要求任务身份和参数正确、新健康样本通过、状态任务成功退出并提交本次 OK 发布回执，以及国内外代理探测通过。0.3.18 还逐项核对当前 DNS 后端对应的 22 项检查，并核对清单中每个国内域名是否都有结果。回执复用原状态文件，记录检查与发布时间、页面路径、大小和 SHA-256；最终另以普通用户身份比对实际 HTML，避免让管理员读取受保护的文档目录。任一步失败恢复原文件与原先加载的任务；恢复失败保留备份并明确报错。
 - `0.3.2` 的上线验收允许网络探测失败后最多两次完整复测，总时限十分钟。每轮重新核对文件和任务，使用新健康样本及新状态回执，再做 DNS 和国内外 HTTP 检查；只有全部通过才接受。复测仅唤起原状态任务，不重装、不重启代理或 DNS，不新增定时任务。权限、文件、启动参数、路由漂移或 DNS 安全检查异常直接回退；失败信息保留在部署输出中。

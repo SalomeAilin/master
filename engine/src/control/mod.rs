@@ -322,13 +322,61 @@ trait Host {
     fn blocks(&self) -> Result<crate::rejects::Blocks>;
     fn up(&self, iface: &str, ip: Option<Ipv4Addr>) -> Result<bool>;
 }
-struct Mac(Runtime);
+// A launcher can pass a blocked SIGCHLD through exec. Tokio needs that
+// notification even when the child closed both output pipes before exiting.
+struct ChildSignal {
+    was_blocked: bool,
+    // Signal masks belong to a thread. Restore this bit on the same thread.
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl ChildSignal {
+    fn change(how: libc::c_int) -> io::Result<bool> {
+        // Both sets are local. pthread_sigmask returns the error number itself.
+        unsafe {
+            let mut child = std::mem::zeroed();
+            let mut old = std::mem::zeroed();
+            if libc::sigemptyset(&mut child) != 0 || libc::sigaddset(&mut child, libc::SIGCHLD) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let err = libc::pthread_sigmask(how, &child, &mut old);
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err));
+            }
+            Ok(libc::sigismember(&old, libc::SIGCHLD) == 1)
+        }
+    }
+    fn enable() -> io::Result<Self> {
+        Ok(Self {
+            was_blocked: Self::change(libc::SIG_UNBLOCK)?,
+            _thread: std::marker::PhantomData,
+        })
+    }
+}
+impl Drop for ChildSignal {
+    fn drop(&mut self) {
+        if self.was_blocked
+            && let Err(e) = Self::change(libc::SIG_BLOCK)
+        {
+            eprintln!("failed to restore SIGCHLD mask: {e}");
+        }
+    }
+}
+struct Mac {
+    runtime: Runtime,
+    child_signal: ChildSignal,
+}
 impl Mac {
     fn new() -> Result<Self> {
-        Ok(Self(Builder::new_current_thread().enable_all().build()?))
+        let child_signal = ChildSignal::enable().context("enable child exit notifications")?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        Ok(Self {
+            runtime,
+            child_signal,
+        })
     }
     fn local<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
-        LocalSet::new().block_on(&self.0, f)
+        LocalSet::new().block_on(&self.runtime, f)
     }
     fn pipe(&self, args: &[&str], seconds: u64, stdin: &[u8]) -> Result<Response> {
         use tokio::io::AsyncWriteExt;
@@ -336,7 +384,7 @@ impl Mac {
             !args.is_empty() && Path::new(args[0]).is_absolute(),
             "absolute command required"
         );
-        self.0.block_on(async {
+        self.runtime.block_on(async {
             let mut cmd = tokio::process::Command::new(args[0]);
             cmd.args(&args[1..])
                 .env_clear()

@@ -502,7 +502,14 @@ pub(super) fn command(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
     let path = flag(args, "-c").unwrap_or(CFG);
     if cmd == "check-service" {
         if live {
-            return deploy::upgrade(mac, path, native, true, false);
+            let start = Instant::now();
+            let result = deploy::upgrade(mac, path, native, true, false);
+            println!(
+                "Preflight inherited_sigchld_blocked={} elapsed_ms={}",
+                mac.child_signal.was_blocked,
+                start.elapsed().as_millis()
+            );
+            return result;
         }
         let c = Service::load(path, false)?;
         if c.version == 2 {

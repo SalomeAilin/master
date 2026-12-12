@@ -3,6 +3,92 @@ use crate::rejects::{Block, Blocks};
 use routes::{Guard, Route};
 use std::cell::{Cell, RefCell};
 
+#[test]
+fn inherited_child_signal_does_not_delay_reaping() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    // Block the signals before exec so other test threads cannot receive
+    // SIGCHLD on behalf of the controller under test.
+    let mut child = std::process::Command::new(std::env::current_exe()?);
+    child.args([
+        "--ignored",
+        "--exact",
+        "control::tests::masked_controller",
+        "--nocapture",
+    ]);
+    unsafe {
+        child.pre_exec(|| {
+            let mut set = std::mem::zeroed();
+            if libc::sigemptyset(&mut set) != 0
+                || libc::sigaddset(&mut set, libc::SIGCHLD) != 0
+                || libc::sigaddset(&mut set, libc::SIGUSR1) != 0
+                || libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = child.output()?;
+    ensure!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("short_command_ms="),
+        "signal regression failed: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "run by inherited_child_signal_does_not_delay_reaping in an isolated process"]
+fn masked_controller() -> Result<()> {
+    fn blocked(sig: i32) -> bool {
+        unsafe {
+            let mut mask = std::mem::zeroed();
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask),
+                0
+            );
+            libc::sigismember(&mask, sig) == 1
+        }
+    }
+    assert!(blocked(libc::SIGCHLD) && blocked(libc::SIGUSR1));
+    unsafe { libc::alarm(12) };
+    let mac = Mac::new()?;
+    let t = Instant::now();
+    // Close both pipes before exiting. An EOF notification must not serve
+    // as an accidental substitute for the child's exit notification.
+    let out = mac.exec(
+        &[
+            "/bin/sh",
+            "-c",
+            "printf ready; exec 1>&- 2>&-; exec /bin/sleep 0.1",
+        ],
+        4,
+    )?;
+    assert_eq!(out.ok()?, "ready");
+    let elapsed = t.elapsed();
+    println!("short_command_ms={}", elapsed.as_millis());
+    ensure!(
+        elapsed < Duration::from_secs(3),
+        "short command waited {elapsed:?}"
+    );
+    assert!(!blocked(libc::SIGCHLD) && blocked(libc::SIGUSR1));
+    assert_eq!(mac.exec(&["/usr/bin/false"], 4)?.code, 1);
+    let err = mac.exec(&["/bin/sleep", "5"], 1).unwrap_err();
+    assert!(err.to_string().contains("deadline exceeded"));
+    assert_eq!(
+        unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+    drop(mac);
+    assert!(blocked(libc::SIGCHLD) && blocked(libc::SIGUSR1));
+    Ok(())
+}
+
 fn tmp() -> Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
