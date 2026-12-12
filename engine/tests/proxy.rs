@@ -304,3 +304,123 @@ async fn refresh_rejects_bad_data_and_restart_uses_cache() -> Result<()> {
     assert_route(dir, addr, "changed.test", Some("domestic")).await?;
     worker.stop().await
 }
+
+// Use a separate listener and cache even when explicitly testing the real links.
+#[tokio::test]
+#[ignore = "requires opt-in for real HTTPS HEAD requests on both interfaces"]
+async fn live_binding_and_fail_closed() -> Result<()> {
+    ensure!(
+        std::env::var("NETWORK_SPLIT_LIVE").as_deref() == Ok("1"),
+        "live network opt-in required"
+    );
+    ensure!(
+        unsafe { libc::if_nametoindex(c"en999".as_ptr()) } == 0,
+        "test interface is present"
+    );
+    for closed in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let listen = listener.local_addr()?;
+        let path = dir.join("input.json");
+        let mut generate = Command::new(EXE);
+        generate
+            .args(["config", "-policy-dir", "../config", "-cache-path"])
+            .arg(dir.join("cache"));
+        if let Some(seeds) = std::env::var_os("NETWORK_SPLIT_RULES").filter(|s| !s.is_empty()) {
+            generate.arg("-rules-directory").arg(seeds);
+        }
+        ensure!(
+            generate.arg(&path).status()?.success(),
+            "config generation failed"
+        );
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        cfg["listen"] = json!(listen.to_string());
+        if closed {
+            cfg["foreign"]["interface"] = json!("en999")
+        }
+        fs::write(path, serde_json::to_vec(&cfg)?)?;
+        let worker = Worker::start(dir, &listener, 1 << 20).await?;
+        drop(listener);
+        for (host, line) in [("github.com", "foreign"), ("www.douyin.com", "domestic")] {
+            let iface = cfg[line]["interface"]
+                .as_str()
+                .context("missing interface")?;
+            let log = dir.join("service.log");
+            let offset = fs::metadata(&log)?.len() as usize;
+            let output = Command::new("/usr/bin/curl")
+                .env_clear()
+                .args([
+                    "-q",
+                    "--proxy",
+                    &format!("http://{listen}"),
+                    "--noproxy",
+                    "",
+                    "--head",
+                    "-sS",
+                    "-o",
+                    "/dev/null",
+                    "--max-time",
+                    "15",
+                    "-w",
+                    "%{http_code}",
+                    &format!("https://{host}/"),
+                ])
+                .output()?;
+            let data = fs::read_to_string(log)?;
+            let rows = data
+                .get(offset..)
+                .context("log rotated")?
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let route = rows
+                .iter()
+                .find(|v| v["event"] == "route" && v["target"] == format!("{host}:443"))
+                .context("route missing")?;
+            let id = route["id"].as_u64().context("route id missing")?;
+            ensure!(
+                route["outbound"] == line && route["interface"] == iface,
+                "unexpected decision"
+            );
+            let connected = rows
+                .iter()
+                .find(|v| v["event"] == "connected" && v["id"] == id);
+            if closed && line == "foreign" {
+                ensure!(
+                    !output.status.success()
+                        && connected.is_none()
+                        && rows.iter().any(|v| v["event"] == "rejected"
+                            && v["id"] == id
+                            && v["error"]
+                                .as_str()
+                                .is_some_and(|e| e.contains("no such network interface"))),
+                    "missing pin did not block the foreign connection"
+                );
+                continue;
+            }
+            ensure!(
+                output.status.success()
+                    && std::str::from_utf8(&output.stdout)?.parse::<u16>()? >= 100,
+                "certificate-verified HEAD failed for {host}"
+            );
+            let source = connected.context("no socket")?["source"]
+                .as_str()
+                .context("no source")?
+                .parse::<SocketAddr>()?
+                .ip()
+                .to_string();
+            let device = Command::new("/sbin/ifconfig").arg(iface).output()?;
+            ensure!(
+                device.status.success()
+                    && std::str::from_utf8(&device.stdout)?.lines().any(|s| {
+                        let mut f = s.split_whitespace();
+                        f.next() == Some("inet") && f.next() == Some(source.as_str())
+                    }),
+                "source address mismatch for {host}"
+            );
+        }
+        worker.stop().await?;
+    }
+    Ok(())
+}

@@ -468,6 +468,10 @@ fn installed_definitions_read_only() -> Result<()> {
         }
         ensure!(j.inspect(&host)?, "{} not loaded", j.label());
     }
+    ensure!(
+        status::accept(&c, Some(OffsetDateTime::UNIX_EPOCH))?,
+        "installed status receipt not accepted"
+    );
     let default = routes::lookup(&host, "default")?.context("no default")?;
     ensure!(
         default.interface == c.routes.wifi_interface && !default.reject,
@@ -487,7 +491,7 @@ fn installed_definitions_read_only() -> Result<()> {
     );
     ensure!(host.blocks()? == [None, None], "unexpected fallback");
     println!(
-        "Matched parent and seven loaded definitions, native DNS, static route inventory and default and domestic samples"
+        "Matched parent and seven loaded definitions, status receipt and HTML digest, native DNS, static route inventory and default and domestic samples"
     );
     Ok(())
 }
@@ -559,6 +563,121 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
         })();
         h.run(&[LAUNCH, "bootout", &label])?;
         result?;
+    }
+    Ok(())
+}
+
+#[test]
+fn service_preserves_adopted_jobs_and_refuses_unowned_jobs_before_bootstrap() -> Result<()> {
+    struct Jobs {
+        definitions: Vec<service::Job>,
+        registered: RefCell<HashSet<usize>>,
+        actions: RefCell<Vec<(String, usize)>>,
+        retried: Cell<bool>,
+        drift: bool,
+    }
+    impl Host for Jobs {
+        fn blocks(&self) -> Result<crate::rejects::Blocks> {
+            bail!("unexpected route access")
+        }
+        fn up(&self, _: &str, _: Option<Ipv4Addr>) -> Result<bool> {
+            bail!("unexpected interface access")
+        }
+        fn wait(&self, delay: Duration) -> Result<()> {
+            ensure!(delay == Duration::from_millis(500), "unexpected wait");
+            Ok(())
+        }
+        fn exec(&self, args: &[&str], _: u64) -> Result<Response> {
+            ensure!(args.first() == Some(&LAUNCH), "unexpected command");
+            let index = self
+                .definitions
+                .iter()
+                .position(|j| {
+                    args.last()
+                        .is_some_and(|v| *v == j.path() || *v == format!("system/{}", j.label()))
+                })
+                .context("unknown service")?;
+            let job = &self.definitions[index];
+            let fail = |code| {
+                Ok(Response {
+                    code,
+                    ..Default::default()
+                })
+            };
+            if args[1] == "print" {
+                if !self.registered.borrow().contains(&index) {
+                    return fail(113);
+                }
+                let mut a: Vec<String> = serde_json::from_value(job.0["ProgramArguments"].clone())?;
+                if self.drift {
+                    a.push("-stale".into())
+                }
+                return ok(format!(
+                    "path = {}\nprogram = {}\narguments = {{\n{}\n}}\n",
+                    job.path(),
+                    a[0],
+                    a.join("\n")
+                ));
+            }
+            self.actions.borrow_mut().push((args[1].to_owned(), index));
+            match args[1] {
+                "bootstrap" if index == 1 && !self.retried.replace(true) => return fail(5),
+                "bootstrap" if index == 3 => return fail(1),
+                "bootstrap" => assert!(self.registered.borrow_mut().insert(index)),
+                "bootout" => assert!(self.registered.borrow_mut().remove(&index)),
+                _ => bail!("unexpected launchctl action"),
+            }
+            ok("")
+        }
+    }
+    for drift in [true, false] {
+        let mut definitions = config().jobs();
+        definitions.truncate(4);
+        let host = Jobs {
+            definitions,
+            registered: RefCell::new(HashSet::from([2])),
+            actions: RefCell::default(),
+            retried: Cell::new(false),
+            drift,
+        };
+        assert!(service::supervise(&host, &host.definitions).is_err());
+        assert_eq!(*host.registered.borrow(), HashSet::from([2]));
+        if drift {
+            assert!(host.actions.borrow().is_empty())
+        } else {
+            assert_eq!(
+                *host.actions.borrow_mut(),
+                [
+                    ("bootstrap", 0),
+                    ("bootstrap", 1),
+                    ("bootstrap", 1),
+                    ("bootstrap", 3),
+                    ("bootout", 1),
+                    ("bootout", 0)
+                ]
+                .map(|(s, i)| (s.to_string(), i))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn service_and_maintenance_reject_invalid_flags_before_requesting_privileges() -> Result<()> {
+    let mac = Mac::new()?;
+    for (cmd, raw) in [
+        ("service", "-native-dns"),
+        ("check-service", "-native-dns"),
+        ("check-service", "-c a -c b"),
+        ("maintenance", "remove-backup"),
+        ("maintenance", "residues extra"),
+        ("upgrade", "a b"),
+        ("worker", "unknown"),
+        ("worker", "status -output a -output b"),
+        ("status", "-live"),
+    ] {
+        let args: Vec<_> = raw.split_whitespace().map(str::to_owned).collect();
+        assert!(command_line(&mac, cmd, &args).is_err(), "{cmd} {raw}");
     }
     Ok(())
 }

@@ -2,13 +2,15 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-12，Rust 候选版 0.4.2。** `network-domain-proxy` 现在可以独立运行[代理](engine/src/proxy.rs)或[系统 DNS 工作进程](engine/src/system_dns/)。两种角色共用 DNS 报文解析和并发查询合并逻辑。配置生成、进程测试和连接压测也可在没有 Go 源码和工具链的目录中运行。代理支持 HTTP、CONNECT、WebSocket、SOCKS5、加密 DNS、分流、节点选择、网卡绑定、规则更新和日志轮转。系统 DNS 策略校验、国内路由变更计算和 macOS 拒绝路由识别可单独运行，均不写系统设置。
+**2026-12-12，Rust 0.5.0 候选版。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
-**保留原有系统保护。** 现有的 `network-domain-engine` 仍负责线上服务。DNS 日志观察及路由写入、断线阻断与恢复、应用防漏、健康检查、状态页、安装和回退仍依赖原实现。DNS 候选进程通过隔离测试后，还要和这些组件联调。保留完整原实现和测试，不要把候选程序改名覆盖系统服务。
+**源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
 
 节点选择按当前 DNS 答案扫描一次，按历史耗时、失败退避和切换阈值确定首选。首连失败后才排序剩余地址。每八次请求的探索、同耗时的 DNS 顺序和网卡变化后的历史清空仍然有效。域名规则集中存储，DNS 并发请求按出口分别合并，过期记录在查询时分批回收。
 
-本机的 0.4.2 发布程序为 2,397,328 字节，包含代理和系统 DNS 两个入口。首次按默认速度优化构建时为 2,975,232 字节。以下历史数据只测了代理。
+0.5.0 的 DNS 观察器用哈希表关联请求和应答，按到期顺序回收，最多保留 4,096 个有效请求。过期项不能删除同一编号的新请求。空闲时释放高峰期扩容的存储。用相同的 4,096 条查询和 4,096 条应答做 6 组交替测试，每个样本取 21 轮的中位数。优化前后每批耗时中位数从 2.33 毫秒降到 1.56 毫秒。测试进程的峰值常驻内存中位数从 8.95 MiB 降到 8.67 MiB。计时不含读盘、路由命令和网络往返。
+
+此前的 0.4.2 发布程序为 2,397,328 字节，仅包含代理和系统 DNS 两个入口。以下历史数据只测了代理。
 
 在同一台 Mac 上交替运行 0.4.0 和 0.4.1 的独立 Rust 代理测试进程，使用同一个 Rust 客户端。连续施压曾导致回环连接积压和超时，以下连接耗时单独取自间隔至少 32 秒的 6 组复测。各组开始前回环 `TIME_WAIT` 数量均为 0。
 
@@ -54,7 +56,7 @@
 
 ```sh
 NETWORK_TEST_ADDRESS_DIR=/usr/local/etc NETWORK_TEST_ADDRESS_TABLE=1 \
-  GOTOOLCHAIN=go1.26.8 go test -count=1 -v -run '^TestLocalAddressPlan$' ./internal/routing
+  cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact control::update::tests::local_address_plan --nocapture
 ```
 
 **2026-12-06，0.3.20 候选版完成连接耗时和磁盘占用对照测试。** 每次建连和选择节点时，程序先用上次的接口编号向内核读取当前网卡，核对名称和状态。编号失效或名称改变时，重新按名称查找。发布程序省去调试符号，主程序的磁盘占用从 15.44 MiB 降到 10.38 MiB。合计同一组 18 份配置、规则和启动文件，按文件系统分配的块数统计，从 16.87 MiB 降到 11.81 MiB。此项不含运行日志和回退备份。
@@ -136,7 +138,7 @@ sudo /usr/local/libexec/network-domain-engine wired-app open -uid "$(id -u)"
 sudo /usr/local/libexec/network-domain-engine wired-app start -uid "$(id -u)"
 ```
 
-`open` 是日常受保护入口：没有会话时按 `start` 的顺序先建立 PF，再打开网盘；已有同用户的活动会话时，核对进程身份、PF、代理响应和持锁 Go 进程后复用，不再创建控制器或代理。检查不完整或发现普通实例就拒绝，不会退回普通启动。原始 `start` 继续要求没有会话。
+`open` 是日常受保护入口：没有会话时按 `start` 的顺序先建立 PF，再打开网盘；已有同用户的活动会话时，核对进程身份、PF、代理响应和持锁的控制器进程后复用，不再创建控制器或代理。检查不完整或发现普通实例就拒绝，不会退回普通启动。原始 `start` 继续要求没有会话。
 
 持续运行核对发现，进程路径查询返回的 `ESRCH` 被封装后没有进入既有的完整重试，控制器会报错退出并保留屏障。0.3.11 已补上这一种精确错误的一次完整重试；持续失败仍返回错误，不跳过进程，也不改变 PF 或释放条件。完整并发检测测试和 `go vet` 已通过。旧异常会话已在网盘及辅助进程退出后由现有 `release` 清理，旧代理、启动器和缓存均已核实移除。本次新会话核验不代表长期稳定性或物理断线验收。
 
@@ -144,9 +146,9 @@ sudo /usr/local/libexec/network-domain-engine wired-app start -uid "$(id -u)"
 
 已安装 0.3.12 后，关闭网盘及辅助进程，核对重启证据并取得授权，执行 `sudo /usr/local/libexec/network-domain-engine wired-app recover-reboot`，再用日常保护入口启动。旧程序的遗留会话会阻止升级，因此首次升级需在完成下文独立预检后，明确确认使用候选程序执行 `sudo "$STAGE/network-domain-engine" upgrade -recover-wired-after-reboot`；该选项先在升级锁内执行相同恢复检查并归档旧记录，随后才升级。即使后续升级失败，已归档的旧记录也会保留。普通升级不自动恢复旧会话。
 
-本地“百度网盘·有线保护”入口只通过系统授权调用已安装 Go 的 `open`，冷启动仍可能要求认证。原客户端的开机启动已关闭，登录项改为这个入口；登录后的实际启动尚未通过注销或重启验证。入口在后台等待会话结束，收尾由 Go 管理；重复点击正在等待的入口不保证再次核验或切换窗口。它只覆盖经此入口创建的会话；直接打开原网盘或独立更新器重启仍可能绕过。自动保护入口不等于对原应用所有启动方式的系统级拦截。
+本地“百度网盘·有线保护”入口只通过系统授权调用已安装的 `network-domain-engine wired-app open`，冷启动仍可能要求认证。原客户端的开机启动已关闭，登录项改为这个入口；登录后的实际启动尚未通过注销或重启验证。入口在后台等待会话结束，收尾由控制器负责；重复点击正在等待的入口不保证再次核验或切换窗口。它只覆盖经此入口创建的会话；直接打开原网盘或独立更新器重启仍可能绕过。自动保护入口不等于对原应用所有启动方式的系统级拦截。
 
-部署仍按下文的管理员授权流程进行；上述命令只有在更新原 Go 程序后才可用。`preflight` 只读检查。开始前须明确同意退出、重启百度网盘，并先关闭现有主程序及下载 helper；程序发现旧实例会拒绝运行，不自行结束用户应用。只支持 `/Applications/BaiduNetdisk.app` 的原始签名程序，应用仍以原 UID 运行，将主 GID 换成未占用的会话 GID，保留原补充组。旧主组不会自动成为额外补充组，不修改系统组数据库或组上限。
+使用上述命令前，先确认已安装版本支持对应功能。`preflight` 只读检查。开始前须明确同意退出、重启百度网盘，并先关闭现有主程序及下载 helper；程序发现旧实例会拒绝运行，不自行结束用户应用。只支持 `/Applications/BaiduNetdisk.app` 的原始签名程序，应用仍以原 UID 运行，将主 GID 换成未占用的会话 GID，保留原补充组。旧主组不会自动成为额外补充组，不修改系统组数据库或组上限。
 
 会话使用现有配置中经过交叉核对的 Ethernet/LAN 接口。临时代理的连接和 DoH 通过内核 `IP_BOUND_IF` 绑定该接口，关闭 Multipath TCP；原生辅助程序的受控 IPv4 TCP 只允许在该有线接口双向收发，其余接口、IPv6 和 UDP 双向阻断。PF 不改变路由选择，原生连接选到其他接口时仍会失败。临时代理监听 `127.0.0.1:17891`，由 root 预绑定并把同一个监听 socket 交给 nobody，不释放端口后重新绑定；出网 socket 由低权限代理创建。PF 允许受控 UID/GID 连接该端口，并要求入站服务 socket 保持 root 创建的凭据；有线及四个回环方向均不创建 state，其他本机代理仍被阻断。百度网盘内的 HTTP 代理需设为这个地址。
 
@@ -177,16 +179,16 @@ sudo /usr/local/libexec/network-domain-engine wired-app release
 | --- | --- |
 | 代理 | nobody，常驻，保持原端口、配置和轮转日志 |
 | DNS 观察 | root，常驻，复用原查询关联和地址策略 |
-| 默认路由、国内路由 | root，原生 Go，保留现有锁和故障阻断顺序 |
+| 默认路由、国内路由 | root，Rust 工作进程，保留现有锁和故障阻断顺序 |
 | 健康检查 | root，每 30 秒唤起；实际探测仍按 30/60/120 秒调整 |
 | 状态页 | 原用户，每 300 秒更新原文件，不以 root 写用户目录 |
 | DNS 服务 | nobody，常驻；同一主程序接收 launchd 交付的 UDP/TCP 53 端口 |
 
-唯一自动启动定义是 `/Library/LaunchDaemons/com.local.network-split-service.plist`。内部任务定义放在 `/usr/local/etc/network-split-jobs/`，不会被系统目录扫描独立启动；全部由 [service 包](engine/internal/service/)生成，不另存一套手工模板。主程序重启时只接管路径、程序及参数均匹配的任务，不重启健康的工作进程。
+唯一自动启动定义是 `/Library/LaunchDaemons/com.local.network-split-service.plist`。内部任务定义放在 `/usr/local/etc/network-split-jobs/`，不会被系统目录扫描独立启动；全部由 [服务管理模块](engine/src/control/service.rs)生成，不另存一套手工模板。主程序重启时只接管路径、程序及参数均匹配的任务，不重启健康的工作进程。
 
 多进程用于权限和故障隔离，只需维护同一个项目可执行程序；系统仍依赖 macOS 和第三方协议库，不能称只有一个进程或所有代码全部自研。
 
-原系统的 DNS 工作进程使用 `miekg/dns v1.1.73`，调用 macOS 套接字激活接口需要 `CGO_ENABLED=1`。Rust 候选进程和代理的 DoH 查询共用 `hickory-proto`。代理仍通过系统 TLS 库核验证书。
+系统 DNS 工作进程和代理的 DoH 查询共用 `hickory-proto`。程序直接调用 macOS 的套接字激活接口，通过系统 TLS 库核验证书。
 
 Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` 沿用原启动参数。进程必须以 nobody 运行，只接收 launchd 交接的 `DNSUDP` 和 `DNSTCP` 套接字，逐一核对地址、端口、协议与监听状态。启动时只为每个上游与接口组合发一次回环检测请求。查询按完整域名标签选择最长匹配的后缀，所有重试和截断后的 TCP 查询都留在选中的接口和上游组内。只有查询本身及其 CNAME 链上的公网 A 记录可以写入供路由观察器使用的答复日志。
 
@@ -197,16 +199,7 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
 
 ## 验证
 
-在 `engine/` 验证保留的系统保护和回退实现。
-```sh
-GOTOOLCHAIN=go1.26.8 go mod download
-GOTOOLCHAIN=go1.26.8 go mod verify
-GOTOOLCHAIN=go1.26.8 go test -race -timeout 5m ./...
-GOTOOLCHAIN=go1.26.8 go vet ./...
-GOTOOLCHAIN=go1.26.8 go test -tags integration -run Integration -timeout 5m .
-```
-
-在仓库根目录运行 `zsh tests/remote_access.zsh` 和 `git diff --check`。SSH 测试只操作临时配置，不安装远程登录。路由策略、切换顺序、锁、DNS 恢复与迁移回滚的回归检查已在 Go 包内，不再提取旧脚本函数执行。
+在仓库根目录运行 `zsh tests/remote_access.zsh` 和 `git diff --check`。SSH 测试只操作临时配置，不安装远程登录。常规测试用模拟路由表、隔离文件和回环连接验证断线保护、DHCP 重连、路由重试、并发归属和升级回退。
 
 在 macOS 的 `engine/` 目录运行 Rust 验证。构建使用独立临时目录，分阶段清理编译产物。可用 `NETWORK_SPLIT_BENCH_CONFIG` 指定只读的代理配置及其规则种子。压测进程将监听器、DNS 答案、目标服务和日志重定向到回环与临时文件。正式程序不包含测试拨号入口。
 
@@ -221,10 +214,11 @@ GOTOOLCHAIN=go1.26.8 go test -tags integration -run Integration -timeout 5m .
   cargo clippy --offline --locked --all-targets -- -D warnings
   cargo clean --profile dev
   cargo test --offline --locked --release
-  cargo test --offline --locked --release --bin network-domain-proxy -- --ignored --exact dns_policy::worker::tests::cached_packets --nocapture
-  cargo test --offline --locked --release --bin network-domain-proxy -- --ignored --exact nodes::select_batch --nocapture
-  cargo test --offline --locked --release --bin network-domain-proxy -- --ignored --exact batch::connections --nocapture
-  "$CARGO_TARGET_DIR/release/network-domain-proxy" check-dns -c ../config/dnsmasq-network-split.conf
+  cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact dns_policy::worker::tests::cached_packets --nocapture
+  cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact nodes::select_batch --nocapture
+  cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact batch::connections --nocapture
+  cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact control::observer::journal_batch --nocapture
+  "$CARGO_TARGET_DIR/release/network-domain-engine" check-dns -c ../config/dnsmasq-network-split.conf
 )
 ```
 
@@ -232,24 +226,29 @@ GOTOOLCHAIN=go1.26.8 go test -tags integration -run Integration -timeout 5m .
 
 `nodes::select_batch` 固定 DNS 答案和历史样本，测量首选地址的计算。连接测试另起代理进程，8 个客户端并发处理每批 512 条连接，CONNECT 和 SOCKS5 各半，连续运行 4 批。逐条核对出口选择和 1 KiB 回传，并检查日志数量。只比较已知来源的两个测试程序时，`SPLIT_BENCH_PROGRAM` 可指定另一版 Rust 测试程序的绝对路径。多组对照应交换先后顺序，等待回环连接回收后再开始下一组。
 
-[GitHub 检查](.github/workflows/checks.yml) 分别验证 Rust 候选程序和原系统实现。Rust 作业只检出 Cargo 文件、Rust 源码、测试和配置，在隔离的 macOS 运行器上由 launchd 向 nobody 交接临时低端口。测试向回环地址发送 localhost 查询，核对 UDP、TCP 答复及日志，再卸载该测试任务。该测试不在本机常规测试中启动。只有显式设置 `NETWORK_SPLIT_LIVE=1` 才会运行原系统的真实双线测试，`NETWORK_SPLIT_RULES` 指定种子目录。离线测试无法验证物理断线后的实际恢复。
+[GitHub 检查](.github/workflows/checks.yml) 在一次性 macOS 运行器上验证 Rust 构建、服务定义和 DNS 套接字交接。测试给任务换上临时标签，使用无业务行为的程序验证注册。另一次测试由 launchd 将临时低端口交给 nobody，验证 UDP、TCP 回答和日志，再卸载任务。
 
-网盘 PF 验收默认跳过。明确获准退出网盘后，先关闭原实例及辅助进程，再单独编译并以管理员身份运行；暂存目录及测试程序须允许 nobody 遍历和执行：
+已安装统一服务的本机可单独执行 `cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact control::tests::installed_definitions_read_only`，核对主任务、七个工作任务、状态回执、页面摘要和路由样本。这个检查要求本机处于正常双线状态，不发出外网请求。
+
+真实双线测试须单独获准。在 `engine/` 执行 `NETWORK_SPLIT_LIVE=1 cargo test --locked --offline --release --test proxy -- --ignored --exact live_binding_and_fail_closed`。测试使用临时代理，向 GitHub 和抖音发出 HTTPS HEAD 请求，按连接编号核对源地址。它还在临时配置中指定不存在的境外网卡，检查是否拒绝境外连接并保留国内连接。可用 `NETWORK_SPLIT_RULES` 指定种子目录。物理断线需另测。
+
+网盘 PF 验收默认跳过。只有明确获准临时加载 PF 规则、退出网盘后，才可关闭原实例和辅助进程并运行。使用空的专用暂存目录，nobody 须能遍历整个路径并执行测试程序。
 
 ```sh
-GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off go test -c \
-  -o "$STAGE/wiredguard-live.test" ./internal/wiredguard
+probe=$(cargo test --locked --offline --release --bin network-domain-engine --no-run --message-format=json |
+  jq -r 'select(.profile.test == true and .target.name == "network-domain-engine" and .executable != null) | .executable')
+install -m 755 "$probe" "${STAGE:?}/wiredguard-live.test"
 sudo env MASTER_WIRED_PF_LIVE=1 MASTER_WIRED_PF_UID="$(id -u)" \
-  "$STAGE/wiredguard-live.test" -test.run='^TestWiredPFLive$' -test.timeout=90s -test.v
+  "$STAGE/wiredguard-live.test" --ignored --exact control::wired::live::wired_pf_live --nocapture
 ```
 
 该测试只收发本机回环数据，分别检查 TCP/UDP、IPv4/IPv6 的出站和入站拦截，以及可信监听 socket 身份；不下载文件，也不自行退出用户应用。测试会临时加载专用规则并持久记录自己的 token；已有会话或不兼容规则会拒绝。正常结束先回收测试进程和套接字，再释放规则；被强制终止或无法确认归属时保留状态，按 `wired-app status/release` 检查收尾。通过本项后，还要另核对原生下载辅助程序的有线双向收发；物理拔线须经用户允许，未做时不能写成断线实测通过。
 
 ## 构建
 
-### 独立 Rust 代理
+### Rust 统一程序
 
-从 macOS 的 `engine/` 目录构建。测试使用 Rust 1.92.0。`STAGE` 需指向本次构建的空目录，使用绝对路径。构建完成后只保留代理和新生成的配置。`config` 拒绝覆盖已有文件。
+从 macOS 的 `engine/` 目录构建。持续集成使用 Rust 1.92.0。`STAGE` 是本次构建的空目录，使用绝对路径。生成的 `proxy.json` 供检查，升级沿用已安装的配置。`config` 拒绝覆盖已有文件。
 
 ```sh
 (
@@ -259,9 +258,9 @@ sudo env MASTER_WIRED_PF_LIVE=1 MASTER_WIRED_PF_UID="$(id -u)" \
   export CARGO_TARGET_DIR CARGO_INCREMENTAL=0
   trap 'cargo clean --target-dir "$CARGO_TARGET_DIR"' EXIT
   cargo build --locked --release
-  cp "$CARGO_TARGET_DIR/release/network-domain-proxy" "$STAGE/"
-  "$STAGE/network-domain-proxy" version
-  "$STAGE/network-domain-proxy" config -policy-dir ../config "$STAGE/proxy.json"
+  cp "$CARGO_TARGET_DIR/release/network-domain-engine" "$STAGE/"
+  "$STAGE/network-domain-engine" version
+  "$STAGE/network-domain-engine" config -policy-dir ../config "$STAGE/proxy.json"
 )
 ```
 
@@ -272,38 +271,37 @@ sudo env MASTER_WIRED_PF_LIVE=1 MASTER_WIRED_PF_UID="$(id -u)" \
 | `check-addresses BASE EXTRA SOURCE` | 主地址表、额外地址表和候选 JSON 的差异，不执行增删 |
 | `inspect-blocks` | Darwin 内核中两条精确的 IPv4 拒绝路由，不判断归属或执行撤除 |
 
-### 保留的完整系统程序
-
-下列安装和管理命令仅适用于完整的 `network-domain-engine`。在 `engine/` 中用独立的暂存目录构建，继续使用原保护和回退代码。
-
-```sh
-CGO_ENABLED=1 GOTOOLCHAIN=go1.26.8 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$STAGE/network-domain-engine" .
-NETWORK_SPLIT_INTEGRATION_BINARY="$STAGE/network-domain-engine" \
-  GOTOOLCHAIN=go1.26.8 go test -count=1 -tags integration -run Integration -timeout 2m .
-```
-
-首次迁移，在普通用户身份下运行：
+仅从旧的分散服务首次迁移时，先以普通用户身份运行以下命令。
 ```sh
 "$STAGE/network-domain-engine" prepare-service "$STAGE/service.json"
 "$STAGE/network-domain-engine" check-service -c "$STAGE/service.json"
 ```
 
-准备命令读取现有代理接口、网关、系统 DNS 和用户状态页任务，不猜测缺失值，不修改系统；生成的本机配置是私有文件，禁止提交。将已安装的 `domestic.json`、`foreign.json`、`china.json` 复制到同一暂存目录。候选二进制和种子需允许 nobody 读取，配置仍保持 600。
+准备命令从现有代理接口、网关、系统 DNS 和用户状态页任务生成私有配置。保留 600 权限，禁止提交。候选程序和上级目录需要允许 nobody 执行和遍历。预检直接核验已安装的三份规则种子，目录为 `/usr/local/etc/network-domain-rules-independent/`。
 
 ## 授权上线
 
-管理员凭据只能输入系统授权窗口或本机终端，不发到聊天。优先直接调用 Go 程序；用户明确同意时，可以用 AppleScript 唤起系统授权窗口，但预检、安装与回退仍由 Go 完成，不再另写业务脚本。先单独预检，再确认允许短暂中断后切换：
+管理员凭据只能输入系统授权窗口或本机终端。用户明确同意时可用 AppleScript 唤起系统授权窗口。预检、安装和回退由同一程序完成。
+
+已运行统一服务的机器沿用已安装的私有配置。先单独预检，待用户确认允许短暂中断后再执行第二条命令。
+
+```sh
+sudo "$STAGE/network-domain-engine" check-service -live
+sudo "$STAGE/network-domain-engine" upgrade
+```
+
+仅从旧的分散服务首次迁移时，使用上一步生成的配置。两步同样需要分别确认。
 ```sh
 sudo "$STAGE/network-domain-engine" check-service -c "$STAGE/service.json" -live
 sudo "$STAGE/network-domain-engine" upgrade "$STAGE/service.json"
 ```
 
-- `-live` 只临时启动隔离候选代理，检查国内和境外连接后退出；不安装、不停止现有服务。
+- `-live` 临时启动隔离代理，检查国内和境外连接。使用内置 DNS 的版本还在临时端口验证 DNS。预检结束后退出，原服务保持运行。
 - `upgrade` 复用现有代理配置、种子、DNS 和路由策略，先预检、快照，再停止旧任务并原子安装。迁移会中断当前连接，不能称无感升级。
 - 验收要求任务身份和参数正确、新健康样本通过、状态任务成功退出并提交本次 OK 发布回执，以及国内外代理探测通过。0.3.18 还逐项核对当前 DNS 后端对应的 22 项检查，并核对清单中每个国内域名是否都有结果。回执复用原状态文件，记录检查与发布时间、页面路径、大小和 SHA-256；最终另以普通用户身份比对实际 HTML，避免让管理员读取受保护的文档目录。任一步失败恢复原文件与原先加载的任务；恢复失败保留备份并明确报错。
 - `0.3.2` 的上线验收允许网络探测失败后最多两次完整复测，总时限十分钟。每轮重新核对文件和任务，使用新健康样本及新状态回执，再做 DNS 和国内外 HTTP 检查；只有全部通过才接受。复测仅唤起原状态任务，不重装、不重启代理或 DNS，不新增定时任务。权限、文件、启动参数、路由漂移或 DNS 安全检查异常直接回退；失败信息保留在部署输出中。
 - 成功后退役旧独立程序、旧 Shell 守护和分散自启动定义，不删除用户日志、历史归档或未获准删除的备份。
-- 后续升级同样准备新程序和三份种子，执行 `sudo "$STAGE/network-domain-engine" upgrade`，默认使用已安装的私有服务配置。升级不允许顺带改接口或状态页身份。
+- 升级不允许顺带更改网卡、路由策略或状态页身份。
 - DNS 策略不随升级安装。修改 `config/dnsmasq-network-split.conf` 后，先用 `sudo install -o root -g wheel -m 644` 把它放到 `/usr/local/etc/`，再执行 `upgrade`：隔离预检读的就是新策略，切换后 DNS 工作进程按新策略启动并参与验收。升级备份不含 DNS 策略，需要退回时以 Git 中的上一版为准。
 - 上线后另核对程序哈希、任务参数、用户身份、DNS、套接字出口及日志。没有实际验收就不能把源码更新写成“线上已接管”。
 
@@ -374,9 +372,9 @@ sudo "$STAGE/network-domain-engine" upgrade -native-dns
 
 ## 目录
 
-`engine/src/` 是 Rust 代理，进程测试在 `engine/tests/`。原有 Go 保护模块保留在 `engine/`，包内测试与源码同目录。`config/` 保存策略、DNS、Chrome 与可选 SSH 配置。`scripts/` 只剩可选 SSH 工具，`tests/` 保留对应检查。公开历史在 `archive/`，私人内容在被忽略的 `local/`，不另存旧源码副本。
+`engine/src/` 包含 Rust 核心和模块测试，`engine/tests/` 保存进程级测试。`config/` 保存策略、DNS、Chrome 与可选 SSH 配置。`scripts/` 保存可选 SSH 工具，`tests/` 保存对应检查。公开历史在 `archive/`，私人内容在被忽略的 `local/`。
 
-旧程序和操作可从 [Git 历史](https://github.com/SalomeAilin/master/tree/93da85ee314542351ebf06bda139a5375fc0645f)恢复。Go 模块现在包含第三方 DNS 协议库，不再声称只依赖标准库。依赖固定在 `go.mod`/`go.sum`，[第三方许可](docs/THIRD-PARTY-NOTICES)随源码保留，分发二进制时也须附带。Go、macOS、dnsmasq 和[外部分流数据](https://github.com/MetaCubeX/meta-rules-dat)保留各自权利及许可证，旧核心的[许可证原文](archive/sing-box-LICENSE)保留不变。
+Rust 依赖固定在 [Cargo.lock](engine/Cargo.lock)。发布二进制前应随附对应依赖的许可和声明。旧版本的[第三方声明](docs/THIRD-PARTY-NOTICES)和[旧核心许可证](archive/sing-box-LICENSE)保留原文。[外部分流数据](https://github.com/MetaCubeX/meta-rules-dat)遵循来源项目的许可证。
 
 </details>
 
