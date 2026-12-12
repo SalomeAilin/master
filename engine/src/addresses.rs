@@ -8,16 +8,16 @@ use std::{
 };
 
 // A pair stores the inclusive endpoints of one canonical IPv4 prefix.
-type Prefix = (u32, u32);
-const GUARD: Ipv4Addr = Ipv4Addr::new(163, 181, 253, 200);
-const HEALTH: [Ipv4Addr; 5] = [
+pub(crate) type Prefix = (u32, u32);
+pub(crate) const GUARD: Ipv4Addr = Ipv4Addr::new(163, 181, 253, 200);
+pub(crate) const HEALTH: [Ipv4Addr; 5] = [
     Ipv4Addr::new(223, 5, 5, 5),
     Ipv4Addr::new(119, 29, 29, 29),
     Ipv4Addr::new(124, 237, 177, 164),
     Ipv4Addr::new(139, 159, 241, 37),
     Ipv4Addr::new(8, 134, 50, 24),
 ];
-const WIFI: [Ipv4Addr; 3] = [
+pub(crate) const WIFI: [Ipv4Addr; 3] = [
     Ipv4Addr::new(1, 1, 1, 1),
     Ipv4Addr::new(8, 8, 8, 8),
     Ipv4Addr::new(208, 67, 222, 222),
@@ -125,7 +125,7 @@ fn target(data: &[u8]) -> Result<Ranges> {
     Ok(ranges)
 }
 
-fn prefixes(data: &[u8]) -> Result<Vec<Prefix>> {
+pub(crate) fn prefixes(data: &[u8]) -> Result<Vec<Prefix>> {
     let mut list = Vec::new();
     for line in std::str::from_utf8(data)?.lines() {
         let text = line.split('#').next().unwrap_or("").trim();
@@ -184,13 +184,13 @@ fn diff(from: &[Prefix], existing: &[Prefix], extra: &[Prefix]) -> Vec<Prefix> {
     out
 }
 
-struct Plan {
-    next: Vec<Prefix>,
-    add: Vec<Prefix>,
-    retire: Vec<Prefix>,
-    changed: u64,
+pub(crate) struct Plan {
+    pub next: Vec<Prefix>,
+    pub add: Vec<Prefix>,
+    pub retire: Vec<Prefix>,
+    pub changed: u64,
 }
-fn plan(base: &[u8], extra: &[u8], source: &[u8]) -> Result<Plan> {
+pub(crate) fn plan(base: &[u8], extra: &[u8], source: &[u8]) -> Result<Plan> {
     let old = prefixes(base)?;
     let extra = prefixes(extra)?;
     let target = target(source)?;

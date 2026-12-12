@@ -172,6 +172,9 @@ impl Interface {
         Self::snapshot(iface, index(&name)?, libc::AF_INET)
     }
 
+    pub(crate) fn has_address(&self, ip: std::net::Ipv4Addr) -> bool {
+        self.addresses.iter().any(|(a, _)| *a == u32::from(ip))
+    }
     pub async fn datagram(&self, iface: &str, to: SocketAddrV4) -> Result<UdpSocket> {
         let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await?;
         let fd = SockRef::from(&socket);

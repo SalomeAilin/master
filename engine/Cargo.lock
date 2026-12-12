@@ -522,8 +522,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "network-domain-proxy"
-version = "0.4.2"
+name = "network-domain-engine"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -541,6 +541,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-native-tls",
+ "url",
 ]
 
 [[package]]

@@ -1,0 +1,564 @@
+use super::*;
+use crate::rejects::{Block, Blocks};
+use routes::{Guard, Route};
+use std::cell::{Cell, RefCell};
+
+fn tmp() -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()?)
+}
+pub(super) fn config() -> Service {
+    let home = "/Users/test".to_owned();
+    Service {
+        version: 2,
+        engine_config: PROXY.into(),
+        status: service::User {
+            user: "test".into(),
+            output: format!("{home}/status.html"),
+            state: format!("{home}/state"),
+            log: format!("{home}/log"),
+            home,
+        },
+        routes: Routes {
+            wired_interface: "en7".into(),
+            wifi_interface: "en8".into(),
+            wired_service: "Ethernet".into(),
+            wifi_service: "Wi-Fi".into(),
+            wired_ip: Ipv4Addr::new(192, 0, 2, 10),
+            dns: Ipv4Addr::new(192, 0, 2, 10),
+            wired_gateway: Ipv4Addr::new(192, 0, 2, 1),
+            wifi_gateway: Ipv4Addr::new(198, 51, 100, 1),
+        },
+    }
+}
+fn ok(out: impl Into<String>) -> Result<Response> {
+    Ok(Response {
+        out: out.into(),
+        ..Default::default()
+    })
+}
+fn route(r: &Route) -> Result<Response> {
+    ok(format!(
+        "gateway: {}\ninterface: {}\nflags: <UP,GATEWAY,STATIC{}>\n",
+        r.gateway,
+        r.interface,
+        if r.reject { ",REJECT" } else { "" }
+    ))
+}
+fn wifi() -> Route {
+    Route {
+        interface: "en8".into(),
+        gateway: "198.51.100.99".into(),
+        reject: false,
+    }
+}
+fn rebound() -> Block {
+    Block {
+        interface: "en8".into(),
+        gateway: Ipv4Addr::new(198, 51, 100, 99),
+    }
+}
+fn local() -> Block {
+    Block {
+        interface: "lo0".into(),
+        gateway: Ipv4Addr::LOCALHOST,
+    }
+}
+#[derive(Default)]
+struct Network {
+    blocks: RefCell<Blocks>,
+    default: RefCell<Option<Route>>,
+    up: Cell<bool>,
+    fail: Cell<Option<(&'static str, usize)>>,
+    mutations: RefCell<Vec<String>>,
+    read_calls: Cell<usize>,
+    replace: Cell<usize>,
+    change_fails: Cell<bool>,
+    shadow: Cell<bool>,
+}
+impl Host for Network {
+    fn up(&self, name: &str, _: Option<Ipv4Addr>) -> Result<bool> {
+        Ok(name == "en7" || self.up.get())
+    }
+    fn blocks(&self) -> Result<Blocks> {
+        self.read_calls.set(self.read_calls.get() + 1);
+        if self.read_calls.get() == self.replace.get() {
+            self.blocks.borrow_mut()[1] = Some(Block {
+                interface: "en4".into(),
+                ..rebound()
+            });
+        }
+        Ok(self.blocks.borrow().clone())
+    }
+    fn exec(&self, a: &[&str], _: u64) -> Result<Response> {
+        match a {
+            ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"] => {
+                ok("12345678-1234-1234-1234-123456789ABC")
+            }
+            ["/usr/sbin/ipconfig", "getpacket", "en8"] => ok("router (ip_mult): {198.51.100.99}"),
+            [ROUTE, "-n", "get", "192.0.2.1"] => ok("interface: en7\nflags: <UP,HOST>"),
+            [ROUTE, "-n", "get", "198.51.100.99"] => ok("interface: en8\nflags: <UP,HOST>"),
+            [ROUTE, "-n", "get", target] => {
+                if let Some(i) = ["8.8.8.8", "208.67.222.222"]
+                    .iter()
+                    .position(|n| n == target)
+                    && let Some(b) = &self.blocks.borrow()[i]
+                    && !self.shadow.get()
+                {
+                    return route(&Route::from(b));
+                }
+                if let Some(r) = self.default.borrow().as_ref() {
+                    return route(r);
+                }
+                Ok(Response {
+                    code: 1,
+                    err: "route: not in table".into(),
+                    ..Default::default()
+                })
+            }
+            [ROUTE, "-n", op, "default", gw, "-ifp", iface] => {
+                self.mutations.borrow_mut().push(a.join(" "));
+                if self.change_fails.get() {
+                    return Ok(Response {
+                        code: 1,
+                        ..Default::default()
+                    });
+                }
+                assert!(matches!(*op, "change" | "add"));
+                self.default.replace(Some(Route {
+                    gateway: gw.to_string(),
+                    interface: iface.to_string(),
+                    reject: false,
+                }));
+                ok("")
+            }
+            [ROUTE, "-n", op, "-net", prefix, gw, ..] => {
+                let i = ["0.0.0.0/1", "128.0.0.0/1"]
+                    .iter()
+                    .position(|n| n == prefix)
+                    .unwrap();
+                self.mutations.borrow_mut().push(a.join(" "));
+                if self.fail.get() == Some((*op, i)) {
+                    self.fail.set(None);
+                    bail!("injected route failure");
+                }
+                let mut table = self.blocks.borrow_mut();
+                match *op {
+                    "delete" => {
+                        assert_eq!(table[i].as_ref().unwrap().gateway.to_string(), *gw);
+                        table[i] = None;
+                    }
+                    "add" => {
+                        ensure!(table[i].is_none(), "existing prefix");
+                        table[i] = Some(local());
+                    }
+                    "change" => {
+                        assert_eq!(table[i], Some(rebound()));
+                        table[i] = Some(local());
+                    }
+                    _ => panic!("unexpected mutation"),
+                }
+                ok("")
+            }
+            _ => panic!("unexpected command {a:?}"),
+        }
+    }
+}
+
+#[test]
+fn disconnect_then_dhcp_rebind_across_worker_restart() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let h = Network::default();
+    let r = config().routes;
+    h.default.replace(Some(wifi()));
+    assert!(!Guard::new(&h, &r, &file).foreign()?);
+    assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+    assert_eq!(*h.default.borrow(), Some(r.wired()));
+    assert!(file.is_file());
+    let ops = h.mutations.take();
+    assert!(
+        ops[0].contains("0.0.0.0/1")
+            && ops[1].contains("128.0.0.0/1")
+            && ops[2].contains("change default")
+    );
+    h.up.set(true);
+    h.blocks.replace([Some(rebound()), Some(rebound())]);
+    assert!(Guard::new(&h, &r, &file).foreign()?);
+    assert_eq!(h.blocks()?, [None, None]);
+    assert_eq!(*h.default.borrow(), Some(wifi()));
+    assert!(!file.exists());
+    let n = h.mutations.borrow().len();
+    assert!(Guard::new(&h, &r, &file).foreign()?);
+    assert_eq!(h.mutations.borrow().len(), n);
+    Ok(())
+}
+
+#[test]
+fn failed_or_partial_barrier_retains_only_proven_prefixes() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let h = Network::default();
+    let r = config().routes;
+    h.fail.set(Some(("add", 1)));
+    assert!(Guard::new(&h, &r, &file).block(None).is_err());
+    let receipt: Value = state(&file)?;
+    assert_eq!(receipt["prefixes"], json!(["0.0.0.0/1"]));
+    Guard::new(&h, &r, &file).block(None)?;
+    h.default.replace(Some(wifi()));
+    h.blocks.replace([Some(rebound()), Some(rebound())]);
+    h.fail.set(Some(("delete", 1)));
+    assert!(
+        Guard::new(&h, &r, &file)
+            .unblock(rebound().gateway)
+            .is_err()
+    );
+    assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+    Guard::new(&h, &r, &file).unblock(rebound().gateway)?;
+    assert_eq!(h.blocks()?, [None, None]);
+    Ok(())
+}
+
+#[test]
+fn unknown_or_replaced_routes_cannot_be_claimed() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let h = Network::default();
+    let r = config().routes;
+    h.default.replace(Some(wifi()));
+    h.blocks.replace([Some(rebound()), Some(rebound())]);
+    assert!(
+        Guard::new(&h, &r, &file)
+            .unblock(rebound().gateway)
+            .is_err()
+    );
+    assert!(h.mutations.borrow().is_empty());
+    h.blocks.replace([None, None]);
+    Guard::new(&h, &r, &file).block(None)?;
+    h.replace.set(h.read_calls.get() + 3);
+    assert!(
+        Guard::new(&h, &r, &file)
+            .unblock(rebound().gateway)
+            .is_err()
+    );
+    assert_eq!(h.blocks()?[1].as_ref().unwrap().interface, "en4");
+    assert!(
+        !h.mutations
+            .borrow()
+            .iter()
+            .any(|s| s.contains("delete -net 128."))
+    );
+    Ok(())
+}
+#[test]
+fn corrupt_receipt_does_not_prevent_protection_or_allow_withdrawal() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let h = Network::default();
+    let r = config().routes;
+    h.default.replace(Some(wifi()));
+    for v in [json!(["0.0.0.0/1", "0.0.0.0/1"]), json!(["0.0.0.0/0"])] {
+        save(
+            &file,
+            &json!({"boot":"12345678-1234-1234-1234-123456789ABC","wired":"en7","wifi":"en8","prefixes":v}),
+        )?;
+        assert!(Guard::new(&h, &r, &file).block(None).is_err());
+        assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+        assert!(
+            Guard::new(&h, &r, &file)
+                .unblock(rebound().gateway)
+                .is_err()
+        );
+    }
+    Ok(())
+}
+#[test]
+fn failed_gateway_change_preserves_working_wifi_default() -> Result<()> {
+    let h = Network::default();
+    let r = config().routes;
+    let old = Route {
+        gateway: r.wifi_gateway.to_string(),
+        ..wifi()
+    };
+    h.default.replace(Some(old.clone()));
+    h.change_fails.set(true);
+    assert!(
+        Guard::new(&h, &r, Path::new("unused"))
+            .restore(Some(&old), &wifi())
+            .is_err()
+    );
+    assert_eq!(h.default.take(), Some(old));
+    assert_eq!(h.mutations.take().len(), 1);
+    assert!(routes::parse("gateway: 1.1.1.1\ninterface: en0").is_err());
+    assert!(
+        !routes::parse("gateway: 1.1.1.1\ninterface: en0\nflags: <UP,NOREJECT>")?
+            .0
+            .reject
+    );
+    Ok(())
+}
+#[test]
+fn route_rebuild_retries_and_preserves_arrivals_during_pass() -> Result<()> {
+    let dir = tmp()?;
+    let [pending, active] =
+        ["requested", "active"].map(|n| dir.path().join(n).display().to_string());
+    private(&pending)?;
+    assert!(routes::pass(&pending, &active, || bail!("failure")).is_err());
+    assert!(Path::new(&pending).exists());
+    routes::pass(&pending, &active, || {
+        private(&pending)?;
+        Ok(())
+    })?;
+    assert!(routes::marker([&pending, &active])?);
+    routes::pass(&pending, &active, || Ok(()))?;
+    assert!(!routes::marker([&pending, &active])?);
+    private(&active)?;
+    routes::pass(&pending, &active, || Ok(()))?;
+    assert!(!routes::marker([&pending, &active])?);
+    Ok(())
+}
+#[test]
+fn invalidated_address_policy_cannot_use_a_stale_match() -> Result<()> {
+    let dir = tmp()?;
+    let paths = ["policy", "extra"].map(|n| dir.path().join(n).display().to_string());
+    fs::write(&paths[0], "223.5.5.0/24\n")?;
+    fs::write(&paths[1], "")?;
+    let mut policy = routes::Policy::default();
+    let files = paths.each_ref().map(|p| p.as_str());
+    let ip = "223.5.5.5".parse()?;
+    assert!(policy.allows(files, ip)?);
+    atomic(&paths[0], b"not an address\n", 0o600, false)?;
+    assert!(policy.allows(files, ip).is_err());
+    fs::write(&paths[0], "1.1.1.0/24\n")?;
+    assert!(!policy.allows(files, ip)?);
+    assert!(!policy.allows(files, Ipv4Addr::LOCALHOST)?);
+    Ok(())
+}
+#[test]
+fn dns_correlation_ttl_port_pid_and_bounded_history() -> Result<()> {
+    let mut c = observer::Correlator::default();
+    c.reload("server=/example.com/223.5.5.5")?;
+    let t = Instant::now();
+    let query =
+        |id| format!("network-dns[12]: {id} 127.0.0.1#200 query[A] a.example.com from 127.0.0.1");
+    let answer = "network-dns[12]: 8 127.0.0.1#200 reply edge.net is 223.5.5.5";
+    c.process(&query(8), t);
+    assert!(c.process(&answer.replace("[12]", "[13]"), t).is_none());
+    assert!(c.process(&answer.replace("#200", "#201"), t).is_none());
+    assert_eq!(c.process(answer, t).unwrap().0, "a.example.com");
+    assert!(c.process(answer, t + Duration::from_secs(30)).is_none());
+    for n in 1..=8200 {
+        c.process(&query(n), t);
+    }
+    assert_eq!(c.len(), 4096);
+    c.process("network-dns[12]: log_gap lost=1", t);
+    assert_eq!(c.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn both_service_layouts_roundtrip_and_reject_argument_drift() -> Result<()> {
+    let h = Mac::new()?;
+    let d = tmp()?;
+    for version in [1, 2] {
+        let mut c = config();
+        c.version = version;
+        let jobs = c.jobs();
+        assert_eq!(jobs.len(), 7);
+        for job in jobs.into_iter().chain([service::parent()]) {
+            let filename = d.path().join(job.label());
+            atomic(&filename, &service::plist(&job.0)?, 0o644, false)?;
+            assert_eq!(service::read_plist(&h, filename.to_str().unwrap())?, job.0);
+            let args: Vec<String> = serde_json::from_value(job.0["ProgramArguments"].clone())?;
+            let mut info = service::Launch::parse(&format!(
+                "state = running\npid = 2\nprogram = {}\npath = {}\narguments = {{\n{}\n}}\n",
+                args[0],
+                job.path(),
+                args.join("\n")
+            ));
+            assert!(job.matches(&info));
+            info.args.push("unexpected".into());
+            assert!(!job.matches(&info));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn files_never_follow_links_or_truncate_live_output() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("existing");
+    let alias = d.path().join("other");
+    atomic(&file, b"before", 0o600, true)?;
+    assert!(atomic(&file, b"after", 0o600, true).is_err());
+    std::os::unix::fs::symlink(&file, &alias)?;
+    assert!(private(&alias).is_err());
+    assert!(atomic(&alias, b"after", 0o600, false).is_err());
+    fs::remove_file(&alias)?;
+    fs::hard_link(&file, &alias)?;
+    assert!(private(&alias).is_err());
+    assert_eq!(fs::read(file)?, b"before");
+    Ok(())
+}
+
+#[test]
+fn logs_accept_existing_rotations_without_weakening_state_or_following_links() -> Result<()> {
+    let dir = tmp()?;
+    let file = dir.path().join("job.log");
+    let path = file.to_str().unwrap();
+    for mode in [0o600, 0o640, 0o644] {
+        atomic(path, b"old\n", mode, false)?;
+        writeln!(log_file(path)?, "new")?;
+        assert_eq!(fs::read(path)?, b"old\nnew\n");
+        assert_eq!(fs::metadata(path)?.mode() & 0o777, mode);
+        assert_eq!(private(path).is_ok(), mode == 0o600);
+    }
+    fs::set_permissions(path, Permissions::from_mode(0o666))?;
+    assert!(log_file(path).is_err());
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    fs::hard_link(path, dir.path().join("alias"))?;
+    assert!(log_file(path).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "read-only compatibility check against the existing macOS deployment"]
+fn installed_definitions_read_only() -> Result<()> {
+    let host = Mac::new()?;
+    let read = |label: &str| service::read_plist(&host, &format!("{JOBS}/{label}.plist"));
+    let status = read(STATUS)?;
+    let uid = status["UserName"].as_str().context("no status account")?;
+    let args: Vec<String> = serde_json::from_value(status["ProgramArguments"].clone())?;
+    let value =
+        |arg: &str| -> Result<String> { Ok(flag(&args, arg).context("missing path")?.to_string()) };
+    let dns = read(DNS_LABEL)?;
+    let ip: Ipv4Addr = dns["Sockets"]["DNSUDP"]
+        .as_array()
+        .context("DNS sockets")?
+        .iter()
+        .filter_map(|v| v["SockNodeName"].as_str()?.parse::<Ipv4Addr>().ok())
+        .find(|ip| !ip.is_loopback())
+        .context("missing DNS listener")?;
+    let proxy = crate::config::Config::load(Path::new(PROXY))?;
+    let mut c = config();
+    c.status = service::User {
+        user: uid.to_owned(),
+        home: service::account(Some(uid))?.3,
+        output: value("-output")?,
+        log: value("-log")?,
+        state: value("-state")?,
+    };
+    c.routes.dns = ip;
+    c.routes.wired_ip = ip;
+    c.routes.wired_interface = proxy.domestic.interface;
+    c.routes.wifi_interface = proxy.foreign.interface;
+    c.validate()?;
+    c.installed()?;
+    for j in c.jobs().into_iter().chain([service::parent()]) {
+        let actual = service::read_plist(&host, &j.path())?;
+        if j.0 != actual {
+            let keys =
+                j.0.as_object()
+                    .unwrap()
+                    .keys()
+                    .chain(actual.as_object().unwrap().keys())
+                    .filter(|key| actual[*key] != j.0[*key])
+                    .collect::<HashSet<_>>();
+            bail!("{} changed fields {keys:?}", j.label());
+        }
+        ensure!(j.inspect(&host)?, "{} not loaded", j.label());
+    }
+    let default = routes::lookup(&host, "default")?.context("no default")?;
+    ensure!(
+        default.interface == c.routes.wifi_interface && !default.reject,
+        "unexpected default"
+    );
+    let wired = routes::lookup(&host, "223.5.5.5")?.context("no domestic control route")?;
+    ensure!(
+        wired.interface == c.routes.wired_interface && !wired.reject,
+        "unexpected domestic route"
+    );
+    let table = crate::rejects::wired_prefixes(&wired.interface, wired.gateway.parse()?)?;
+    ensure!(table.values().any(|v| *v), "missing managed static routes");
+    let names = routes::lines(DOMAINS)?;
+    ensure!(
+        !names.is_empty() && names.len() <= 256,
+        "invalid domain count"
+    );
+    ensure!(host.blocks()? == [None, None], "unexpected fallback");
+    println!(
+        "Matched parent and seven loaded definitions, native DNS, static route inventory and default and domestic samples"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "only in a disposable macOS CI VM"]
+fn launchd_accepts_generated_jobs() -> Result<()> {
+    ensure!(
+        uid() == 0
+            && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+            && std::env::var("NETWORK_SPLIT_LAUNCHD_TEST").as_deref() == Ok("1"),
+        "requires isolated CI runner"
+    );
+    let user = std::env::var("SUDO_USER")?;
+    ensure!(
+        service::account(Some(&user))?.0 > 0,
+        "unprivileged runner required"
+    );
+    let h = Mac::new()?;
+    let d = tempfile::Builder::new()
+        .prefix("network-job-test.")
+        .tempdir_in("/private/tmp")?;
+    let mut c = config();
+    c.version = 1;
+    c.status.user = user;
+    for (i, mut job) in c.jobs().into_iter().chain([service::parent()]).enumerate() {
+        let test_user = job.label() == STATUS;
+        let name = format!("com.local.network-split-test.{}.{i}", std::process::id());
+        let map = job.0.as_object_mut().unwrap();
+        map.insert("Label".into(), json!(name));
+        map.insert("ProgramArguments".into(), json!(["/usr/bin/true"]));
+        for k in ["KeepAlive", "RunAtLoad"] {
+            map.insert(k.into(), json!(false));
+        }
+        for k in [
+            "StartInterval",
+            "EnvironmentVariables",
+            "StandardOutPath",
+            "StandardErrorPath",
+        ] {
+            map.remove(k);
+        }
+        if !test_user {
+            map.remove("UserName");
+        }
+        let path = d.path().join(format!("{name}.plist"));
+        atomic(&path, &service::plist(&job.0)?, 0o600, true)?;
+        let path = path.to_str().unwrap();
+        h.run(&["/usr/bin/plutil", "-lint", path])?;
+        ensure!(
+            service::Launch::read(&h, &name)?.is_none(),
+            "test label collision"
+        );
+        h.run(&[LAUNCH, "bootstrap", "system", path])?;
+        let label = format!("system/{name}");
+        let result = (|| -> Result<()> {
+            if test_user {
+                h.run(&[LAUNCH, "kickstart", &label])?;
+                for _ in 0..50 {
+                    let info = service::Launch::read(&h, &name)?.context("test job missing")?;
+                    if info.state == "not running" && info.exit == "0" {
+                        return Ok(());
+                    }
+                    h.wait(Duration::from_millis(100))?;
+                }
+                bail!("test status worker did not exit successfully");
+            }
+            Ok(())
+        })();
+        h.run(&[LAUNCH, "bootout", &label])?;
+        result?;
+    }
+    Ok(())
+}

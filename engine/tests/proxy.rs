@@ -23,7 +23,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const EXE: &str = env!("CARGO_BIN_EXE_network-domain-proxy");
+const EXE: &str = env!("CARGO_BIN_EXE_network-domain-engine");
 const WAIT: Duration = Duration::from_secs(6);
 
 struct Worker(Child);

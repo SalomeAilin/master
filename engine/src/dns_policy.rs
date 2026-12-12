@@ -235,6 +235,15 @@ pub fn check(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn installed(path: &Path, dns: Ipv4Addr) -> Result<()> {
+    let c = Policy::load(path)?;
+    ensure!(
+        c.port == 53 && c.listen == [Ipv4Addr::LOCALHOST, dns],
+        "native DNS listener mismatch"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

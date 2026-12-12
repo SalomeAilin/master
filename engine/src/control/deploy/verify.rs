@@ -1,0 +1,473 @@
+use super::*;
+use hickory_proto::{
+    op::{Message, MessageType, Query, ResponseCode},
+    rr::{Name, RecordType},
+};
+use std::{
+    net::{TcpListener, TcpStream, UdpSocket},
+    os::unix::{fs::chown, process::CommandExt},
+    process::Command,
+};
+
+pub(super) fn proxy(h: &dyn Host, port: u16) -> Result<bool> {
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let until = Instant::now() + Duration::from_secs(15);
+    while TcpStream::connect_timeout(&addr.into(), Duration::from_millis(250)).is_err() {
+        ensure!(
+            Instant::now() < until,
+            "proxy listener did not become ready"
+        );
+        h.wait(Duration::from_millis(100))?;
+    }
+    let url = format!("http://{addr}");
+    for (host, head) in [
+        ("https://www.douyin.com/", false),
+        ("https://github.com/", true),
+    ] {
+        running()?;
+        let mut args = vec![
+            "/usr/bin/curl",
+            "-q",
+            "--proxy",
+            &url,
+            "--noproxy",
+            "",
+            "-fsS",
+            "-o",
+            "/dev/null",
+            "--max-time",
+            "15",
+        ];
+        if head {
+            args.push("--head");
+        }
+        args.push(host);
+        let r = h.exec(&args, 18)?;
+        if matches!(r.code, 5 | 6 | 7 | 18 | 22 | 28 | 35 | 52 | 55 | 56) {
+            return Ok(false);
+        }
+        r.ok()?;
+    }
+    Ok(true)
+}
+fn preflight_proxy(h: &Mac, bin: &str, c: &Service) -> Result<()> {
+    let cfg = crate::config::Config::load(Path::new(PROXY))?;
+    ensure!(
+        cfg.domestic.interface == c.routes.wired_interface
+            && cfg.foreign.interface == c.routes.wifi_interface,
+        "route and proxy interfaces differ"
+    );
+    let tmp = tempfile::Builder::new()
+        .prefix("network-domain-independent-preflight.")
+        .permissions(Permissions::from_mode(0o755))
+        .tempdir_in(DB)?;
+    let dir = tmp.path().canonicalize()?;
+    let data = dir.join("worker");
+    fs::create_dir(&data)?;
+    fs::set_permissions(&data, Permissions::from_mode(0o700))?;
+    chown(&data, Some(NOBODY), Some(0))?;
+    let mut isolated: Value = serde_json::from_slice(&load(PROXY, 4 << 20, Some((0o644, 0)))?)?;
+    let sock = TcpListener::bind("127.0.0.1:0")?;
+    let port = sock.local_addr()?.port();
+    isolated["cache_directory"] = json!(data.join("cache"));
+    isolated["listen"] = json!(sock.local_addr()?.to_string());
+    for src in isolated["rule_sources"]
+        .as_array_mut()
+        .context("missing rules")?
+    {
+        let name = src["kind"].as_str().context("invalid source kind")?;
+        ensure!(
+            matches!(name, "domestic" | "foreign" | "china"),
+            "unknown rule set"
+        );
+        let seed = Path::new(SEEDS).join(format!("{name}.json"));
+        ensure!(
+            src["seed"] == json!(seed),
+            "rule seed differs from production location"
+        );
+        service::trusted(seed.to_str().unwrap(), 0o644)?;
+    }
+    let policy = dir.join("config.json");
+    let log = data.join("service.log");
+    atomic(&policy, &serde_json::to_vec(&isolated)?, 0o644, true)?;
+    let fd = sock.as_raw_fd();
+    ensure!(
+        (3..=1024).contains(&fd),
+        "invalid isolated listener descriptor"
+    );
+    let mut cmd = Command::new(bin);
+    cmd.args(["run", "--listen-fd", &fd.to_string(), "--log-file"])
+        .arg(&log)
+        .arg("-c")
+        .arg(&policy)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                || libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setgid(0) != 0
+                || libc::setuid(NOBODY) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn()?;
+    println!("Isolated proxy pid={} at 127.0.0.1:{port}", child.id());
+    drop(sock);
+    let result = (|| -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            ensure!(
+                child.try_wait()?.is_none(),
+                "candidate exited during startup"
+            );
+            if let Some(text) = optional(load(&log, 2 << 20, Some((0o600, NOBODY))))?
+                && text.split(|&b| b == b'\n').any(|l| {
+                    serde_json::from_slice::<Value>(l).is_ok_and(|v| v["event"] == "started")
+                })
+            {
+                break;
+            }
+            ensure!(Instant::now() < end, "candidate start timeout");
+            h.wait(Duration::from_millis(100))?;
+        }
+        ensure!(
+            proxy(h, port)? && child.try_wait()?.is_none(),
+            "candidate health probes failed"
+        );
+        Ok(())
+    })();
+    if child.try_wait()?.is_none() {
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while child.try_wait()?.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+        }
+    }
+    child.wait()?;
+    tmp.close()?;
+    result
+}
+fn exchange(addr: SocketAddrV4, tcp: bool, q: &Message) -> Result<Message> {
+    let query = q.to_vec()?;
+    let mut bytes = vec![0u8; 65535];
+    let limit = Duration::from_secs(8);
+    let n = if tcp {
+        let mut conn = TcpStream::connect_timeout(&addr.into(), limit)?;
+        conn.set_read_timeout(Some(limit))?;
+        conn.set_write_timeout(Some(limit))?;
+        conn.write_all(&u16::try_from(query.len())?.to_be_bytes())?;
+        conn.write_all(&query)?;
+        let mut size = [0; 2];
+        conn.read_exact(&mut size)?;
+        let n = u16::from_be_bytes(size) as usize;
+        conn.read_exact(&mut bytes[..n])?;
+        n
+    } else {
+        let udp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
+        udp.connect(addr)?;
+        udp.set_read_timeout(Some(limit))?;
+        udp.send(&query)?;
+        udp.recv(&mut bytes)?
+    };
+    let m = crate::dns::decode(&bytes[..n])?;
+    ensure!(
+        m.id() == q.id()
+            && m.message_type() == MessageType::Response
+            && m.queries() == q.queries()
+            && !m.truncated(),
+        "DNS reply mismatch"
+    );
+    Ok(m)
+}
+fn dns(addr: SocketAddrV4) -> Result<bool> {
+    use RecordType::{A, AAAA};
+    for tcp in [false, true] {
+        for (name, kind, positive) in [
+            ("localhost.", A, true),
+            ("www.douyin.com.", A, true),
+            ("github.com.", A, true),
+            ("github.com.", AAAA, false),
+            ("native-dns-preflight.invalid.", A, false),
+        ] {
+            running()?;
+            let mut q = Message::new();
+            q.set_id(getrandom::u32().map_err(|_| anyhow::anyhow!("DNS nonce"))? as u16)
+                .set_recursion_desired(true)
+                .add_query(Query::query(Name::from_ascii(name)?, kind));
+            let m = match exchange(addr, tcp, &q) {
+                Err(e)
+                    if e.downcast_ref::<io::Error>().is_some_and(|v| {
+                        matches!(
+                            v.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::ConnectionReset
+                        )
+                    }) =>
+                {
+                    return Ok(false);
+                }
+                v => v?,
+            };
+            if m.response_code() == ResponseCode::ServFail {
+                return Ok(false);
+            }
+            let code = if name.ends_with(".invalid.") {
+                ResponseCode::NXDomain
+            } else {
+                ResponseCode::NoError
+            };
+            ensure!(
+                m.response_code() == code
+                    && !m.answers().iter().any(|r| r.record_type() == AAAA)
+                    && m.answers().iter().any(|r| r.record_type() == A) == positive,
+                "unexpected DNS response for {name}"
+            );
+        }
+    }
+    Ok(true)
+}
+fn isolated_policy(text: &str, port: u16, log: &Path) -> String {
+    let mut out = format!(
+        "port={port}\nlisten-address=127.0.0.1\nlog-facility={}\n",
+        log.display()
+    );
+    for line in text.lines() {
+        if !["port=", "listen-address=", "log-facility="]
+            .iter()
+            .any(|k| line.trim().starts_with(k))
+        {
+            out += line;
+            out.push('\n');
+        }
+    }
+    out
+}
+fn preflight_dns(h: &Mac, bin: &str, c: &Service) -> Result<()> {
+    let r = &c.routes;
+    crate::dns_policy::installed(Path::new(DNS), r.dns)?;
+    let tmp = tempfile::Builder::new()
+        .prefix("network-native-dns-preflight.")
+        .permissions(Permissions::from_mode(0o755))
+        .tempdir_in(DB)?;
+    let dir = tmp.path().canonicalize()?;
+    let addr = (0..10)
+        .find_map(|_| {
+            let tcp = TcpListener::bind("127.0.0.1:0").ok()?;
+            let udp = UdpSocket::bind(tcp.local_addr().ok()?).ok()?;
+            Some(SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                udp.local_addr().ok()?.port(),
+            ))
+        })
+        .context("no shared TCP and UDP port")?;
+    let log = dir.join("query.log");
+    let startup = dir.join("startup.log");
+    for (file, mode) in [(&log, 0o660), (&startup, 0o600)] {
+        atomic(file, b"", mode, true)?;
+        chown(file, Some(NOBODY), Some(0))?;
+    }
+    let policy = dir.join("policy.conf");
+    let raw = isolated_policy(&fs::read_to_string(DNS)?, addr.port(), &log);
+    atomic(&policy, raw.as_bytes(), 0o644, true)?;
+    let label = format!(
+        "com.local.network-split-dns-preflight.{}",
+        dir.file_name().unwrap().to_string_lossy()
+    );
+    let path = dir.join(format!("{label}.plist"));
+    let socket = |kind: &str| json!([{"SockType":kind,"SockFamily":"IPv4","SockNodeName":"127.0.0.1","SockServiceName":addr.port().to_string(),"SockPassive":true}]);
+    let definition = json!({"Label":label,"UserName":"nobody","RunAtLoad":true,"KeepAlive":false,"ExitTimeOut":10,
+        "StandardOutPath":startup,"StandardErrorPath":startup,"ProgramArguments":[bin,"worker","dns","-policy",policy,"-wired-interface",r.wired_interface,"-wifi-interface",r.wifi_interface],
+        "Sockets":{"DNSUDP":socket("dgram"),"DNSTCP":socket("stream")}});
+    atomic(&path, &service::plist(&definition)?, 0o644, true)?;
+    let job = install::Installed::system(
+        &label,
+        path.to_str().context("invalid preflight path")?,
+        bin,
+    );
+    let result = (|| -> Result<()> {
+        job.start(h)?;
+        ensure!(dns(addr)?, "candidate DNS unavailable");
+        let pid = job.inspect(h)?.context("missing candidate DNS")?.pid;
+        ensure!(
+            pid > 0
+                && h.run(&["/bin/ps", "-p", &pid.to_string(), "-o", "user="])?
+                    .trim()
+                    == "nobody",
+            "unexpected DNS worker identity"
+        );
+        println!("Native DNS preflight pid={pid} user=nobody listener={addr}");
+        Ok(())
+    })();
+    if let Err(e) = job.stop(h) {
+        return Err(e.context(format!(
+            "could not stop DNS preflight, retained {}",
+            tmp.keep().display()
+        )));
+    }
+    tmp.close()?;
+    result
+}
+pub(super) fn preflight(mac: &Mac, bin: &str, c: &Service) -> Result<()> {
+    preflight_proxy(mac, bin, c)?;
+    if c.version == 2 {
+        preflight_dns(mac, bin, c)?;
+    }
+    Ok(())
+}
+
+fn workers(h: &dyn Host, c: &Service, end: Instant) -> Result<()> {
+    let jobs = c.jobs();
+    for _ in 0..90 {
+        running()?;
+        ensure!(Instant::now() < end, "acceptance timeout");
+        let mut ready = true;
+        for job in &jobs {
+            let Some(info) = Launch::read(h, job.label())? else {
+                ready = false;
+                break;
+            };
+            ensure!(
+                job.matches(&info) && matches!(info.exit.as_str(), "" | "0" | "(never exited)"),
+                "unexpected worker state {}",
+                job.label()
+            );
+            ready &= if matches!(job.label(), DNS_LABEL | LEGACY_DNS | PROXY_LABEL | OBSERVER) {
+                info.state == "running" && info.pid > 0
+            } else {
+                info.state == "not running" && info.exit == "0"
+            };
+        }
+        if ready {
+            return Ok(());
+        }
+        h.wait(Duration::from_secs(2))?;
+    }
+    bail!("workers did not become ready")
+}
+fn validated(h: &dyn Host, c: &Service, expected: &str) -> Result<RuntimeState> {
+    c.installed()?;
+    let mut state = runtime(h)?;
+    ensure!(
+        Service::load(CFG, true)? == *c && state.files[BIN] == expected,
+        "installed program or configuration changed"
+    );
+    for path in state.files.keys() {
+        service::trusted(
+            path,
+            match path.as_str() {
+                BIN => 0o755,
+                EXTERNAL => 0o555,
+                CFG => 0o600,
+                _ => 0o644,
+            },
+        )?;
+    }
+    for path in [CHINA, EXTRA, DOMAINS] {
+        state.files.insert(path.into(), digest(path)?);
+    }
+    for j in c.jobs().into_iter().chain([service::parent()]) {
+        ensure!(
+            sha(&service::plist(&j.0)?) == state.files[&j.path()],
+            "job definition changed"
+        );
+    }
+    ensure!(service::parent().inspect(h)?, "missing supervisor");
+    Ok(state)
+}
+fn round(h: &Mac, c: &Service, prior: i64, since: OffsetDateTime, end: Instant) -> Result<bool> {
+    let mut fresh = false;
+    for i in 0..31 {
+        ensure!(Instant::now() < end, "acceptance timeout");
+        let (t, fail) = health::sample()?;
+        if t > 0 && t != prior && fail == 0 {
+            fresh = true;
+            break;
+        }
+        if i < 30 {
+            h.wait(Duration::from_secs(5))?;
+        }
+    }
+    if !fresh {
+        return Ok(false);
+    }
+    for i in 0..46 {
+        ensure!(Instant::now() < end, "acceptance timeout");
+        match status::accept(c, Some(since)) {
+            Ok(true) => break,
+            Ok(false) if i == 45 => return Ok(false),
+            Err(e) if !missing(&e) || i == 45 => return Err(e),
+            _ => h.wait(Duration::from_secs(2))?,
+        }
+    }
+    if c.version == 2 {
+        for ip in [Ipv4Addr::LOCALHOST, c.routes.dns] {
+            if !dns(SocketAddrV4::new(ip, 53))? {
+                return Ok(false);
+            }
+        }
+    }
+    proxy(h, 17890)
+}
+pub(super) fn accept(
+    h: &Mac,
+    c: &Service,
+    hash: &str,
+    mut previous: i64,
+    mut started: OffsetDateTime,
+) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(600);
+    let mut baseline = None;
+    for i in 0..3 {
+        workers(h, c, end)?;
+        let current = validated(h, c, hash)?;
+        if let Some(base) = &baseline {
+            ensure!(*base == current, "runtime changed across acceptance rounds");
+            previous = health::sample()?.0;
+            ensure!(previous > 0, "missing health baseline");
+            started = OffsetDateTime::now_utc();
+            let j = c
+                .jobs()
+                .into_iter()
+                .find(|j| j.label() == STATUS)
+                .context("status job missing")?;
+            let v = Launch::read(h, STATUS)?.context("missing status worker")?;
+            ensure!(
+                j.matches(&v) && v.state == "not running" && v.exit == "0",
+                "status task not ready"
+            );
+            h.run(&[LAUNCH, "kickstart", &format!("system/{STATUS}")])?;
+        } else {
+            baseline = Some(current);
+        }
+        let passed = round(h, c, previous, started, end)?;
+        workers(h, c, end)?;
+        ensure!(
+            baseline.as_ref() == Some(&validated(h, c, hash)?),
+            "runtime changed during acceptance"
+        );
+        running()?;
+        ensure!(Instant::now() < end, "acceptance timed out");
+        if passed {
+            println!("Complete acceptance round {}/3 passed", i + 1);
+            return Ok(());
+        }
+        if i < 2 {
+            h.wait(Duration::from_secs(5))?;
+        }
+    }
+    bail!("three acceptance rounds failed")
+}
