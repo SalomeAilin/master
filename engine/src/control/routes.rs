@@ -592,6 +592,11 @@ impl Policy {
         if pending() || !self.allows([CHINA, EXTRA], ip)? {
             return Ok(false);
         }
+        // Only skip the command when a fresh kernel reply confirms the exact
+        // wired path. Every repair still uses the original checks and readback.
+        if h.confirms_wired(ip, r) {
+            return Ok(false);
+        }
         let ip = ip.to_string();
         let changed = ensure_host(h, &ip, &r.wired())?;
         if changed && scan {

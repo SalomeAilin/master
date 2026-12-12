@@ -43,6 +43,13 @@ pub struct Plan {
     pub ips: Vec<Ipv4Addr>,
 }
 
+// Capture both endpoints once for the log, the SOCKS reply and the HTTP pool.
+pub struct Connected {
+    pub stream: TcpStream,
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+}
+
 impl Engine {
     pub fn new(c: Config, rules: Rules, log: Rc<Log>) -> Result<Self> {
         Ok(Self {
@@ -119,7 +126,7 @@ impl Engine {
         })
     }
 
-    pub async fn connect(&self, id: u64, p: Plan) -> Result<TcpStream> {
+    pub async fn connect(&self, id: u64, p: Plan) -> Result<Connected> {
         let line = self.outbound(p.line);
         let (stream, metrics) = nodes::connect(
             &line.nodes,
@@ -131,15 +138,20 @@ impl Engine {
             p.ips,
         )
         .await?;
-        self.log.emit(Event::Connected {
-            id,
+        let socket = Connected {
             source: stream.local_addr()?,
             destination: stream.peer_addr()?,
+            stream,
+        };
+        self.log.emit(Event::Connected {
+            id,
+            source: socket.source,
+            destination: socket.destination,
             outbound: p.line,
             reused: false,
             timing: Some(metrics),
         });
-        Ok(stream)
+        Ok(socket)
     }
 
     async fn update(self: Rc<Self>, source: Source, interval: Duration) {
@@ -187,22 +199,22 @@ impl Engine {
                 return Ok(());
             }
         };
-        let stream = match self.connect(id, plan).await {
-            Ok(stream) => stream,
+        let socket = match self.connect(id, plan).await {
+            Ok(socket) => socket,
             Err(e) => {
                 self.reject(id, &e);
                 reply(&mut client, 5).await?;
                 return Ok(());
             }
         };
-        let SocketAddr::V4(bound) = stream.local_addr()? else {
+        let SocketAddr::V4(bound) = socket.source else {
             return reply(&mut client, 1).await;
         };
         let mut response = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         response[4..8].copy_from_slice(&bound.ip().octets());
         response[8..].copy_from_slice(&bound.port().to_be_bytes());
         client.write_all(&response).await?;
-        tunnel(client, stream).await?;
+        tunnel(client, socket.stream).await?;
         Ok(())
     }
 

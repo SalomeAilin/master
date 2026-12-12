@@ -508,6 +508,47 @@ fn logs_accept_existing_rotations_without_weakening_state_or_following_links() -
 }
 
 #[test]
+#[ignore = "compare live route queries without changing any routes"]
+fn route_confirmation_batch() -> Result<()> {
+    let mac = Mac::new()?;
+    let mut r = config().routes;
+    let targets = crate::addresses::HEALTH;
+    let lookup = |ip: Ipv4Addr| routes::lookup(&mac, &ip.to_string())?.context("missing route");
+    let expected = lookup(targets[0])?;
+    ensure!(!expected.reject, "rejected control target");
+    r.wired_interface = expected.interface.clone();
+    r.wired_gateway = expected.gateway.parse()?;
+    for ip in targets {
+        ensure!(lookup(ip)? == expected, "control paths differ");
+        ensure!(
+            crate::rejects::confirms(ip, &r.wired_interface, r.wired_gateway)?,
+            "route mismatch"
+        );
+        ensure!(
+            !crate::rejects::confirms(ip, "missing", r.wired_gateway)?,
+            "wrong interface"
+        );
+    }
+    for native in [false, true, true, false] {
+        let mut fallback = 0;
+        let start = Instant::now();
+        for i in 0..512 {
+            let ip = targets[i % targets.len()];
+            if native && mac.confirms_wired(ip, &r) {
+                continue;
+            }
+            fallback += usize::from(native);
+            ensure!(lookup(ip)? == expected, "route changed during sample");
+        }
+        println!(
+            "native={native} checks=512 total_us={} fallback={fallback}",
+            start.elapsed().as_micros()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "read-only compatibility check against the existing macOS deployment"]
 fn installed_definitions_read_only() -> Result<()> {
     health::check_lock()?;

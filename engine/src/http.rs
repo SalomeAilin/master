@@ -158,7 +158,7 @@ async fn request(
         .resolve(id, auth.host(), auth.port_u16().unwrap_or(80))
         .await?;
     if connect {
-        let mut upstream = engine.connect(id, p).await?;
+        let mut upstream = engine.connect(id, p).await?.stream;
         let client = upgrade::on(&mut req);
         spawn_local(async move {
             let _permit = permit;
@@ -187,10 +187,8 @@ async fn request(
         entry
     } else {
         let (host, port, line) = (p.host.clone(), p.port, p.line);
-        let stream = engine.connect(id, p).await?;
-        let source = stream.local_addr()?;
-        let dest = stream.peer_addr()?;
-        let (tx, conn) = http1::handshake(TokioIo::new(stream)).await?;
+        let socket = engine.connect(id, p).await?;
+        let (tx, conn) = http1::handshake(TokioIo::new(socket.stream)).await?;
         spawn_local(async move {
             let _ = conn.with_upgrades().await;
         });
@@ -199,8 +197,8 @@ async fn request(
             host,
             port,
             line,
-            source,
-            dest,
+            source: socket.source,
+            dest: socket.destination,
             used: Instant::now(),
         }
     };
@@ -255,7 +253,7 @@ async fn immediate(
     let result = {
         let open = async {
             let plan = engine.resolve(id, host, port).await?;
-            engine.connect(id, plan).await
+            engine.connect(id, plan).await.map(|c| c.stream)
         };
         tokio::pin!(open);
         let mut one = [0];

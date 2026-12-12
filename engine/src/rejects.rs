@@ -1,4 +1,4 @@
-//! Read the two IPv4 reject prefixes directly from Darwin's routing table.
+//! Read IPv4 routes directly from Darwin's routing table.
 //! A host lookup alone can hide a /1 behind a more specific route.
 use anyhow::{Context, Result, bail, ensure};
 use libc::{self as sys, rt_msghdr as Header};
@@ -119,6 +119,113 @@ fn read_entry<'a>(table: &mut &'a [u8]) -> Result<RibEntry<'a>> {
     })
 }
 
+fn netmask(raw: &[u8]) -> Result<u32> {
+    ensure!(raw.len() > 4, "missing route netmask");
+    let mut octets = [0; 4];
+    let n = (raw.len() - 4).min(4);
+    octets[..n].copy_from_slice(&raw[4..4 + n]);
+    let mask = u32::from_be_bytes(octets);
+    ensure!(
+        mask != 0 && mask.leading_ones() + mask.trailing_zeros() == 32,
+        "invalid route mask"
+    );
+    Ok(mask)
+}
+
+// One unscoped RTM_GET per check. Never reuse a result across DNS answers,
+// even if the same peer was reachable on the wired interface a moment ago.
+pub(crate) fn confirms(ip: Ipv4Addr, iface: &str, gateway: Ipv4Addr) -> Result<bool> {
+    use socket2::{Domain, Socket, Type};
+    use std::{
+        io::{Read, Write},
+        sync::atomic::{AtomicI32, Ordering},
+    };
+    static SEQ: AtomicI32 = AtomicI32::new(1);
+    const DST: usize = size_of::<Header>();
+    const IFP: usize = DST + size_of::<sys::sockaddr_in>();
+    const SIZE: usize = IFP + size_of::<sys::sockaddr_dl>();
+    let mut query = [0u8; SIZE];
+    query[..2].copy_from_slice(&(SIZE as u16).to_ne_bytes());
+    query[offset_of!(Header, rtm_version)] = sys::RTM_VERSION as u8;
+    query[offset_of!(Header, rtm_type)] = sys::RTM_GET as u8;
+    let pid = std::process::id() as i32;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    for (offset, value) in [
+        (
+            offset_of!(Header, rtm_flags),
+            sys::RTF_UP | sys::RTF_GATEWAY | sys::RTF_HOST,
+        ),
+        (offset_of!(Header, rtm_addrs), sys::RTA_DST | sys::RTA_IFP),
+        (offset_of!(Header, rtm_pid), pid),
+        (offset_of!(Header, rtm_seq), seq),
+    ] {
+        query[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    query[DST] = size_of::<sys::sockaddr_in>() as u8;
+    query[DST + 1] = sys::AF_INET as u8;
+    query[DST + 4..DST + 8].copy_from_slice(&ip.octets());
+    query[IFP] = size_of::<sys::sockaddr_dl>() as u8;
+    query[IFP + 1] = sys::AF_LINK as u8;
+    let mut sock = Socket::new(Domain::from(sys::PF_ROUTE), Type::from(sys::SOCK_RAW), None)?;
+    sock.set_nonblocking(true)?;
+    ensure!(sock.write(&query)? == SIZE, "short route query");
+    // An asynchronous notification or a delayed reply is inconclusive. The
+    // caller falls back to /sbin/route instead of waiting on a routing socket.
+    let mut reply = [0u8; 1024];
+    let n = sock.read(&mut reply)?;
+    matches_reply(&reply[..n], pid, seq, ip, iface, gateway)
+}
+
+fn matches_reply(
+    raw: &[u8],
+    pid: i32,
+    seq: i32,
+    ip: Ipv4Addr,
+    iface: &str,
+    gateway: Ipv4Addr,
+) -> Result<bool> {
+    let mut rest = raw;
+    let RibEntry {
+        flags,
+        index,
+        fields,
+        values,
+    } = read_entry(&mut rest)?;
+    let field = |at| i32::from_ne_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+    let required = sys::RTF_UP | sys::RTF_GATEWAY | sys::RTF_DONE;
+    let allowed =
+        (KNOWN & !sys::RTF_REJECT) | sys::RTF_HOST | sys::RTF_IFSCOPE | sys::RTF_WASCLONED;
+    if !rest.is_empty()
+        || field(offset_of!(Header, rtm_pid)) != pid
+        || field(offset_of!(Header, rtm_seq)) != seq
+        || flags & required != required
+        || flags & !allowed != 0
+        || fields
+            & !(sys::RTA_DST | sys::RTA_GATEWAY | sys::RTA_NETMASK | sys::RTA_IFP | sys::RTA_IFA)
+            != 0
+    {
+        return Ok(false);
+    }
+    let link = values[sys::RTAX_IFP as usize];
+    if index == 0
+        || link.len() < 8
+        || link[1] as i32 != sys::AF_LINK
+        || u16::from_ne_bytes([link[2], link[3]]) != index
+        || link.get(8..8 + link[5] as usize) != Some(iface.as_bytes())
+    {
+        return Ok(false);
+    }
+    let mask = if flags & sys::RTF_HOST != 0 {
+        u32::MAX
+    } else {
+        netmask(values[sys::RTAX_NETMASK as usize])?
+    };
+    Ok(
+        u32::from(address(values[sys::RTAX_DST as usize])?) == u32::from(ip) & mask
+            && address(values[sys::RTAX_GATEWAY as usize])? == gateway,
+    )
+}
+
 pub(crate) fn wired_prefixes(
     device: &str,
     gateway: Ipv4Addr,
@@ -133,8 +240,8 @@ pub(crate) fn wired_prefixes(
         let RibEntry {
             flags,
             index,
-            fields,
             values,
+            ..
         } = read_entry(&mut table)?;
         if flags & (sys::RTF_IFSCOPE | sys::RTF_WASCLONED) != 0 || flags & sys::RTF_GATEWAY == 0 {
             continue;
@@ -146,20 +253,7 @@ pub(crate) fn wired_prefixes(
             if dst == 0 {
                 continue;
             }
-            let mask = values[sys::RTAX_NETMASK as usize];
-            ensure!(
-                fields & sys::RTA_NETMASK != 0 && mask.len() > 4,
-                "missing route netmask"
-            );
-            let mut raw = [0; 4];
-            let n = (mask.len() - 4).min(4);
-            raw[..n].copy_from_slice(&mask[4..4 + n]);
-            let mask = u32::from_be_bytes(raw);
-            ensure!(
-                mask != 0 && mask.leading_ones() + mask.trailing_zeros() == 32,
-                "invalid route mask"
-            );
-            mask
+            netmask(values[sys::RTAX_NETMASK as usize])?
         };
         let required = sys::RTF_STATIC | sys::RTF_UP | sys::RTF_GATEWAY;
         let allowed = (KNOWN & !sys::RTF_REJECT) | sys::RTF_HOST;
@@ -272,6 +366,68 @@ mod tests {
             7 => Ok("en1".into()),
             _ => bail!("unknown index"),
         }
+    }
+    #[test]
+    fn confirmation_requires_the_same_request_and_usable_path() {
+        let mut raw = fixture(
+            false,
+            7,
+            sys::RTF_UP | sys::RTF_GATEWAY | sys::RTF_DONE,
+            402,
+        );
+        raw[12] |= sys::RTA_IFP as u8;
+        raw[16..20].copy_from_slice(&123i32.to_ne_bytes());
+        raw[20..24].copy_from_slice(&45i32.to_ne_bytes());
+        raw.extend_from_slice(&[
+            12,
+            sys::AF_LINK as u8,
+            7,
+            0,
+            0,
+            3,
+            0,
+            0,
+            b'e',
+            b'n',
+            b'1',
+            0,
+        ]);
+        let len = raw.len() as u16;
+        raw[..2].copy_from_slice(&len.to_ne_bytes());
+        let ok = |buf: &[u8]| {
+            matches_reply(
+                buf,
+                123,
+                45,
+                Ipv4Addr::new(12, 1, 2, 3),
+                "en1",
+                Ipv4Addr::new(198, 51, 100, 1),
+            )
+            .unwrap_or(false)
+        };
+        assert!(ok(&raw));
+        for n in 0..raw.len() {
+            assert!(!ok(&raw[..n]));
+        }
+        for i in [
+            2,
+            3,
+            4,
+            8,
+            16,
+            20,
+            24,
+            size_of::<Header>() + 4,
+            size_of::<Header>() + 20,
+            raw.len() - 10,
+            raw.len() - 3,
+        ] {
+            let mut other = raw.clone();
+            other[i] ^= 1;
+            assert!(!ok(&other), "changed byte {i}");
+        }
+        raw[8] |= sys::RTF_REJECT as u8;
+        assert!(!ok(&raw));
     }
     #[test]
     fn reconnected_route_and_usage_402_are_not_a_kernel_error() -> Result<()> {

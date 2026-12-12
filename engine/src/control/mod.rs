@@ -307,6 +307,9 @@ impl Response {
 }
 
 trait Host {
+    fn confirms_wired(&self, _ip: Ipv4Addr, _r: &Routes) -> bool {
+        false
+    }
     fn exec(&self, args: &[&str], seconds: u64) -> Result<Response>;
     fn run(&self, args: &[&str]) -> Result<String> {
         self.exec(args, 8)?
@@ -460,6 +463,9 @@ impl Mac {
     }
 }
 impl Host for Mac {
+    fn confirms_wired(&self, ip: Ipv4Addr, r: &Routes) -> bool {
+        crate::rejects::confirms(ip, &r.wired_interface, r.wired_gateway).unwrap_or(false)
+    }
     fn exec(&self, args: &[&str], seconds: u64) -> Result<Response> {
         self.pipe(args, seconds, &[])
     }

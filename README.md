@@ -2,9 +2,28 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-12，Rust 0.5.4。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-12，Rust 0.5.5。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.5 减少了确认现有路由的耗时。** 国内路由巡检和 DNS 观察器用 Darwin 的 `RTM_GET` 逐次读取内核路由。只有回执与查询匹配、目标落在返回网段内、网卡和网关都正确时，才省去启动 `/sbin/route` 的开销。其余情况沿用原命令核查，修复后的复查和 Wi-Fi 断线保护流程不变。
+
+在同一台 Mac 上用 5 个固定国内目标重复做 6 组对照，每组 512 次只读查询，两个方法交替先行。每批耗时中位数从 366.33 毫秒降至 1.29 毫秒，约快 284 倍。该计时只包括确认已有路由，不含文件锁、域名解析、修改路由、新建代理连接或网站访问。
+
+隧道转发只在写入受阻时保留待发数据。连接日志、SOCKS5 回复和 HTTP 连接池复用同一次拨号取得的端点。逐条日志仍在原位置写入。
+
+**0.5.4 与 0.5.5 的回环对照。** 使用同一客户端、规则和固定 DNS 答案，做 6 组测试，组间至少等 32 秒，轮换版本和并发数的先后顺序。每个样本包含 4 批，每批新建 512 条连接，两种协议各半。以下是各项指标的中位数。CPU 时间取代理子进程从启动到退出的总量除以 4，包含启动开销。
+
+| 每批 512 条连接 | 0.5.4 | 0.5.5 |
+|---|---:|---:|
+| 8 路并发耗时 | 33.84 ms | 32.84 ms |
+| 8 路每秒完成连接数 | 15,128 | 15,592 |
+| 8 路代理 CPU 时间 | 32.11 ms | 32.13 ms |
+| 64 路并发耗时 | 30.60 ms | 30.74 ms |
+| 64 路每秒完成连接数 | 16,731 | 16,655 |
+| 64 路单连接 P95 耗时 | 4.33 ms | 4.48 ms |
+
+共核对 49,152 条连接的选路、数据和日志，未发现错误。每批日志约 260 KiB。两个并发档位没有一致的提速。另做两轮各保持 128 条隧道的对照，传输 4 轮后，代理进程常驻内存从约 22.34 MiB 降至 13.98 MiB。以上测试没有使用外网站点。
 
 节点选择按当前 DNS 答案扫描一次，按历史耗时、失败退避和切换阈值确定首选。首连失败后才排序剩余地址。每八次请求的探索、同耗时的 DNS 顺序和网卡变化后的历史清空仍然有效。域名规则集中存储，DNS 并发请求按出口分别合并，过期记录在查询时分批回收。
 
@@ -228,7 +247,9 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
 
 `cached_packets` 使用 1、8、64 条 A 记录，对照复制记录后重新编码与复用报文两种处理方式。先逐字节比对输出，再交替测量六轮，每轮 20,000 次。计时只覆盖缓存答复的生成，不包含缓存查找、日志写入、网络往返或代理连接。
 
-`nodes::select_batch` 固定 DNS 答案和历史样本，测量首选地址的计算。连接测试另起代理进程，8 个客户端并发处理每批 512 条连接，CONNECT 和 SOCKS5 各半，连续运行 4 批。逐条核对出口选择和 1 KiB 回传，并检查日志数量。只比较已知来源的两个测试程序时，`SPLIT_BENCH_PROGRAM` 可指定另一版 Rust 测试程序的绝对路径。多组对照应交换先后顺序，等待回环连接回收后再开始下一组。
+`nodes::select_batch` 固定 DNS 答案和历史样本，测量首选地址的计算。连接测试另起代理进程，每批 512 条连接，CONNECT 和 SOCKS5 各半，连续运行 4 批。逐条核对出口选择、1 KiB 回传和同一编号下的三条日志。用 `SPLIT_BENCH_WORKERS` 选择 1 至 128 个并发客户端，默认 8 个。只比较已知来源的两个测试程序时，`SPLIT_BENCH_PROGRAM` 可指定另一版 Rust 测试程序的绝对路径。多组对照应交换先后顺序，等待回环连接回收后再开始下一组。
+
+在 `engine/` 下运行 `SPLIT_BENCH_ROUNDS=60 cargo test --locked --offline --release --bin network-domain-engine -- --ignored --exact batch::held_tunnels --nocapture`，保持 128 条回环隧道约 60 秒。每轮逐条核对双向各 32 KiB 的内容，记录单独代理进程的常驻内存。已安装双线服务的 Mac 可另跑 `control::tests::route_confirmation_batch`，用同样的测试参数比较两种本机路由查询。该测试要求国内检测目标已使用同一网关，不改写路由。
 
 [GitHub 检查](.github/workflows/checks.yml) 在一次性 macOS 运行器上验证 Rust 构建、服务定义和 DNS 套接字交接。测试给任务换上临时标签，使用无业务行为的程序验证注册。另一次测试由 launchd 将临时低端口交给 nobody，验证 UDP、TCP 回答和日志，再卸载任务。
 

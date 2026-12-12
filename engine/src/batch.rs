@@ -76,6 +76,32 @@ fn prepare(dir: &Path, listen: SocketAddr) -> Result<Vec<String>> {
 }
 
 struct Worker(Child);
+impl Worker {
+    fn rss(&self) -> Result<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let len = size_of::<libc::proc_taskinfo>() as i32;
+        // Query only the child that owns the proxy. Exclude the load generator.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                self.0.id() as i32,
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                len,
+            )
+        };
+        ensure!(n == len, "incomplete task statistics");
+        Ok(unsafe { info.assume_init() }.pti_resident_size)
+    }
+    fn stop(&mut self) -> Result<()> {
+        // The worker installed its signal handler before acknowledging startup.
+        unsafe {
+            libc::kill(self.0.id() as i32, libc::SIGINT);
+        }
+        ensure!(self.0.wait()?.success(), "proxy test worker failed");
+        Ok(())
+    }
+}
 impl Drop for Worker {
     fn drop(&mut self) {
         if self.0.try_wait().is_ok_and(|s| s.is_none()) {
@@ -175,12 +201,19 @@ async fn echo(server: TcpListener) -> Result<()> {
     }
 }
 
-fn run(addr: SocketAddr, names: &[String]) -> Result<()> {
+fn run(
+    addr: SocketAddr,
+    names: &[String],
+    clients: usize,
+    latencies: &mut Vec<Duration>,
+) -> Result<()> {
     thread::scope(|scope| {
-        let workers: Vec<_> = (0..8)
+        let workers: Vec<_> = (0..clients)
             .map(|n| {
-                scope.spawn(move || -> Result<()> {
-                    for i in (n..512).step_by(8) {
+                scope.spawn(move || -> Result<Vec<Duration>> {
+                    let mut elapsed = Vec::with_capacity(names.len().div_ceil(clients));
+                    for i in (n..names.len()).step_by(clients) {
+                        let start = Instant::now();
                         let mut client = open(addr, &names[i], i % 2 == 1)?;
                         client.write_all(&PAYLOAD)?;
                         let mut reply = [0; 1024];
@@ -189,13 +222,14 @@ fn run(addr: SocketAddr, names: &[String]) -> Result<()> {
                             reply == PAYLOAD && client.read(&mut reply[..1])? == 0,
                             "echo mismatch"
                         );
+                        elapsed.push(start.elapsed());
                     }
-                    Ok(())
+                    Ok(elapsed)
                 })
             })
             .collect();
         for w in workers {
-            w.join().expect("benchmark client panic")?;
+            latencies.extend(w.join().expect("benchmark client panic")?);
         }
         Ok(())
     })
@@ -204,6 +238,8 @@ fn run(addr: SocketAddr, names: &[String]) -> Result<()> {
 #[test]
 #[ignore = "explicit loopback benchmark"]
 fn connections() -> Result<()> {
+    let clients = env::var("SPLIT_BENCH_WORKERS").map_or(Ok(8), |v| v.parse::<usize>())?;
+    ensure!((1..=128).contains(&clients), "invalid client count");
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
@@ -220,29 +256,104 @@ fn connections() -> Result<()> {
                 tokio::select! {r=echo(server)=>r,_=end=>Ok(())}
             })
     });
+    let mut latencies = Vec::with_capacity(2048);
     let start = Instant::now();
     for _ in 0..4 {
-        run(addr, &names)?;
+        run(addr, &names, clients, &mut latencies)?;
     }
     let duration = start.elapsed();
     let _ = stop.send(());
     echo.join().expect("echo service panic")?;
-    // This is our own unreaped subprocess, which installed its signal handler
-    // before acknowledging startup. The worker has a separate 90 second limit.
-    unsafe {
-        libc::kill(worker.0.id() as i32, libc::SIGINT);
-    }
-    ensure!(worker.0.wait()?.success(), "proxy test worker failed");
+    let rss = worker.rss()?;
+    worker.stop()?;
+    // Run this test alone so the child totals include only the proxy process.
+    let mut stats = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    ensure!(
+        unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, stats.as_mut_ptr()) } == 0,
+        "missing child usage"
+    );
+    let stats = unsafe { stats.assume_init() };
+    let micros = |t: libc::timeval| t.tv_sec * 1_000_000 + i64::from(t.tv_usec);
+    latencies.sort_unstable();
+    ensure!(latencies.len() == 2048, "incomplete samples");
     let log = fs::read_to_string(dir.path().join("service.log"))?;
-    for event in ["incoming", "route", "connected"] {
+    let mut events = [0u8; 2048];
+    for line in log.lines() {
+        let v: Value = serde_json::from_str(line)?;
+        if v["event"] == "started" {
+            continue;
+        }
+        let id = v["id"].as_u64().context("missing log id")?;
+        ensure!((1..=2048).contains(&id), "unexpected connection id");
+        let state = &mut events[id as usize - 1];
+        let order = ["incoming", "route", "connected"];
         ensure!(
-            log.matches(&format!("\"event\":\"{event}\"")).count() == 2048,
-            "incomplete {event} log"
+            order.get(*state as usize).copied()
+                == Some(v["event"].as_str().context("missing event")?),
+            "missing or duplicate event"
         );
+        *state += 1;
     }
+    ensure!(events.iter().all(|&n| n == 3), "incomplete connection log");
     println!(
-        "batch_ns={} connections=512 batches=4",
-        duration.as_nanos() / 4
+        "batch_ns={} connections=512 batches=4 workers={clients} p95_us={} cpu_us={} rss_bytes={rss} log_bytes={}",
+        duration.as_nanos() / 4,
+        latencies[(latencies.len() * 95).div_ceil(100) - 1].as_micros(),
+        micros(stats.ru_utime) + micros(stats.ru_stime),
+        log.len()
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "bounded loopback test of idle and active tunnel memory"]
+fn held_tunnels() -> Result<()> {
+    let rounds = env::var("SPLIT_BENCH_ROUNDS").map_or(Ok(4), |s| s.parse::<usize>())?;
+    ensure!((1..=60).contains(&rounds), "invalid round count");
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let names = prepare(dir.path(), addr)?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let mut worker = start(dir.path(), &listener, server.local_addr()?)?;
+    drop(listener);
+    let mut peers = Vec::with_capacity(128);
+    let empty = worker.rss()?;
+    for (i, name) in names.iter().take(128).enumerate() {
+        let client = open(addr, name, i % 2 == 1)?;
+        let peer = server.accept()?.0;
+        peer.set_nodelay(true)?;
+        peer.set_read_timeout(Some(Duration::from_secs(5)))?;
+        peer.set_write_timeout(Some(Duration::from_secs(5)))?;
+        peers.push((client, peer));
+    }
+    println!("tunnels=128 idle_rss={empty} held_rss={}", worker.rss()?);
+    let mut body = [0u8; 32768];
+    let mut output = [0u8; 32768];
+    let start = Instant::now();
+    for n in 0..rounds {
+        let at = Instant::now();
+        for (i, (client, peer)) in peers.iter_mut().enumerate() {
+            body.fill(i as u8);
+            body[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            client.write_all(&body)?;
+            peer.read_exact(&mut output)?;
+            ensure!(output == body, "upload mismatch");
+            output[8] ^= 255;
+            peer.write_all(&output)?;
+            client.read_exact(&mut output)?;
+            body[8] ^= 255;
+            ensure!(output == body, "download mismatch");
+        }
+        println!(
+            "round={n} transfer_us={} rss_bytes={}",
+            at.elapsed().as_micros(),
+            worker.rss()?
+        );
+        if rounds > 4 {
+            thread::sleep(Duration::from_secs((n + 1) as u64).saturating_sub(start.elapsed()));
+        }
+    }
+    drop(peers);
+    worker.stop()
 }
