@@ -165,29 +165,36 @@ func dialMeasured(ctx context.Context, dial func(context.Context, string, string
 	if len(ips) == 0 {
 		return nil, errors.New("empty destination address list")
 	}
-	ctx, cancel := context.WithTimeout(ctx, dialBudget)
-	defer cancel()
+	// Give each attempt one timer. All attempts share the same absolute
+	// cutoff, and WithDeadline also honors a shorter caller deadline.
+	deadline := time.Now().Add(dialBudget)
 	var last error
 	for index, ip := range ips {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		attempt, stop := ctx, context.CancelFunc(func() {})
-		if index < len(ips)-1 {
-			attempt, stop = context.WithTimeout(ctx, dialAttempt)
+		at := time.Now()
+		if !at.Before(deadline) {
+			return nil, context.DeadlineExceeded
 		}
+		until := deadline
+		if index < len(ips)-1 && deadline.Sub(at) > dialAttempt {
+			until = at.Add(dialAttempt)
+		}
+		attempt, stop := context.WithDeadline(ctx, until)
 		started := now()
 		connection, err := dial(attempt, iface, net.JoinHostPort(ip.String(), port))
 		elapsed := max(now().Sub(started), 0)
-		if observe != nil {
-			observe(ip, started, elapsed, err, ctx.Err() == nil && !errors.Is(err, context.Canceled))
-		}
 		stop()
+		active := ctx.Err() == nil && time.Now().Before(deadline)
+		if observe != nil {
+			observe(ip, started, elapsed, err, active && !errors.Is(err, context.Canceled))
+		}
 		if err == nil {
 			return connection, nil
 		}
 		last = err
-		if ctx.Err() != nil {
+		if !active {
 			break
 		}
 	}

@@ -6,6 +6,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/net/route"
 )
 
 func TestUDPPinningAndUnavailableInterface(t *testing.T) {
@@ -71,6 +73,61 @@ func TestTCPAndUDPSocketsKeepTheirKernelInterfaceBinding(t *testing.T) {
 				t.Fatalf("bound index %d, want %d: control %v, getsockopt %v", bound, loop.Index, err, optionErr)
 			}
 		})
+	}
+}
+
+func TestInterfaceSnapshotsVerifyCachedIndex(t *testing.T) {
+	loop, err := net.InterfaceByName("lo0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const missing = "split-missing"
+	interfaceIndices.Store(missing, loop.Index)
+	t.Cleanup(func() { interfaceIndices.Delete(missing); interfaceIndices.Delete(loop.Name) })
+	if _, _, err := interfaceSnapshot(missing, syscall.AF_LINK); err == nil {
+		t.Fatal("accepted a different interface")
+	}
+	interfaceIndices.Store(loop.Name, loop.Index+100000)
+	if id, err := IPv4Fingerprint(loop.Name); err != nil || id == "" {
+		t.Fatal("did not refresh the stale index", err)
+	}
+	link, _, err := interfaceSnapshot(loop.Name, syscall.AF_LINK)
+	if err != nil || link.Index != loop.Index || link.Name != loop.Name {
+		t.Fatal("binding used a stale interface", err)
+	}
+}
+
+func TestIPv4FingerprintCoversAllAddressesAndLinkState(t *testing.T) {
+	link := &route.InterfaceMessage{Index: 1, Flags: syscall.IFF_UP}
+	address := func(last byte) *route.InterfaceAddrMessage {
+		return &route.InterfaceAddrMessage{Index: 1, Addrs: []route.Addr{
+			syscall.RTAX_IFA:     &route.Inet4Addr{IP: [4]byte{192, 0, 2, last}},
+			syscall.RTAX_NETMASK: &route.Inet4Addr{IP: [4]byte{255, 255, 255, 0}},
+		}}
+	}
+	a, b := address(1), address(2)
+	snapshot := func(first, second route.Message) string {
+		id, err := fingerprint(link, []route.Message{first, second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	before := snapshot(a, b)
+	if snapshot(b, a) != before || snapshot(a, address(3)) == before {
+		t.Fatal("incorrect address comparison")
+	}
+	link.Flags |= syscall.IFF_RUNNING
+	if snapshot(a, b) == before {
+		t.Fatal("link state was ignored")
+	}
+	a.Index++
+	if _, err := fingerprint(link, []route.Message{a}); err == nil {
+		t.Fatal("accepted an address for another interface")
+	}
+	link.Flags = 0
+	if _, err := fingerprint(link, []route.Message{b}); err == nil {
+		t.Fatal("accepted a down interface")
 	}
 }
 

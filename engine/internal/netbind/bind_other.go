@@ -19,6 +19,10 @@ func StaticPrefixes(Route) (map[netip.Prefix]bool, error) {
 	return nil, errors.New("macOS routing table required")
 }
 
+func IPv4Fingerprint(string) (string, error) {
+	return "", errors.New("macOS interface binding required")
+}
+
 func Control(string) func(context.Context, string, string, syscall.RawConn) error {
 	return func(context.Context, string, string, syscall.RawConn) error {
 		return errors.New("macOS interface binding required")

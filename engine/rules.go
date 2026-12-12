@@ -213,14 +213,30 @@ func readRules(path string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, maxRuleBytes+1))
 }
 
+func (r *ruleStore) domainSlots(host string) (*atomic.Pointer[domainMatch], *atomic.Pointer[domainMatch]) {
+	h := maphash.String(domainSeed, host)
+	n := uint64(len(r.domains))
+	// An odd step always reaches a different slot in this power-of-two table.
+	return &r.domains[h%n], &r.domains[(h+(h>>32|1))%n]
+}
+
 func (r *ruleStore) domain(host string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	// Cache only the rule decision. An unlisted name still needs fresh
 	// DNS answers and the current address policy on every resolution.
-	slot := &r.domains[maphash.String(domainSeed, host)%uint64(len(r.domains))]
-	if hit := slot.Load(); hit != nil && hit.host == host {
-		return hit.kind
+	primary, alternate := r.domainSlots(host)
+	slot := primary
+	previous := primary.Load()
+	if previous != nil {
+		if previous.host == host {
+			return previous.kind
+		}
+		// A second choice keeps a collision from evicting the first name.
+		slot, previous = alternate, alternate.Load()
+		if previous != nil && previous.host == host {
+			return previous.kind
+		}
 	}
 	kind := ""
 	switch {
@@ -233,7 +249,7 @@ func (r *ruleStore) domain(host string) string {
 	case r.sets["domestic"].domain(host):
 		kind = "domestic"
 	}
-	slot.Store(&domainMatch{strings.Clone(host), kind})
+	slot.CompareAndSwap(previous, &domainMatch{strings.Clone(host), kind})
 	return kind
 }
 

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"io"
 	"net"
 	"net/http"
@@ -102,10 +101,15 @@ func TestPolicyPrecedenceAndMixedAnswers(t *testing.T) {
 func TestDomainCacheCollisionAndRuleReplacement(t *testing.T) {
 	r := fixtureEngine(t).rules
 	const host = "change.test"
-	slot := &r.domains[maphash.String(domainSeed, host)%uint64(len(r.domains))]
-	slot.Store(&domainMatch{"other.test", "domestic"})
-	if r.domain(host) != "" || slot.Load().host != host {
-		t.Fatal("cache accepted a different host")
+	primary, alternate := r.domainSlots(host)
+	primary.Store(&domainMatch{"other.test", "domestic"})
+	alternate.Store(&domainMatch{"third.test", "foreign"})
+	if r.domain(host) != "" || primary.Load().host != "other.test" || alternate.Load().host != host {
+		t.Fatal("cache collision lost the first host or used an unrelated decision")
+	}
+	saved := alternate.Load()
+	if r.domain(host) != "" || alternate.Load() != saved {
+		t.Fatal("second lookup did not reuse the cached miss")
 	}
 	data := []byte(`{"version":2,"rules":[{"domain_suffix":["change.test","github.com"]}]}`)
 	if err := r.apply("domestic", data); err != nil {
@@ -1029,6 +1033,20 @@ func TestRelayClosesIdleAndLingeringTunnels(t *testing.T) {
 	}
 }
 
+func TestLogReuseClearsOptionalFields(t *testing.T) {
+	var buf bytes.Buffer
+	events := eventLog{writer: &buf}
+	reused := false
+	entry := &logEntry{Source: "previous.test", Reused: &reused, connectionTiming: &connectionTiming{Attempts: 1}}
+	events.write("connected", 5, entry)
+	events.write("stopped", 0, nil)
+	_, next, ok := bytes.Cut(buf.Bytes(), []byte{'\n'})
+	var fields map[string]any
+	if !ok || json.Unmarshal(next, &fields) != nil || len(fields) != 2 || fields["event"] != "stopped" || fields["time"] == nil {
+		t.Fatal("fields from another connection reached the log", buf.String())
+	}
+}
+
 func TestPrivateLogSeparatesPartialLineAfterRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "service.log")
 	old := []byte(`{"event":"incoming"`)
@@ -1169,6 +1187,25 @@ func TestKernelInterfaceConstraint(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Close()
+}
+
+func TestCallerDeadlineStopsFurtherDials(t *testing.T) {
+	deadline := time.Now().Add(time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	calls := 0
+	dial := func(attempt context.Context, _, _ string) (net.Conn, error) {
+		calls++
+		if d, ok := attempt.Deadline(); !ok || !d.Equal(deadline) {
+			t.Fatal("caller deadline changed", d)
+		}
+		cancel()
+		return nil, attempt.Err()
+	}
+	_, err := dialEach(ctx, dial, "test", []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}, "443")
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatal(calls, err)
+	}
 }
 
 func TestLastDialAttemptKeepsRemainingBudget(t *testing.T) {

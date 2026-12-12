@@ -201,10 +201,18 @@ type logEntry struct {
 	Kind     string `json:"kind,omitempty"`
 }
 
-func (l *eventLog) write(event string, id uint64, entry *logEntry) {
-	if entry == nil {
-		entry = &logEntry{}
+var logEntries = sync.Pool{New: func() any { return new(logEntry) }}
+
+func (l *eventLog) write(event string, id uint64, fields *logEntry) {
+	entry := logEntries.Get().(*logEntry)
+	if fields != nil {
+		*entry = *fields
 	}
+	defer func() {
+		// Drop addresses and timing pointers before reusing the encoder input.
+		*entry = logEntry{}
+		logEntries.Put(entry)
+	}()
 	entry.Time, entry.Event, entry.ID = time.Now().UTC().Format(time.RFC3339Nano), event, id
 	// Encoder writes one complete JSON line. The file writer already
 	// serializes that write together with size checks and rotation.

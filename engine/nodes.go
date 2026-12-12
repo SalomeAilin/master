@@ -4,12 +4,9 @@ import (
 	"cmp"
 	"container/list"
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -231,29 +228,6 @@ func (s *nodeSelector) remove(history *nodeHistory) {
 	s.lru.Remove(history.element)
 }
 
-// Read local interface state only. Address or link-state changes discard timing
-// history; an undetected change with the same addresses ages out after five minutes.
 func interfaceFingerprint(name string) (string, error) {
-	device, err := netbind.LookupInterface(name)
-	if err != nil {
-		return "", err
-	}
-	if device.Flags&net.FlagUp == 0 {
-		return "", errors.New("egress interface is down")
-	}
-	addresses, err := device.Addrs()
-	if err != nil {
-		return "", err
-	}
-	var ipv4 []string
-	for _, address := range addresses {
-		if prefix, err := netip.ParsePrefix(address.String()); err == nil && prefix.Addr().Is4() {
-			ipv4 = append(ipv4, prefix.String())
-		}
-	}
-	if len(ipv4) == 0 {
-		return "", errors.New("egress interface has no IPv4 address")
-	}
-	slices.Sort(ipv4)
-	return strconv.Itoa(device.Index) + ":" + strconv.Itoa(int(device.Flags)) + ":" + strings.Join(ipv4, ","), nil
+	return netbind.IPv4Fingerprint(name)
 }
