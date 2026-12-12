@@ -8,7 +8,7 @@ use std::{
     os::fd::FromRawFd,
     time::Duration,
 };
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
 #[derive(Eq, PartialEq)]
 pub struct Interface {
@@ -172,6 +172,24 @@ impl Interface {
         Self::snapshot(iface, index(&name)?, libc::AF_INET)
     }
 
+    pub async fn datagram(&self, iface: &str, to: SocketAddrV4) -> Result<UdpSocket> {
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await?;
+        let fd = SockRef::from(&socket);
+        fd.bind_device_by_index_v4(Some(self.index))?;
+        ensure!(
+            fd.device_index_v4()? == Some(self.index),
+            "UDP interface binding failed"
+        );
+        Self::snapshot(iface, self.index, libc::AF_LINK)?;
+        socket.connect(to).await?;
+        ensure!(
+            fd.device_index_v4()? == Some(self.index),
+            "UDP interface binding lost"
+        );
+        Self::snapshot(iface, self.index, libc::AF_LINK)?;
+        Ok(socket)
+    }
+
     pub async fn connect(&self, iface: &str, to: SocketAddrV4) -> Result<TcpStream> {
         let socket = TcpSocket::new_v4()?;
         let fd = SockRef::from(&socket);
@@ -198,13 +216,25 @@ pub async fn listener(endpoint: SocketAddrV4, inherited: Option<i32>) -> Result<
         return Ok(TcpListener::bind(endpoint).await?);
     };
     ensure!((3..=1024).contains(&fd), "invalid listener descriptor");
+    verify_listener(fd)?;
+    // The CLI transfers ownership of one validated listening descriptor.
+    let socket = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    ensure!(
+        endpoint.ip().is_loopback() && socket.local_addr()? == SocketAddr::V4(endpoint),
+        "inherited listener mismatch"
+    );
+    socket.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(socket)?)
+}
+
+pub(crate) fn verify_listener(fd: i32) -> Result<()> {
     // Darwin rejects SO_ACCEPTCONN. TCP_CONNECTION_INFO exposes the state
     // from netinet/tcp_fsm.h without accepting a pending client.
     const TCPS_LISTEN: u8 = 1;
     let mut info = std::mem::MaybeUninit::<libc::tcp_connection_info>::zeroed();
     let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
-    // The CLI transfers one inherited descriptor. Validate it before taking ownership.
-    let socket = unsafe {
+    // getsockopt writes at most len bytes into the zero-initialized structure.
+    unsafe {
         ensure!(
             libc::getsockopt(
                 fd,
@@ -217,14 +247,8 @@ pub async fn listener(endpoint: SocketAddrV4, inherited: Option<i32>) -> Result<
                 && info.assume_init().tcpi_state == TCPS_LISTEN,
             "inherited descriptor is not a listening socket"
         );
-        std::net::TcpListener::from_raw_fd(fd)
-    };
-    ensure!(
-        endpoint.ip().is_loopback() && socket.local_addr()? == SocketAddr::V4(endpoint),
-        "inherited listener mismatch"
-    );
-    socket.set_nonblocking(true)?;
-    Ok(TcpListener::from_std(socket)?)
+    }
+    Ok(())
 }
 
 #[cfg(test)]

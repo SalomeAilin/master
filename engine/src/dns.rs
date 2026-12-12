@@ -6,7 +6,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use dns_parser::{Builder, Class, Opcode, Packet, QueryClass, QueryType, RData, ResponseCode};
+use hickory_proto::{
+    op::{Message, MessageType, OpCode, Query, ResponseCode},
+    rr::{DNSClass, Name, RData, RecordType},
+    serialize::binary::{BinDecodable, BinDecoder},
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
@@ -19,7 +23,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::OnceCell,
     task::spawn_local,
     time::timeout,
 };
@@ -89,61 +92,7 @@ impl Answers {
     }
 }
 
-type SharedAnswer = Rc<OnceCell<Result<Vec<Ipv4Addr>, String>>>;
-
-#[derive(Default)]
-struct Flights(RefCell<HashMap<String, SharedAnswer>>);
-
-struct Lease<'a> {
-    flights: &'a Flights,
-    name: &'a str,
-    cell: SharedAnswer,
-}
-
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
-        // Remove completed work immediately, including zero-TTL answers.
-        // A cancelled initializer can leave a waiter to take over.
-        let mut map = self.flights.0.borrow_mut();
-        if (self.cell.initialized() || Rc::strong_count(&self.cell) == 2)
-            && map
-                .get(self.name)
-                .is_some_and(|v| Rc::ptr_eq(v, &self.cell))
-        {
-            map.remove(self.name);
-        }
-    }
-}
-
-impl Flights {
-    async fn lookup(
-        &self,
-        name: &str,
-        query: impl Future<Output = Result<Vec<Ipv4Addr>>>,
-    ) -> Result<Vec<Ipv4Addr>> {
-        let cell = {
-            let mut map = self.0.borrow_mut();
-            match map.get(name) {
-                Some(cell) => cell.clone(),
-                None => {
-                    let cell = Rc::new(OnceCell::new());
-                    map.insert(name.to_owned(), cell.clone());
-                    cell
-                }
-            }
-        };
-        let lease = Lease {
-            flights: self,
-            name,
-            cell,
-        };
-        let value = lease
-            .cell
-            .get_or_init(|| async { query.await.map_err(|err| format!("{err:#}")) })
-            .await;
-        value.clone().map_err(anyhow::Error::msg)
-    }
-}
+type Flights = crate::flights::Flights<Vec<Ipv4Addr>>;
 
 pub struct Outbound {
     pub iface: String,
@@ -187,15 +136,15 @@ impl Outbound {
     }
 
     async fn query(&self, host: &str) -> Result<(Vec<Ipv4Addr>, Duration)> {
-        let mut b = Builder::new_query(0, true);
-        b.add_question(host, false, QueryType::A, QueryClass::IN);
+        let mut b = Message::new();
+        b.set_id(0)
+            .set_recursion_desired(true)
+            .add_query(Query::query(Name::from_ascii(host)?, RecordType::A));
         let request = Request::post("/dns-query")
             .header(header::HOST, &self.dns.server_name)
             .header(header::CONTENT_TYPE, DNS_TYPE)
             .header(header::ACCEPT, DNS_TYPE)
-            .body(Full::new(Bytes::from(
-                b.build().map_err(|_| anyhow::anyhow!("invalid query"))?,
-            )))?;
+            .body(Full::new(Bytes::from(b.to_vec()?)))?;
         let cached = self.idle.take();
         let mut tx = match cached {
             Some((at, tx)) if at.elapsed() < Duration::from_secs(90) && tx.is_ready() => tx,
@@ -321,46 +270,64 @@ impl Outbound {
     }
 }
 
-fn parse_answers(host: &str, data: &[u8]) -> Result<(Vec<Ipv4Addr>, Duration)> {
-    let packet = Packet::parse(data)?;
-    let h = packet.header;
+pub(crate) fn decode(data: &[u8]) -> Result<Message> {
+    // Reject impossible section counts before the decoder reserves record arrays.
+    ensure!(data.len() >= 12, "short DNS header");
+    let count = |i: usize| u16::from_be_bytes([data[i], data[i + 1]]) as usize;
     ensure!(
-        !h.query
-            && !h.truncated
-            && h.id == 0
-            && h.opcode == Opcode::StandardQuery
-            && h.response_code == ResponseCode::NoError
-            && packet.questions.len() == 1,
+        12 + count(4) * 5 + (count(6) + count(8) + count(10)) * 11 <= data.len(),
+        "impossible DNS counts"
+    );
+    let mut decoder = BinDecoder::new(data);
+    let msg = Message::read(&mut decoder)?;
+    ensure!(decoder.is_empty(), "trailing DNS data");
+    Ok(msg)
+}
+
+fn parse_answers(host: &str, data: &[u8]) -> Result<(Vec<Ipv4Addr>, Duration)> {
+    let packet = decode(data)?;
+    ensure!(
+        packet.message_type() == MessageType::Response
+            && !packet.truncated()
+            && packet.id() == 0
+            && packet.op_code() == OpCode::Query
+            && packet.response_code() == ResponseCode::NoError
+            && packet.queries().len() == 1,
         "invalid DNS reply"
     );
-    let q = &packet.questions[0];
+    let q = &packet.queries()[0];
+    let mut name = Name::from_ascii(host)?;
+    name.set_fqdn(true);
     ensure!(
-        q.qclass == QueryClass::IN
-            && q.qtype == QueryType::A
-            && q.qname.to_string().eq_ignore_ascii_case(host),
+        q.query_class() == DNSClass::IN && q.query_type() == RecordType::A && q.name() == &name,
         "DNS question mismatch"
     );
     let ttl = packet
-        .answers
+        .answers()
         .iter()
-        .map(|a| if a.ttl > i32::MAX as u32 { 0 } else { a.ttl })
+        .map(|a| {
+            if a.ttl() > i32::MAX as u32 {
+                0
+            } else {
+                a.ttl()
+            }
+        })
         .min()
         .unwrap_or(0)
         .min(300);
-    let mut name = host.to_owned();
     // Follow only the queried name's CNAME chain. Never admit unrelated A records.
     for _ in 0..16 {
         let mut ips = vec![];
         let mut alias = None;
-        for a in &packet.answers {
-            if a.cls != Class::IN || !a.name.to_string().eq_ignore_ascii_case(&name) {
+        for a in packet.answers() {
+            if a.dns_class() != DNSClass::IN || a.name() != &name {
                 continue;
             }
-            match &a.data {
+            match a.data() {
                 RData::A(ip) => ips.push(ip.0),
                 RData::CNAME(next) => {
                     ensure!(alias.is_none(), "ambiguous CNAME");
-                    alias = Some(next.to_string());
+                    alias = Some(next.0.clone());
                 }
                 _ => {}
             }
@@ -401,7 +368,7 @@ mod tests {
         );
         assert_eq!((x?, y?, z?), (vec![local], vec![local], vec![remote]));
         assert_eq!(queries.get(), 2);
-        assert!(a.0.borrow().is_empty() && b.0.borrow().is_empty());
+        assert!(a.is_empty() && b.is_empty());
         assert!(
             timeout(
                 Duration::from_millis(5),
@@ -410,9 +377,9 @@ mod tests {
             .await
             .is_err()
         );
-        assert!(a.0.borrow().is_empty());
+        assert!(a.is_empty());
         assert!(a.lookup("h", async { bail!("closed") }).await.is_err());
-        assert!(a.0.borrow().is_empty());
+        assert!(a.is_empty());
         assert_eq!(a.lookup("h", work(local)).await?, vec![local]);
         Ok(())
     }

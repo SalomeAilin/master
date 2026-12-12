@@ -1,4 +1,6 @@
-//! System DNS policy validation and longest-suffix selection. No DNS I/O.
+//! The CLI and the DNS worker share one parser and routing table.
+#[path = "system_dns/mod.rs"]
+pub(crate) mod worker;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{HashMap, HashSet},
@@ -190,13 +192,16 @@ impl Policy {
         } else {
             Cow::Borrowed(name)
         };
-        let mut rest = normalized.as_ref();
+        Ok(self.lookup(&normalized))
+    }
+
+    fn lookup(&self, mut rest: &str) -> (&[Ipv4Addr], bool) {
         loop {
             if let Some(group) = self.domains.get(rest) {
-                return Ok((group, true));
+                return (group, true);
             }
             let Some((_, next)) = rest.split_once('.') else {
-                return Ok((&self.servers, false));
+                return (&self.servers, false);
             };
             rest = next;
         }
@@ -238,7 +243,7 @@ mod tests {
         os::unix::fs::{PermissionsExt, symlink},
     };
 
-    const FIXTURE: &str = "port=53
+    pub(super) const FIXTURE: &str = "port=53
 listen-address=127.0.0.1,192.0.2.10
 bind-interfaces
 no-resolv

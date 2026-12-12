@@ -4,6 +4,7 @@ mod batch;
 mod config;
 mod dns;
 mod dns_policy;
+mod flights;
 mod http;
 mod logs;
 mod names;
@@ -104,6 +105,10 @@ async fn serve(opts: Options, config: Config, rules: Rules, log: Rc<Log>) -> Res
 fn command() -> Result<()> {
     let mut args = env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
+    if cmd == "worker" {
+        ensure!(args.next().as_deref() == Some("dns"), "unsupported worker");
+        return dns_policy::worker::run(args);
+    }
     if cmd == "check-dns" {
         return dns_policy::check(args);
     }
@@ -123,7 +128,7 @@ fn command() -> Result<()> {
     }
     if matches!(cmd.as_str(), "" | "--help" | "-h") {
         println!(
-            "network-domain-proxy: version | inspect-blocks | check-dns -c POLICY [NAME ...] | check-addresses BASE EXTRA SOURCE | config [options] OUTPUT | check -c CONFIG | run -c CONFIG"
+            "network-domain-proxy: version | worker dns -policy PATH -wired-interface NAME -wifi-interface NAME | inspect-blocks | check-dns -c POLICY [NAME ...] | check-addresses BASE EXTRA SOURCE | config [options] OUTPUT | check -c CONFIG | run -c CONFIG"
         );
         return Ok(());
     }

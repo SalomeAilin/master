@@ -2,11 +2,13 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-12，0.4.1 是独立的 Rust 代理候选版。** [代理](engine/src/)的构建、运行、配置生成、进程测试和连接压测都只用 Rust。输出文件名为 `network-domain-proxy`。它支持 HTTP、CONNECT、WebSocket、SOCKS5、加密 DNS、分流、节点选择、网卡绑定、规则更新和日志轮转。系统 DNS 策略校验、国内路由变更计算和 macOS 拒绝路由识别可单独运行，均不写系统设置。
+**2026-12-12，Rust 候选版 0.4.2。** `network-domain-proxy` 现在可以独立运行[代理](engine/src/proxy.rs)或[系统 DNS 工作进程](engine/src/system_dns/)。两种角色共用 DNS 报文解析和并发查询合并逻辑。配置生成、进程测试和连接压测也可在没有 Go 源码和工具链的目录中运行。代理支持 HTTP、CONNECT、WebSocket、SOCKS5、加密 DNS、分流、节点选择、网卡绑定、规则更新和日志轮转。系统 DNS 策略校验、国内路由变更计算和 macOS 拒绝路由识别可单独运行，均不写系统设置。
 
-**保留原有系统保护。** 线上服务仍使用 `network-domain-engine`。系统 DNS 收发与观察、断线阻断与恢复、应用防漏、健康检查、状态页、安装和回退仍依赖原实现。保留其源码、回归测试和完整构建方式，逐项验收后再替换。不要将独立代理改名覆盖系统服务。
+**保留原有系统保护。** 现有的 `network-domain-engine` 仍负责线上服务。DNS 日志观察及路由写入、断线阻断与恢复、应用防漏、健康检查、状态页、安装和回退仍依赖原实现。DNS 候选进程通过隔离测试后，还要和这些组件联调。保留完整原实现和测试，不要把候选程序改名覆盖系统服务。
 
 节点选择按当前 DNS 答案扫描一次，按历史耗时、失败退避和切换阈值确定首选。首连失败后才排序剩余地址。每八次请求的探索、同耗时的 DNS 顺序和网卡变化后的历史清空仍然有效。域名规则集中存储，DNS 并发请求按出口分别合并，过期记录在查询时分批回收。
+
+本机的 0.4.2 发布程序为 2,397,328 字节，包含代理和系统 DNS 两个入口。首次按默认速度优化构建时为 2,975,232 字节。以下历史数据只测了代理。
 
 在同一台 Mac 上交替运行 0.4.0 和 0.4.1 的独立 Rust 代理测试进程，使用同一个 Rust 客户端。连续施压曾导致回环连接积压和超时，以下连接耗时单独取自间隔至少 32 秒的 6 组复测。各组开始前回环 `TIME_WAIT` 数量均为 0。
 
@@ -184,7 +186,11 @@ sudo /usr/local/libexec/network-domain-engine wired-app release
 
 多进程用于权限和故障隔离，只需维护同一个项目可执行程序；系统仍依赖 macOS 和第三方协议库，不能称只有一个进程或所有代码全部自研。
 
-系统 DNS 工作进程用 `miekg/dns v1.1.73` 处理报文，以 nobody 运行。53 端口由 launchd 创建并交接，调用 macOS 套接字激活接口需要 `CGO_ENABLED=1`。Rust 代理单独用 `dns-parser` 处理 DoH 查询，绑定指定接口后通过系统 TLS 库核验证书。
+原系统的 DNS 工作进程使用 `miekg/dns v1.1.73`，调用 macOS 套接字激活接口需要 `CGO_ENABLED=1`。Rust 候选进程和代理的 DoH 查询共用 `hickory-proto`。代理仍通过系统 TLS 库核验证书。
+
+Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` 沿用原启动参数。进程必须以 nobody 运行，只接收 launchd 交接的 `DNSUDP` 和 `DNSTCP` 套接字，逐一核对地址、端口、协议与监听状态。启动时只为每个上游与接口组合发一次回环检测请求。查询按完整域名标签选择最长匹配的后缀，所有重试和截断后的 TCP 查询都留在选中的接口和上游组内。只有查询本身及其 CNAME 链上的公网 A 记录可以写入供路由观察器使用的答复日志。
+
+系统 DNS 缓存保存编码后的报文和 TTL 偏移。每次命中只改答复副本的请求编号、问题大小写和剩余 TTL。带 EDNS 选项的请求单独处理。缓存同时受配置条数与 32 MiB 估算预算约束，按最近使用顺序腾出空间。最早的到期时间触发分批回收，每批最多处理 64 条，空闲时无需轮询。预算不代表进程常驻内存上限。
 
 <details>
 <summary>维护：验证、迁移和更新</summary>
@@ -210,20 +216,23 @@ GOTOOLCHAIN=go1.26.8 go test -tags integration -run Integration -timeout 5m .
   CARGO_TARGET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/split-tests.XXXXXXXX")
   export CARGO_TARGET_DIR CARGO_INCREMENTAL=0
   trap 'cargo clean --target-dir "$CARGO_TARGET_DIR"' EXIT
-  cargo fetch --locked
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
   cargo fmt --check
   cargo clippy --offline --locked --all-targets -- -D warnings
   cargo clean --profile dev
   cargo test --offline --locked --release
+  cargo test --offline --locked --release --bin network-domain-proxy -- --ignored --exact dns_policy::worker::tests::cached_packets --nocapture
   cargo test --offline --locked --release --bin network-domain-proxy -- --ignored --exact nodes::select_batch --nocapture
   cargo test --offline --locked --release --bin network-domain-proxy -- --ignored --exact batch::connections --nocapture
   "$CARGO_TARGET_DIR/release/network-domain-proxy" check-dns -c ../config/dnsmasq-network-split.conf
 )
 ```
 
+`cached_packets` 使用 1、8、64 条 A 记录，对照复制记录后重新编码与复用报文两种处理方式。先逐字节比对输出，再交替测量六轮，每轮 20,000 次。计时只覆盖缓存答复的生成，不包含缓存查找、日志写入、网络往返或代理连接。
+
 `nodes::select_batch` 固定 DNS 答案和历史样本，测量首选地址的计算。连接测试另起代理进程，8 个客户端并发处理每批 512 条连接，CONNECT 和 SOCKS5 各半，连续运行 4 批。逐条核对出口选择和 1 KiB 回传，并检查日志数量。只比较已知来源的两个测试程序时，`SPLIT_BENCH_PROGRAM` 可指定另一版 Rust 测试程序的绝对路径。多组对照应交换先后顺序，等待回环连接回收后再开始下一组。
 
-[GitHub 检查](.github/workflows/checks.yml) 分开验证 Rust 代理和原系统实现。后者包含隔离的 launchd 注册及低权限 DNS 套接字交接。只有显式设置 `NETWORK_SPLIT_LIVE=1` 才会运行原系统的真实双线测试，`NETWORK_SPLIT_RULES` 指定种子目录。离线测试无法验证物理断线后的实际恢复。
+[GitHub 检查](.github/workflows/checks.yml) 分别验证 Rust 候选程序和原系统实现。Rust 作业只检出 Cargo 文件、Rust 源码、测试和配置，在隔离的 macOS 运行器上由 launchd 向 nobody 交接临时低端口。测试向回环地址发送 localhost 查询，核对 UDP、TCP 答复及日志，再卸载该测试任务。该测试不在本机常规测试中启动。只有显式设置 `NETWORK_SPLIT_LIVE=1` 才会运行原系统的真实双线测试，`NETWORK_SPLIT_RULES` 指定种子目录。离线测试无法验证物理断线后的实际恢复。
 
 网盘 PF 验收默认跳过。明确获准退出网盘后，先关闭原实例及辅助进程，再单独编译并以管理员身份运行；暂存目录及测试程序须允许 nobody 遍历和执行：
 
