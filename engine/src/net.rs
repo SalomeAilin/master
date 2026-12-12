@@ -1,0 +1,249 @@
+use anyhow::{Context, Result, ensure};
+use socket2::{SockRef, TcpKeepalive};
+use std::{
+    ffi::{CStr, CString},
+    io,
+    net::{SocketAddr, SocketAddrV4},
+    num::NonZeroU32,
+    os::fd::FromRawFd,
+    time::Duration,
+};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+
+#[derive(Eq, PartialEq)]
+pub struct Interface {
+    index: NonZeroU32,
+    flags: u32,
+    addresses: Vec<(u32, u32)>,
+}
+
+fn index(name: &CStr) -> Result<NonZeroU32> {
+    // The string is NUL-terminated and lives through the system call.
+    NonZeroU32::new(unsafe { libc::if_nametoindex(name.as_ptr()) })
+        .context("no such network interface")
+}
+
+// Darwin returns variable-length routing messages. Decode the common header
+// without assuming the kernel buffer or the next sockaddr is aligned.
+fn record<'a>(buf: &mut &'a [u8], index: NonZeroU32, kind: i32) -> Result<&'a [u8]> {
+    ensure!(buf.len() >= 14, "short interface message");
+    let len = u16::from_ne_bytes([buf[0], buf[1]]) as usize;
+    ensure!(
+        len >= 14
+            && len <= buf.len()
+            && buf[2] as i32 == libc::RTM_VERSION
+            && buf[3] as i32 == kind
+            && u16::from_ne_bytes([buf[12], buf[13]]) as u32 == index.get(),
+        "inconsistent interface snapshot"
+    );
+    let (item, rest) = buf.split_at(len);
+    *buf = rest;
+    Ok(item)
+}
+
+fn prefix(msg: &[u8]) -> Result<(u32, u32)> {
+    let fields = i32::from_ne_bytes(msg[4..8].try_into()?);
+    let mut rest = msg
+        .get(size_of::<libc::ifa_msghdr>()..)
+        .context("short address message")?;
+    let (mut addr, mut mask) = (None, None);
+    for field in 0..libc::RTAX_MAX {
+        if fields & (1 << field) == 0 {
+            continue;
+        }
+        let n = *rest.first().context("missing socket address")? as usize;
+        let value = rest.get(..n).context("short socket address")?;
+        // Darwin pads sockaddr to 4 bytes, even for a zero-length netmask.
+        rest = rest
+            .get(n.max(1).next_multiple_of(4)..)
+            .context("short address padding")?;
+        match field {
+            libc::RTAX_IFA => {
+                ensure!(
+                    n >= 8 && value[1] as i32 == libc::AF_INET,
+                    "expected IPv4 interface address"
+                );
+                addr = Some(u32::from_be_bytes(value[4..8].try_into()?));
+            }
+            libc::RTAX_NETMASK => {
+                let mut bytes = [0; 4];
+                if n > 4 {
+                    bytes[..n.min(8) - 4].copy_from_slice(&value[4..n.min(8)]);
+                }
+                let m = u32::from_be_bytes(bytes);
+                ensure!(m.leading_ones() + m.trailing_zeros() == 32, "invalid mask");
+                mask = Some(m);
+            }
+            _ => {}
+        }
+    }
+    Ok((
+        addr.context("missing IPv4 address")?,
+        mask.context("missing IPv4 mask")?,
+    ))
+}
+
+fn fetch(index: NonZeroU32, family: i32, buf: &mut [u8]) -> io::Result<usize> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        family,
+        libc::NET_RT_IFLIST,
+        index.get() as i32,
+    ];
+    let mut len = buf.len();
+    // A null newp and zero newlen make this a read-only query for one interface.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(len)
+}
+
+impl Interface {
+    fn snapshot(iface: &str, index: NonZeroU32, family: i32) -> Result<Self> {
+        let mut small = [0u8; 1024];
+        let mut large;
+        let mut data = match fetch(index, family, &mut small) {
+            Ok(len) => small.get(..len),
+            Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => {
+                large = vec![0; 65536];
+                let len = fetch(index, family, &mut large)?;
+                large.get(..len)
+            }
+            Err(e) => return Err(e.into()),
+        }
+        .context("invalid interface buffer length")?;
+        let header = record(&mut data, index, libc::RTM_IFINFO)?;
+        let fields = i32::from_ne_bytes(header[4..8].try_into()?);
+        let flags = u32::from_ne_bytes(header[8..12].try_into()?);
+        let link = header
+            .get(size_of::<libc::if_msghdr>()..)
+            .context("missing link address")?;
+        ensure!(
+            fields == libc::RTA_IFP
+                && flags & libc::IFF_UP as u32 != 0
+                && link.len() >= 8
+                && link[1] as i32 == libc::AF_LINK
+                && u16::from_ne_bytes([link[2], link[3]]) as u32 == index.get()
+                && link[0] as usize <= link.len()
+                && link[0] as usize >= 8 + link[5] as usize
+                && link.get(8..8 + link[5] as usize) == Some(iface.as_bytes()),
+            "egress changed or down"
+        );
+        let mut addresses = Vec::new();
+        if family == libc::AF_INET {
+            while !data.is_empty() {
+                addresses.push(prefix(record(&mut data, index, libc::RTM_NEWADDR)?)?);
+            }
+            ensure!(!addresses.is_empty(), "no active IPv4 interface");
+            addresses.sort_unstable();
+        }
+        Ok(Self {
+            index,
+            flags,
+            addresses,
+        })
+    }
+
+    pub fn read(iface: &str) -> Result<Self> {
+        Self::refresh(iface, None)
+    }
+
+    pub fn refresh(iface: &str, previous: Option<&Interface>) -> Result<Self> {
+        // Reuse only the index. The kernel must confirm its name, state and
+        // IPv4 prefixes again before any latency history can be used.
+        if let Some(old) = previous
+            && let Ok(snapshot) = Self::snapshot(iface, old.index, libc::AF_INET)
+        {
+            return Ok(snapshot);
+        }
+        let name = CString::new(iface)?;
+        Self::snapshot(iface, index(&name)?, libc::AF_INET)
+    }
+
+    pub async fn connect(&self, iface: &str, to: SocketAddrV4) -> Result<TcpStream> {
+        let socket = TcpSocket::new_v4()?;
+        let fd = SockRef::from(&socket);
+        fd.bind_device_by_index_v4(Some(self.index))?;
+        ensure!(
+            fd.device_index_v4()? == Some(self.index),
+            "interface binding failed"
+        );
+        Self::snapshot(iface, self.index, libc::AF_LINK)?;
+        fd.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(30)))?;
+        let stream = socket.connect(SocketAddr::V4(to)).await?;
+        ensure!(
+            SockRef::from(&stream).device_index_v4()? == Some(self.index),
+            "interface changed during connect"
+        );
+        Self::snapshot(iface, self.index, libc::AF_LINK)?;
+        stream.set_nodelay(true)?;
+        Ok(stream)
+    }
+}
+
+pub async fn listener(endpoint: SocketAddrV4, inherited: Option<i32>) -> Result<TcpListener> {
+    let Some(fd) = inherited else {
+        return Ok(TcpListener::bind(endpoint).await?);
+    };
+    ensure!((3..=1024).contains(&fd), "invalid listener descriptor");
+    // Darwin rejects SO_ACCEPTCONN. TCP_CONNECTION_INFO exposes the state
+    // from netinet/tcp_fsm.h without accepting a pending client.
+    const TCPS_LISTEN: u8 = 1;
+    let mut info = std::mem::MaybeUninit::<libc::tcp_connection_info>::zeroed();
+    let mut len = std::mem::size_of_val(&info) as libc::socklen_t;
+    // The CLI transfers one inherited descriptor. Validate it before taking ownership.
+    let socket = unsafe {
+        ensure!(
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_CONNECTION_INFO,
+                info.as_mut_ptr().cast(),
+                &mut len
+            ) == 0
+                && len > 0
+                && info.assume_init().tcpi_state == TCPS_LISTEN,
+            "inherited descriptor is not a listening socket"
+        );
+        std::net::TcpListener::from_raw_fd(fd)
+    };
+    ensure!(
+        endpoint.ip().is_loopback() && socket.local_addr()? == SocketAddr::V4(endpoint),
+        "inherited listener mismatch"
+    );
+    socket.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(socket)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_index_and_truncated_interface_data_are_rejected() -> Result<()> {
+        let live = Interface::read("lo0")?;
+        assert!(Interface::snapshot("not-this-link", live.index, libc::AF_INET).is_err());
+        let mut buf = [0; 1024];
+        let n = fetch(live.index, libc::AF_INET, &mut buf)?;
+        let mut tail = &buf[..n];
+        let header = record(&mut tail, live.index, libc::RTM_IFINFO)?;
+        let mut short = &header[..header.len() - 1];
+        assert!(record(&mut short, live.index, libc::RTM_IFINFO).is_err());
+        let address = record(&mut tail, live.index, libc::RTM_NEWADDR)?;
+        assert!(prefix(&address[..size_of::<libc::ifa_msghdr>()]).is_err());
+        assert!(live.addresses.contains(&prefix(address)?));
+        Ok(())
+    }
+}

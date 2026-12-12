@@ -1,0 +1,290 @@
+use crate::{
+    config::{self, Config, Line, Source},
+    dns::{Outbound, validate},
+    http::Pool,
+    logs::{Event, Log},
+    net, nodes,
+    relay::relay,
+    rules::Rules,
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    cell::{Cell, RefCell},
+    net::{Ipv4Addr, SocketAddr},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::Semaphore,
+    task::spawn_local,
+    time::{sleep, timeout},
+};
+
+pub struct Engine {
+    rules: RefCell<Rules>,
+    pub log: Rc<Log>,
+    domestic: Outbound,
+    foreign: Outbound,
+    ids: Cell<u64>,
+    pub pool: RefCell<Pool>,
+    #[cfg(test)]
+    pub check_dial: Option<DialCheck>,
+}
+#[cfg(test)]
+pub type DialCheck = Box<dyn Fn(&Plan) -> std::net::SocketAddrV4>;
+
+pub struct Plan {
+    pub host: String,
+    pub port: u16,
+    pub line: Line,
+    pub ips: Vec<Ipv4Addr>,
+}
+
+impl Engine {
+    pub fn new(c: Config, rules: Rules, log: Rc<Log>) -> Result<Self> {
+        Ok(Self {
+            rules: RefCell::new(rules),
+            log,
+            domestic: Outbound::new(c.domestic)?,
+            foreign: Outbound::new(c.foreign)?,
+            ids: Cell::new(0),
+            pool: RefCell::default(),
+            #[cfg(test)]
+            check_dial: None,
+        })
+    }
+
+    pub fn incoming(&self, from: SocketAddr, protocol: &'static str) -> u64 {
+        let id = self.ids.get() + 1;
+        self.ids.set(id);
+        self.log.emit(Event::Incoming { id, from, protocol });
+        id
+    }
+
+    pub fn reject(&self, id: u64, e: &anyhow::Error) {
+        self.log.emit(Event::Rejected {
+            id,
+            error: &e.to_string(),
+        });
+    }
+
+    fn outbound(&self, line: Line) -> &Outbound {
+        match line {
+            Line::Domestic => &self.domestic,
+            Line::Foreign => &self.foreign,
+        }
+    }
+
+    pub async fn resolve(&self, id: u64, name: &str, port: u16) -> Result<Plan> {
+        ensure!(port != 0, "invalid destination port");
+        let host = config::host(name)?;
+        let ip = host.parse::<Ipv4Addr>().ok();
+        let line = if ip.is_none() {
+            self.rules.borrow_mut().domain(&host)
+        } else {
+            None
+        };
+        let mut ips = if let Some(ip) = ip {
+            vec![ip]
+        } else {
+            self.outbound(line.unwrap_or(Line::Domestic))
+                .lookup(&host)
+                .await?
+        };
+        validate(&ips)?;
+        let line = if let Some(line) = line {
+            line
+        } else {
+            let chosen = self.rules.borrow_mut().group(&mut ips)?;
+            if ip.is_none() && chosen == Line::Foreign {
+                // Domestic answers classify the name only. Re-resolve on the chosen line.
+                ips = self.foreign.lookup(&host).await?;
+            }
+            chosen
+        };
+        self.log.emit(Event::Route {
+            id,
+            target: &format!("{host}:{port}"),
+            outbound: line,
+            interface: &self.outbound(line).iface,
+        });
+        Ok(Plan {
+            host,
+            port,
+            line,
+            ips,
+        })
+    }
+
+    pub async fn connect(&self, id: u64, p: Plan) -> Result<TcpStream> {
+        let line = self.outbound(p.line);
+        let (stream, metrics) = nodes::connect(
+            &line.nodes,
+            &line.iface,
+            &p.host,
+            p.port,
+            #[cfg(test)]
+            self.check_dial.as_ref().map(|check| check(&p)),
+            p.ips,
+        )
+        .await?;
+        self.log.emit(Event::Connected {
+            id,
+            source: stream.local_addr()?,
+            destination: stream.peer_addr()?,
+            outbound: p.line,
+            reused: false,
+            timing: Some(metrics),
+        });
+        Ok(stream)
+    }
+
+    async fn update(self: Rc<Self>, source: Source, interval: Duration) {
+        let mut etag = None;
+        let kind = source.kind;
+        loop {
+            sleep(interval).await;
+            if self.rules.borrow_mut().skip(kind) {
+                continue;
+            }
+            let result = async {
+                match timeout(
+                    Duration::from_secs(20),
+                    self.foreign.fetch(&source, etag.as_deref()),
+                )
+                .await??
+                {
+                    None => Ok::<_, anyhow::Error>(Event::RuleUnchanged { kind }),
+                    Some((data, next)) => {
+                        self.rules.borrow_mut().apply(kind, &data)?;
+                        etag = next;
+                        Ok(Event::RuleUpdated { kind })
+                    }
+                }
+            }
+            .await;
+            match result {
+                Ok(event) => self.log.emit(event),
+                Err(err) => self.log.emit(Event::RuleUpdateFailed {
+                    kind,
+                    error: &err.to_string(),
+                }),
+            }
+        }
+    }
+
+    async fn socks(&self, mut client: TcpStream, from: SocketAddr) -> Result<()> {
+        let id = self.incoming(from, "socks5");
+        let (name, port) = timeout(Duration::from_secs(10), negotiate(&mut client)).await??;
+        let plan = match self.resolve(id, &name, port).await {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.reject(id, &e);
+                reply(&mut client, 4).await?;
+                return Ok(());
+            }
+        };
+        let stream = match self.connect(id, plan).await {
+            Ok(stream) => stream,
+            Err(e) => {
+                self.reject(id, &e);
+                reply(&mut client, 5).await?;
+                return Ok(());
+            }
+        };
+        let SocketAddr::V4(bound) = stream.local_addr()? else {
+            return reply(&mut client, 1).await;
+        };
+        let mut response = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        response[4..8].copy_from_slice(&bound.ip().octets());
+        response[8..].copy_from_slice(&bound.port().to_be_bytes());
+        client.write_all(&response).await?;
+        relay(client, stream).await?;
+        Ok(())
+    }
+
+    pub async fn accept(
+        self: Rc<Self>,
+        listener: tokio::net::TcpListener,
+        limit: usize,
+    ) -> Result<()> {
+        let capacity = Arc::new(Semaphore::new(limit));
+        self.log.emit(Event::Started {
+            version: crate::VERSION,
+            listener: listener.local_addr()?,
+        });
+        loop {
+            let (client, from) = listener.accept().await?;
+            let Ok(token) = capacity.clone().try_acquire_owned() else {
+                continue;
+            };
+            let engine = self.clone();
+            let _ = client.set_nodelay(true);
+            spawn_local(async move {
+                let mut first = [0u8];
+                if let Ok(Ok(1)) = timeout(Duration::from_secs(10), client.peek(&mut first)).await {
+                    if first[0] == 5 {
+                        let _ = engine.socks(client, from).await;
+                    } else {
+                        crate::http::serve(engine, client, from, token).await;
+                    }
+                }
+            });
+        }
+    }
+}
+
+async fn reply(s: &mut TcpStream, code: u8) -> Result<()> {
+    s.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    Ok(())
+}
+
+async fn negotiate(s: &mut TcpStream) -> Result<(String, u16)> {
+    ensure!(s.read_u8().await? == 5, "unsupported SOCKS version");
+    let count = s.read_u8().await? as usize;
+    let mut data = [0; 255];
+    s.read_exact(&mut data[..count]).await?;
+    if !data[..count].contains(&0) {
+        s.write_all(&[5, 255]).await?;
+        bail!("authentication unsupported");
+    }
+    s.write_all(&[5, 0]).await?;
+    let mut req = [0; 4];
+    s.read_exact(&mut req).await?;
+    ensure!(req[0] == 5 && req[2] == 0, "malformed SOCKS5 request");
+    if req[1] != 1 {
+        reply(s, 7).await?;
+        bail!("only CONNECT supported");
+    }
+    let name = match req[3] {
+        1 => Ipv4Addr::from(s.read_u32().await?).to_string(),
+        3 => {
+            let n = s.read_u8().await? as usize;
+            s.read_exact(&mut data[..n]).await?;
+            std::str::from_utf8(&data[..n])?.to_owned()
+        }
+        _ => {
+            reply(s, 8).await?;
+            bail!("unsupported address type");
+        }
+    };
+    Ok((name, s.read_u16().await?))
+}
+
+pub async fn run(mut c: Config, rules: Rules, log: Rc<Log>, inherited: Option<i32>) -> Result<()> {
+    rules.private_cache()?;
+    let sources = std::mem::take(&mut c.rule_sources);
+    let cap = c.max_clients;
+    let listener = net::listener(c.listen, inherited)
+        .await
+        .context("proxy listener")?;
+    let engine = Rc::new(Engine::new(c, rules, log)?);
+    for source in sources {
+        let period = source.period()?;
+        spawn_local(engine.clone().update(source, period));
+    }
+    engine.accept(listener, cap).await
+}

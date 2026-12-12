@@ -1,0 +1,213 @@
+use anyhow::{Context, Result, ensure};
+use hyper::Uri;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::Read,
+    net::{Ipv4Addr, SocketAddrV4},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Line {
+    Domestic,
+    Foreign,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Domestic,
+    Foreign,
+    China,
+}
+
+impl Kind {
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::China => "china.json",
+            Self::Domestic => "domestic.json",
+            Self::Foreign => "foreign.json",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub kind: Kind,
+    pub url: String,
+    pub seed: PathBuf,
+    pub interval: String,
+}
+
+impl Source {
+    pub fn period(&self) -> Result<Duration> {
+        let mut value = self.interval.as_str();
+        let mut seconds = 0.0;
+        while !value.is_empty() {
+            let n = value
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .context("missing interval unit")?;
+            let number = value[..n].parse::<f64>()?;
+            let tail = &value[n..];
+            let (unit, scale) = [("ms", 0.001), ("s", 1.), ("m", 60.), ("h", 3600.)]
+                .into_iter()
+                .find(|(unit, _)| tail.starts_with(unit))
+                .context("invalid interval")?;
+            seconds += number * scale;
+            value = &tail[unit.len()..];
+        }
+        ensure!(
+            (0.1..=604800.).contains(&seconds),
+            "rule interval out of range"
+        );
+        Ok(Duration::from_secs_f64(seconds))
+    }
+
+    pub fn uri(&self) -> Result<Uri> {
+        ensure!(!self.url.contains('#'), "rule URL fragment");
+        let uri = self.url.parse::<Uri>()?;
+        let auth = uri.authority().context("missing rule origin")?;
+        ensure!(!auth.as_str().contains('@'), "rule URL credentials");
+        let name = host(auth.host())?;
+        ensure!(
+            uri.scheme_str() == Some("https")
+                || (uri.scheme_str() == Some("http")
+                    && name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())),
+            "rule downloads require HTTPS outside loopback"
+        );
+        Ok(uri)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Egress {
+    pub interface: String,
+    pub dns: Dns,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dns {
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub hosts: HashMap<String, Vec<Ipv4Addr>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Domains {
+    pub domain: Vec<String>,
+    pub domain_suffix: Vec<String>,
+    pub domain_keyword: Vec<String>,
+    pub domain_regex: Vec<String>,
+    pub ip_cidr: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    version: u32,
+    pub listen: SocketAddrV4,
+    #[serde(default)]
+    pub max_clients: usize,
+    pub domestic: Egress,
+    pub foreign: Egress,
+    #[serde(default)]
+    pub protected_foreign: Domains,
+    #[serde(default)]
+    pub local_domestic: Domains,
+    #[serde(default)]
+    pub china_cidr: Vec<String>,
+    pub cache_directory: PathBuf,
+    pub rule_sources: Vec<Source>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        const LIMIT: u64 = 4 << 20;
+        let mut data = Vec::new();
+        File::open(path)?.take(LIMIT + 1).read_to_end(&mut data)?;
+        ensure!(data.len() <= LIMIT as usize, "configuration too large");
+        let mut c: Config = serde_json::from_slice(&data)?;
+        ensure!(
+            c.version == 1 && c.listen.ip().is_loopback() && c.listen.port() != 0,
+            "invalid version or listener"
+        );
+        if c.max_clients == 0 {
+            c.max_clients = 512;
+        }
+        ensure!(
+            c.max_clients <= 4096 && c.cache_directory.is_absolute(),
+            "invalid limit or cache"
+        );
+        ensure!(
+            c.domestic.interface != c.foreign.interface,
+            "interfaces must differ"
+        );
+        for e in [&c.domestic, &c.foreign] {
+            ensure!(
+                !e.interface.trim().is_empty() && !e.interface.contains('\0'),
+                "missing interface"
+            );
+            if e.dns.hosts.is_empty() {
+                ensure!(public(e.dns.address.parse()?), "invalid DoH server IP");
+                host(&e.dns.server_name)?;
+            } else {
+                for (key, ips) in &e.dns.hosts {
+                    host(key)?;
+                    ensure!(!ips.is_empty(), "empty fixture");
+                }
+            }
+        }
+        ensure!(
+            c.rule_sources.len() == 3
+                && [Kind::Domestic, Kind::Foreign, Kind::China]
+                    .iter()
+                    .all(|k| c.rule_sources.iter().any(|s| s.kind == *k)),
+            "invalid rule sets"
+        );
+        for source in &c.rule_sources {
+            ensure!(source.seed.is_absolute(), "invalid seed path");
+            source.uri()?;
+            source.period()?;
+        }
+        Ok(c)
+    }
+}
+
+pub fn host(s: &str) -> Result<String> {
+    let s = s.strip_suffix('.').unwrap_or(s);
+    ensure!(
+        s.len() <= 253
+            && s.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            }),
+        "invalid IPv4 destination or hostname"
+    );
+    Ok(s.to_ascii_lowercase())
+}
+
+pub fn public(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || a == 0
+        || a >= 224
+        || a == 100 && (64..=127).contains(&b)
+        || a == 198 && (b == 18 || b == 19))
+}

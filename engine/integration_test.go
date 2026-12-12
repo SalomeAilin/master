@@ -31,6 +31,14 @@ import (
 var engineBinary string
 
 func TestMain(m *testing.M) {
+	if binary := os.Getenv("NETWORK_SPLIT_INTEGRATION_BINARY"); binary != "" {
+		if !filepath.IsAbs(binary) {
+			fmt.Fprintln(os.Stderr, "integration binary path must be absolute")
+			os.Exit(1)
+		}
+		engineBinary = binary
+		os.Exit(m.Run())
+	}
 	dir, err := os.MkdirTemp("", "network-engine-integration.")
 	if err == nil {
 		engineBinary = filepath.Join(dir, "network-domain-engine")
@@ -103,15 +111,65 @@ func stopEngine(t *testing.T, command *exec.Cmd, exited <-chan error) error {
 }
 
 func launchEngine(t *testing.T, args []string, output *os.File) (*exec.Cmd, <-chan error) {
+	return launchWithDescriptors(t, args, output, nil)
+}
+
+func launchWithDescriptors(t *testing.T, args []string, output *os.File, files []*os.File) (*exec.Cmd, <-chan error) {
 	t.Helper()
 	command := exec.Command(engineBinary, args...)
 	command.Stdout, command.Stderr = output, output
+	command.ExtraFiles = files
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- command.Wait() }()
 	return command, exited
+}
+
+func TestIntegrationInheritedProxyListener(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	fd, err := listener.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+	c := fixtureConfig(t)
+	c.Listen = listener.Addr().String()
+	c.ChinaCIDR = []string{"0.0.0.0/0"}
+	root := t.TempDir()
+	path := filepath.Join(root, "input.json")
+	writeJSON(t, path, c)
+	config, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer config.Close()
+	output, err := os.Create(filepath.Join(root, "output.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	cmd, exited := launchWithDescriptors(t, []string{"run", "-c", "/dev/fd/3", "-listen-fd", "4"}, output, []*os.File{config, fd})
+	defer func() {
+		if err := stopEngine(t, cmd, exited); err != nil {
+			t.Error(err)
+		}
+	}()
+	events := engineEvents{path: output.Name()}
+	port := connectThrough(t, c.Listen, "127.0.0.1")
+	waitFor(t, "rejection on the inherited listener", func() bool {
+		for _, event := range events.request(0, port) {
+			if event["event"] == "rejected" {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func TestIntegrationNativeLogsRotateAndSIGTERMExitsCleanly(t *testing.T) {

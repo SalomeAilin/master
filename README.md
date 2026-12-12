@@ -2,6 +2,12 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
+**2026-12-12，0.4.0 候选版将代理迁到 Rust。** [Rust 代理](engine/src/)处理 HTTP、CONNECT、WebSocket、SOCKS5、代理内的加密 DNS 查询、分流、节点选择、网卡绑定、规则更新和日志轮转。完整构建仍交付一个 `network-domain-engine`。进程启动时，Go 把 `run`、`check` 和 `version` 交给 Rust。单条连接的数据和查询都留在 Rust 内部。系统 DNS 服务、路由守护、有线保护、状态页、安装与回退仍由 Go 负责。未带 `rustproxy` 标签的 Go 构建保留 0.3.24 代理，供回归对照。
+
+在本机用同一个客户端和回传服务对照两个独立代理测试进程。每批 512 条新连接，8 路并发，CONNECT 和 SOCKS5 各半，每条核对选路和 1 KiB 回传。交替启动两个版本，每个样本计时 4 批。连续 10 组的每批耗时中位数从 37.92 毫秒降到 35.29 毫秒。再做 5 组，每组间隔 32 秒，中位数从 40.53 毫秒降到 35.83 毫秒。该结果只反映本机回环工作量。
+
+另做 4 组内存对照，两个独立代理测试进程各保持 128 条隧道，常驻内存中位数从 23.24 MiB 降至 15.03 MiB，双向合计 16 MiB 数据校验通过。包含 Go 管理功能的完整发布构建另行测量，空载常驻内存从 21.41 MiB 降至 20.18 MiB，可执行文件由 10.49 MiB 增至 12.10 MiB。还没有线上流量或断线重连的验收结果。
+
 **2026-12-12，0.3.24 候选版降低了隧道内存占用。** 首次读取已包含完整、无请求体的常规 HTTP/1.1 CONNECT 时，代理用标准 HTTP 解析器检查这段数据，直接新建上游连接，省去 HTTP 服务另配的读写缓冲区。分段、较长或格式特殊的请求仍交给原 HTTP 服务。每条隧道少用一个等待协程，每个方向从 2 KiB 缓冲区开始，连续两次读满后扩大到 32 KiB。
 
 与 0.3.23 交替运行同一批 512 条回环连接。连续 10 组的每批分配量中位数从 9.93 MB 降到 7.42 MB，耗时从 41.36 毫秒变为 41.19 毫秒。间隔 32 秒跑 6 组时，分配量从 10.04 MB 降到 7.44 MB，耗时从 44.63 毫秒增至 46.96 毫秒。16 组分配量均下降，只有 6 组耗时缩短，尚未验证稳定提速。
@@ -160,7 +166,7 @@ sudo /usr/local/libexec/network-domain-engine wired-app release
 
 多进程用于权限和故障隔离，只需维护同一个项目可执行程序；系统仍依赖 macOS 和第三方协议库，不能称只有一个进程或所有代码全部自研。
 
-DNS 报文处理使用编译进主程序的 `miekg/dns v1.1.73`，运行时不调用 dnsmasq；出口选择、缓存、安全策略和部署由本项目实现。DNS 工作进程以 nobody 运行，53 端口由 launchd 创建并交接，不让解析报文的进程以 root 常驻。需要 `CGO_ENABLED=1` 调用 macOS 套接字激活接口。
+系统 DNS 工作进程用 `miekg/dns v1.1.73` 处理报文，以 nobody 运行。53 端口由 launchd 创建并交接，调用 macOS 套接字激活接口需要 `CGO_ENABLED=1`。Rust 代理单独用 `dns-parser` 处理 DoH 查询，绑定指定接口后通过系统 TLS 库核验证书。
 
 <details>
 <summary>维护：验证、迁移和更新</summary>
@@ -178,9 +184,32 @@ GOTOOLCHAIN=go1.26.8 go test -tags integration -run Integration -timeout 5m .
 
 在仓库根目录运行 `zsh tests/remote_access.zsh` 和 `git diff --check`。SSH 测试只操作临时配置，不安装远程登录。路由策略、切换顺序、锁、DNS 恢复与迁移回滚的回归检查已在 Go 包内，不再提取旧脚本函数执行。
 
-在 macOS 的 `engine/` 目录运行 `go test -run='^$' -bench='^BenchmarkProxyConnectionBatch$' -benchtime=4x -benchmem .` 可复测一批连接的耗时。设置 `NETWORK_SPLIT_BENCH_CONFIG` 可读取指定代理配置及其规则种子。基准使用临时日志、私有缓存目录和回环 TCP 连接。
+在 macOS 的 `engine/` 目录验证 Rust 代理。下列命令在独立临时目录中构建，并在子进程退出时回收编译产物。设置 `NETWORK_SPLIT_BENCH_CONFIG` 可读取指定配置及其规则种子。测试用固定 DNS 答案和本机回环 TCP 连接，发布包不包含测试用的拨号重定向。
 
-[GitHub 检查](.github/workflows/checks.yml)运行离线测试，并在系统服务域验证隔离任务的注册和普通用户启动，随后卸载测试任务；不部署或运行生产网络业务。显式设置 `NETWORK_SPLIT_LIVE=1` 才会运行真实双线集成测试，`NETWORK_SPLIT_RULES` 指定种子目录。错误网卡测试不等于真实拔掉 Wi-Fi。
+```sh
+(
+  set -eu
+  stage=$(mktemp -d "${TMPDIR:-/tmp}/split-tests.XXXXXXXX")
+  export CARGO_TARGET_DIR="$stage/target" CARGO_INCREMENTAL=0
+  trap 'cargo clean --target-dir "$CARGO_TARGET_DIR" && rmdir "$stage"' EXIT
+  cargo fmt --check
+  cargo clippy --locked --all-targets -- -D warnings
+  cargo test --locked
+  cargo clean --profile dev
+  cargo build --locked --release
+  NETWORK_SPLIT_INTEGRATION_BINARY="$CARGO_TARGET_DIR/release/network-domain-proxy" \
+    GOTOOLCHAIN=go1.26.8 go test -count=1 -tags integration -run Integration -timeout 2m .
+  rust_test=$(cargo test --locked --release --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable')
+  test -x "$rust_test"
+  for worker in go "$rust_test"; do
+    NETWORK_SPLIT_BENCH_WORKER="$worker" go test -run='^$' -bench='^BenchmarkProxyConnectionBatch$' -benchtime=4x .
+  done
+)
+```
+
+省略 `NETWORK_SPLIT_BENCH_WORKER` 时，基准仍使用进程内 Go 代理。比较语言实现时要让两版代理都独立运行，`go test -benchmem` 无法统计子进程的内存。
+
+[GitHub 检查](.github/workflows/checks.yml)运行 Go 离线测试，并在系统服务域验证隔离任务的注册和普通用户启动，随后卸载测试任务。Rust 测试和完整候选包验收按本页命令在本机执行。显式设置 `NETWORK_SPLIT_LIVE=1` 才会运行真实双线集成测试，`NETWORK_SPLIT_RULES` 指定种子目录。错误网卡测试不等于真实拔掉 Wi-Fi。
 
 网盘 PF 验收默认跳过。明确获准退出网盘后，先关闭原实例及辅助进程，再单独编译并以管理员身份运行；暂存目录及测试程序须允许 nobody 遍历和执行：
 
@@ -195,10 +224,22 @@ sudo env MASTER_WIRED_PF_LIVE=1 MASTER_WIRED_PF_UID="$(id -u)" \
 
 ## 构建
 
-在 `engine/` 构建一次即可，`STAGE` 使用本任务独有的系统临时目录：
+在 macOS 的 `engine/` 目录构建 0.4.0。以下步骤使用 Rust 1.92.0、Go 1.26.8 和系统链接器。`STAGE` 指向本次发布专用的绝对路径。构建完成或失败时清理 Cargo 临时目录，保留候选程序供验收。
 ```sh
-CGO_ENABLED=1 GOTOOLCHAIN=go1.26.8 go build -trimpath -buildvcs=false -ldflags='-s -w' \
-  -o "$STAGE/network-domain-engine" .
+(
+  set -eu
+  : "${STAGE:?set STAGE to a private release directory}"
+  CARGO_TARGET_DIR=$(mktemp -d "$STAGE/rust-build.XXXXXXXX")
+  export CARGO_TARGET_DIR CARGO_INCREMENTAL=0
+  trap 'cargo clean --target-dir "$CARGO_TARGET_DIR"' EXIT
+  cargo rustc --locked --release --lib --crate-type staticlib
+  CGO_ENABLED=1 CGO_LDFLAGS="-L$CARGO_TARGET_DIR/release" GOTOOLCHAIN=go1.26.8 \
+    go build -tags rustproxy -trimpath -buildvcs=false -ldflags='-s -w -extldflags=-Wl,-dead_strip' \
+    -o "$STAGE/network-domain-engine" .
+  test "$("$STAGE/network-domain-engine" version)" = 'network-domain-engine 0.4.0'
+  NETWORK_SPLIT_INTEGRATION_BINARY="$STAGE/network-domain-engine" \
+    GOTOOLCHAIN=go1.26.8 go test -count=1 -tags integration -run Integration -timeout 2m .
+)
 ```
 
 首次迁移，在普通用户身份下运行：

@@ -14,7 +14,7 @@ import (
 
 const version = "0.3.24"
 
-func command(arguments []string) error {
+func managementCommand(arguments []string) error {
 	if len(arguments) == 0 || len(arguments) == 1 && (arguments[0] == "--help" || arguments[0] == "-h") {
 		fmt.Println("network-domain-engine: status | evidence | wired-app | config | prepare-service | check-service | upgrade | maintenance | version")
 		fmt.Println("The installed service manages its workers; do not start worker copies manually.")
@@ -22,6 +22,14 @@ func command(arguments []string) error {
 	}
 	if handled, err := applicationCommand(arguments); handled {
 		return err
+	}
+	return errors.New("unknown command")
+}
+
+// Keep the reference proxy out of the Rust release's executable call graph.
+func command(arguments []string) error {
+	if len(arguments) == 0 {
+		return errors.New("proxy command required")
 	}
 	if arguments[0] == "version" {
 		fmt.Println("network-domain-engine", version)
@@ -88,10 +96,18 @@ func command(arguments []string) error {
 }
 
 func main() {
-	if err := command(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	if len(os.Args) > 1 && (os.Args[1] == "run" || os.Args[1] == "check" || os.Args[1] == "version") {
+		os.Exit(proxyMain())
 	}
+	os.Exit(exitCode(managementCommand(os.Args[1:])))
+}
+
+func exitCode(err error) int {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
 }
 
 func inheritedListener(fd int, address string) (net.Listener, error) {
