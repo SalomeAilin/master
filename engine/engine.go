@@ -195,7 +195,7 @@ func dialMeasured(ctx context.Context, dial func(context.Context, string, string
 }
 
 func (e *engine) logRoute(id uint64, p plan) {
-	e.log.write("route", id, map[string]any{"target": net.JoinHostPort(p.host, p.port), "outbound": p.kind, "interface": p.iface})
+	e.log.write("route", id, &logEntry{Target: net.JoinHostPort(p.host, p.port), Outbound: p.kind, Interface: p.iface})
 }
 
 func (e *engine) dialTracked(ctx context.Context, p plan) (net.Conn, error) {
@@ -213,13 +213,10 @@ func (e *engine) dialTracked(ctx context.Context, p plan) (net.Conn, error) {
 }
 
 func (e *engine) logConnected(id uint64, p plan, conn net.Conn, reused bool) {
-	fields := map[string]any{"source": conn.LocalAddr().String(), "destination": conn.RemoteAddr().String(), "outbound": p.kind, "reused": reused}
+	fields := &logEntry{Source: conn.LocalAddr().String(), Destination: conn.RemoteAddr().String(), Outbound: p.kind, Reused: &reused}
 	if tracked, ok := conn.(*trackedConn); ok && !reused {
 		m := tracked.metrics
-		fields["tcp_connect_ms"] = float64(m.connect) / float64(time.Millisecond)
-		fields["dial_total_ms"] = float64(m.total) / float64(time.Millisecond)
-		fields["dial_attempts"] = m.attempts
-		fields["node_selection"] = m.selection
+		fields.connectionTiming = &connectionTiming{TCP: float64(m.connect) / float64(time.Millisecond), Total: float64(m.total) / float64(time.Millisecond), Attempts: m.attempts, Selection: m.selection}
 	}
 	e.log.write("connected", id, fields)
 }
@@ -289,5 +286,5 @@ func (e *engine) close() {
 }
 
 func (e *engine) failure(id uint64, err error) {
-	e.log.write("rejected", id, map[string]any{"error": fmt.Sprint(err)})
+	e.log.write("rejected", id, &logEntry{Error: fmt.Sprint(err)})
 }

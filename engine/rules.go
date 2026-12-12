@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"network-owned-engine/internal/policy"
@@ -142,7 +144,12 @@ func parseRuleData(data []byte, kind string) (*matcher, error) {
 	return set, nil
 }
 
+type domainMatch struct{ host, kind string }
+
+var domainSeed = maphash.MakeSeed()
+
 type ruleStore struct {
+	domains                 [512]atomic.Pointer[domainMatch]
 	managed                 *policy.Policy
 	mu                      sync.RWMutex
 	sets                    map[string]*matcher
@@ -209,19 +216,25 @@ func readRules(path string) ([]byte, error) {
 func (r *ruleStore) domain(host string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if r.protected.domain(host) {
-		return "foreign"
+	// Cache only the rule decision. An unlisted name still needs fresh
+	// DNS answers and the current address policy on every resolution.
+	slot := &r.domains[maphash.String(domainSeed, host)%uint64(len(r.domains))]
+	if hit := slot.Load(); hit != nil && hit.host == host {
+		return hit.kind
 	}
-	if r.local.domain(host) {
-		return "domestic"
+	kind := ""
+	switch {
+	case r.protected.domain(host):
+		kind = "foreign"
+	case r.local.domain(host):
+		kind = "domestic"
+	case r.sets["foreign"].domain(host):
+		kind = "foreign"
+	case r.sets["domestic"].domain(host):
+		kind = "domestic"
 	}
-	if r.sets["foreign"].domain(host) {
-		return "foreign"
-	}
-	if r.sets["domestic"].domain(host) {
-		return "domestic"
-	}
-	return ""
+	slot.Store(&domainMatch{strings.Clone(host), kind})
+	return kind
 }
 
 func (r *ruleStore) chinaGroup(ips []netip.Addr) (bool, []netip.Addr) {
@@ -234,11 +247,21 @@ func (r *ruleStore) chinaGroup(ips []netip.Addr) (bool, []netip.Addr) {
 		}
 	}
 	china := isChina(ips[0])
-	filtered := make([]netip.Addr, 0, len(ips))
-	for _, ip := range ips {
-		if isChina(ip) == china {
+	// Most answers use a single egress. Copy only when an address
+	// must be excluded, without modifying the caller's DNS slice.
+	var filtered []netip.Addr
+	for i, ip := range ips[1:] {
+		if isChina(ip) != china {
+			if filtered == nil {
+				filtered = make([]netip.Addr, i+1, len(ips)-1)
+				copy(filtered, ips)
+			}
+		} else if filtered != nil {
 			filtered = append(filtered, ip)
 		}
+	}
+	if filtered == nil {
+		return china, ips
 	}
 	return china, filtered
 }
@@ -279,6 +302,10 @@ func (r *ruleStore) apply(kind string, data []byte) error {
 	}
 	r.mu.Lock()
 	r.sets[kind] = set
+	// Readers hold RLock until the decision has been stored.
+	if kind != "china" {
+		clear(r.domains[:])
+	}
 	r.mu.Unlock()
 	return nil
 }
@@ -334,9 +361,9 @@ func (r *ruleStore) updater(ctx context.Context, source RuleSource, foreign Egre
 		}
 		event, err := r.fetch(ctx, client, source, &etag)
 		if err != nil {
-			log.write("rule_update_failed", 0, map[string]any{"kind": source.Kind, "error": err.Error()})
+			log.write("rule_update_failed", 0, &logEntry{Kind: source.Kind, Error: err.Error()})
 		} else {
-			log.write(event, 0, map[string]any{"kind": source.Kind})
+			log.write(event, 0, &logEntry{Kind: source.Kind})
 		}
 	}
 }

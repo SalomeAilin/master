@@ -173,22 +173,46 @@ type eventLog struct {
 	mu     sync.Mutex
 }
 
-func (l *eventLog) write(event string, id uint64, fields map[string]any) {
-	if fields == nil {
-		fields = map[string]any{}
+// A missing timing group identifies a reused or unmeasured connection.
+// Zero durations on a measured connection must still be recorded.
+type connectionTiming struct {
+	TCP       float64 `json:"tcp_connect_ms"`
+	Total     float64 `json:"dial_total_ms"`
+	Attempts  int     `json:"dial_attempts"`
+	Selection string  `json:"node_selection"`
+}
+
+type logEntry struct {
+	Time        string `json:"time"`
+	Event       string `json:"event"`
+	ID          uint64 `json:"id,omitempty"`
+	From        string `json:"from,omitempty"`
+	Protocol    string `json:"protocol,omitempty"`
+	Target      string `json:"target,omitempty"`
+	Interface   string `json:"interface,omitempty"`
+	Outbound    string `json:"outbound,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Destination string `json:"destination,omitempty"`
+	Reused      *bool  `json:"reused,omitempty"`
+	*connectionTiming
+	Error    string `json:"error,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Listener string `json:"listener,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+}
+
+func (l *eventLog) write(event string, id uint64, entry *logEntry) {
+	if entry == nil {
+		entry = &logEntry{}
 	}
-	fields["time"] = time.Now().UTC().Format(time.RFC3339Nano)
-	fields["event"] = event
-	if id != 0 {
-		fields["id"] = id
+	entry.Time, entry.Event, entry.ID = time.Now().UTC().Format(time.RFC3339Nano), event, id
+	// Encoder writes one complete JSON line. The file writer already
+	// serializes that write together with size checks and rotation.
+	if _, private := l.writer.(*privateLog); !private {
+		l.mu.Lock()
+		defer l.mu.Unlock()
 	}
-	data, err := json.Marshal(fields)
-	if err != nil {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if _, err = l.writer.Write(append(data, '\n')); err != nil {
+	if err := json.NewEncoder(l.writer).Encode(entry); err != nil {
 		fmt.Fprintln(os.Stderr, "engine log write failed:", err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"net"
 	"net/http"
@@ -95,6 +96,42 @@ func TestPolicyPrecedenceAndMixedAnswers(t *testing.T) {
 	p, err := e.resolve(context.Background(), "unknown.test:443")
 	if err != nil || p.kind != "foreign" || len(p.ips) != 1 || p.ips[0].String() != "1.0.0.1" {
 		t.Fatalf("%+v %v", p, err)
+	}
+}
+
+func TestDomainCacheCollisionAndRuleReplacement(t *testing.T) {
+	r := fixtureEngine(t).rules
+	const host = "change.test"
+	slot := &r.domains[maphash.String(domainSeed, host)%uint64(len(r.domains))]
+	slot.Store(&domainMatch{"other.test", "domestic"})
+	if r.domain(host) != "" || slot.Load().host != host {
+		t.Fatal("cache accepted a different host")
+	}
+	data := []byte(`{"version":2,"rules":[{"domain_suffix":["change.test","github.com"]}]}`)
+	if err := r.apply("domestic", data); err != nil {
+		t.Fatal(err)
+	}
+	if r.domain(host) != "domestic" || r.domain("github.com") != "foreign" {
+		t.Fatal("stale miss or lost protected domain")
+	}
+	if err := r.apply("foreign", data); err != nil {
+		t.Fatal(err)
+	}
+	if r.domain(host) != "foreign" {
+		t.Fatal("stale decision after precedence changed")
+	}
+}
+
+func TestMixedAnswerFilteringKeepsOrderAndDNSInput(t *testing.T) {
+	r := fixtureEngine(t).rules
+	a, b, c := netip.MustParseAddr("223.5.5.5"), netip.MustParseAddr("223.5.5.6"), netip.MustParseAddr("1.1.1.1")
+	ips := []netip.Addr{a, b, c, a, c, b}
+	domestic, out := r.chinaGroup(ips)
+	if !domestic || !slices.Equal(out, []netip.Addr{a, b, a, b}) || !slices.Equal(ips, []netip.Addr{a, b, c, a, c, b}) {
+		t.Fatal(out, ips)
+	}
+	if local, same := r.chinaGroup(ips[:2]); !local || &same[0] != &ips[0] {
+		t.Fatal("unmixed answers were copied")
 	}
 }
 
@@ -509,7 +546,11 @@ func TestHTTPRequestsTraceTheirAssignedSocket(t *testing.T) {
 		var ev struct {
 			Event, Source, Destination, Target string
 			ID                                 uint64
-			Reused                             bool
+			Reused                             *bool
+			Connect                            *float64 `json:"tcp_connect_ms"`
+			Total                              *float64 `json:"dial_total_ms"`
+			Attempts                           *int     `json:"dial_attempts"`
+			Selection                          *string  `json:"node_selection"`
 		}
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			t.Fatal(err)
@@ -527,7 +568,11 @@ func TestHTTPRequestsTraceTheirAssignedSocket(t *testing.T) {
 			}
 		case "connected":
 			connected++
-			if ev.ID != uint64(connected) || ev.Source != <-clientAddresses || ev.Destination != upstream.Listener.Addr().String() || ev.Reused != (connected == 2) {
+			if connected == 1 && (ev.Connect == nil || ev.Total == nil || ev.Attempts == nil || ev.Selection == nil) ||
+				connected == 2 && (ev.Connect != nil || ev.Total != nil || ev.Attempts != nil || ev.Selection != nil) {
+				t.Fatal("incorrect timing fields", line)
+			}
+			if ev.ID != uint64(connected) || ev.Source != <-clientAddresses || ev.Destination != upstream.Listener.Addr().String() || ev.Reused == nil || *ev.Reused != (connected == 2) {
 				t.Fatal(ev)
 			}
 		}
@@ -602,6 +647,39 @@ func TestSOCKSAndUnsupportedCommands(t *testing.T) {
 		}
 		client.Close()
 	}
+}
+
+func TestSOCKSPrefetchedPayloadAndMaxMethodList(t *testing.T) {
+	e := fixtureEngine(t)
+	mapTestDial(e, echoServer(t).Addr().String())
+	address := proxyFixture(t, e)
+	check := func(t *testing.T, target []byte) {
+		t.Helper()
+		c, err := net.DialTimeout("tcp4", address, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		packet := append([]byte{5, 255}, bytes.Repeat([]byte{1}, 254)...)
+		packet = append(packet, 0, 5, 1, 0)
+		packet = append(packet, target...)
+		packet = append(packet, 1, 187)
+		packet = append(packet, "first bytes"...)
+		if _, err := c.Write(packet); err != nil {
+			t.Fatal(err)
+		}
+		reply := make([]byte, 12+len("first bytes"))
+		if _, err := io.ReadFull(c, reply); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(reply[:10], []byte{5, 0, 5, 0, 0, 1, 127, 0, 0, 1}) || binary.BigEndian.Uint16(reply[10:12]) == 0 || string(reply[12:]) != "first bytes" {
+			t.Fatal(reply)
+		}
+	}
+	check(t, []byte{1, 223, 5, 5, 5})
+	host := strings.Repeat(strings.Repeat("a", 63)+".", 3) + strings.Repeat("b", 61)
+	check(t, append([]byte{3, byte(len(host))}, host...))
 }
 
 func TestHTTPForwardingPayloadAndHopHeaders(t *testing.T) {

@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-const version = "0.3.21"
+const version = "0.3.22"
 
 func command(arguments []string) error {
 	if len(arguments) == 0 || len(arguments) == 1 && (arguments[0] == "--help" || arguments[0] == "-h") {
@@ -63,7 +63,7 @@ func command(arguments []string) error {
 		}
 	}
 	if err != nil {
-		logger.write("startup_failed", 0, map[string]any{"error": err.Error()})
+		logger.write("startup_failed", 0, &logEntry{Error: err.Error()})
 		return err
 	}
 	if arguments[0] == "check" {
@@ -82,7 +82,7 @@ func command(arguments []string) error {
 		err = startEngine(ctx, c, logger)
 	}
 	if err != nil {
-		logger.write("startup_failed", 0, map[string]any{"error": err.Error()})
+		logger.write("startup_failed", 0, &logEntry{Error: err.Error()})
 	}
 	return err
 }

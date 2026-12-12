@@ -104,7 +104,8 @@ func (p *Policy) Ranges() int {
 }
 
 func (p *Policy) refresh() error {
-	signature := make([]fileSignature, 0, len(p.files))
+	var local [2]fileSignature
+	signature := local[:0]
 	for _, path := range p.files {
 		var status syscall.Stat_t
 		if err := syscall.Stat(path, &status); err != nil {
@@ -142,7 +143,7 @@ func (p *Policy) refresh() error {
 			ranges = append(ranges, [2]uint32{first, last})
 		}
 	}
-	p.signature, p.ranges, p.managed = signature, ranges.Merge(), managed
+	p.signature, p.ranges, p.managed = slices.Clone(signature), ranges.Merge(), managed
 	return nil
 }
 

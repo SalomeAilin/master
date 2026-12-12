@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"errors"
@@ -124,7 +125,7 @@ func (s *nodeSelector) order(p plan) ([]netip.Addr, *nodeHistory, map[netip.Addr
 		for len(s.hosts) >= nodeMaxHosts {
 			s.remove(s.lru.Back().Value.(*nodeHistory))
 		}
-		history = &nodeHistory{key: key, samples: make(map[netip.Addr]*nodeSample)}
+		history = &nodeHistory{key: key}
 		history.element = s.lru.PushFront(history)
 		s.hosts[key] = history
 	}
@@ -142,8 +143,7 @@ func (s *nodeSelector) order(p plan) ([]netip.Addr, *nodeHistory, map[netip.Addr
 	// Drop disappeared answers, including their failure penalties. An in-flight
 	// connection cannot put an old answer back after the current DNS set changes.
 	history.samples = samples
-	class := func(ip netip.Addr) int {
-		sample := samples[ip]
+	class := func(sample *nodeSample) int {
 		if now.Before(sample.retryAfter) {
 			return 2
 		}
@@ -153,26 +153,20 @@ func (s *nodeSelector) order(p plan) ([]netip.Addr, *nodeHistory, map[netip.Addr
 		return 1
 	}
 	slices.SortStableFunc(ordered, func(a, b netip.Addr) int {
-		if delta := class(a) - class(b); delta != 0 {
-			return delta
+		left, right := samples[a], samples[b]
+		x, y := class(left), class(right)
+		if x == 0 && y == 0 {
+			return cmp.Compare(left.rtt, right.rtt)
 		}
-		if class(a) == 0 {
-			if samples[a].rtt < samples[b].rtt {
-				return -1
-			}
-			if samples[a].rtt > samples[b].rtt {
-				return 1
-			}
-		}
-		return 0
+		return x - y
 	})
 	reason := "dns_order"
 	if !slices.Equal(ordered, p.ips) {
 		reason = "failure_backoff"
 	}
-	if class(ordered[0]) == 0 {
+	if class(samples[ordered[0]]) == 0 {
 		reason = "latency"
-		if preferred, ok := samples[history.preferred]; ok && class(history.preferred) == 0 {
+		if preferred, ok := samples[history.preferred]; ok && class(preferred) == 0 {
 			// Keep the incumbent when differences are within ordinary timing noise.
 			margin := max(time.Millisecond, preferred.rtt/10)
 			if preferred.rtt-samples[ordered[0]].rtt <= margin {
@@ -184,7 +178,7 @@ func (s *nodeSelector) order(p plan) ([]netip.Addr, *nodeHistory, map[netip.Addr
 	if history.requests%nodeExploreEvery == 0 {
 		candidate := netip.Addr{}
 		for _, ip := range ordered[1:] {
-			if class(ip) == 2 {
+			if class(samples[ip]) == 2 {
 				continue
 			}
 			if !candidate.IsValid() || samples[ip].measured.Before(samples[candidate].measured) {

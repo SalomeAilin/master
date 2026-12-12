@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -70,7 +71,7 @@ func (e *engine) serve(ctx context.Context, listener net.Listener) error {
 	defer workers.Wait()
 	// Close tracked sockets before waiting for protocol workers on shutdown.
 	defer e.close()
-	e.log.write("started", 0, map[string]any{"version": version, "listener": listener.Addr().String()})
+	e.log.write("started", 0, &logEntry{Version: version, Listener: listener.Addr().String()})
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -120,7 +121,7 @@ func (e *engine) serve(ctx context.Context, listener net.Listener) error {
 
 func (e *engine) http(w http.ResponseWriter, request *http.Request) {
 	id := e.ids.Add(1)
-	e.log.write("incoming", id, map[string]any{"from": request.RemoteAddr, "protocol": "http"})
+	e.log.write("incoming", id, &logEntry{From: request.RemoteAddr, Protocol: "http"})
 	if request.Method == http.MethodConnect {
 		e.connectHTTP(w, request, id)
 		return
@@ -323,11 +324,22 @@ type activity struct {
 
 func (a *activity) elapsed() time.Duration { return time.Since(a.start) }
 
+var relayBuffers = sync.Pool{New: func() any { return new([4 << 10]byte) }}
+
 // Each direction starts small. Streams that fill the buffer switch to the
 // usual 32 KiB copy size, independently of traffic in the other direction.
 func (a *activity) copyTo(dst io.Writer, src io.Reader) error {
 	const streamBuffer = 32 << 10
-	buf := make([]byte, 4<<10)
+	small := relayBuffers.Get().(*[4 << 10]byte)
+	buf := small[:]
+	release := func() {
+		if small != nil {
+			clear(small[:])
+			relayBuffers.Put(small)
+			small = nil
+		}
+	}
+	defer release()
 	for {
 		n, readErr := src.Read(buf)
 		if n > 0 {
@@ -347,70 +359,75 @@ func (a *activity) copyTo(dst io.Writer, src io.Reader) error {
 			return readErr
 		}
 		if n == len(buf) && n < streamBuffer {
+			release()
 			buf = make([]byte, streamBuffer)
 		}
 	}
 }
 
-func (e *engine) socks(ctx context.Context, client net.Conn) {
+func (e *engine) socks(ctx context.Context, client *bufferedConn) {
 	id := e.ids.Add(1)
-	e.log.write("incoming", id, map[string]any{"from": client.RemoteAddr().String(), "protocol": "socks5"})
-	header := make([]byte, 2)
-	if _, err := io.ReadFull(client, header); err != nil || header[0] != 5 || header[1] == 0 {
+	e.log.write("incoming", id, &logEntry{From: client.RemoteAddr().String(), Protocol: "socks5"})
+	// The largest SOCKS5 method list or domain fits the initial reader.
+	// Consume each field before the next read can reuse its storage.
+	r := client.reader
+	header, err := r.Peek(2)
+	if err != nil || header[0] != 5 || header[1] == 0 {
 		return
 	}
-	methods := make([]byte, int(header[1]))
-	if _, err := io.ReadFull(client, methods); err != nil {
+	n := int(header[1])
+	r.Discard(2)
+	methods, err := r.Peek(n)
+	if err != nil {
 		return
 	}
-	noAuth := false
-	for _, method := range methods {
-		if method == 0 {
-			noAuth = true
-		}
-	}
-	if !noAuth {
+	if bytes.IndexByte(methods, 0) < 0 {
 		client.Write([]byte{5, 255})
 		return
 	}
+	r.Discard(n)
 	if _, err := client.Write([]byte{5, 0}); err != nil {
 		return
 	}
-	request := make([]byte, 4)
-	if _, err := io.ReadFull(client, request); err != nil || request[0] != 5 || request[2] != 0 {
+	request, err := r.Peek(4)
+	if err != nil || request[0] != 5 || request[2] != 0 {
 		return
 	}
 	if request[1] != 1 {
 		socksReply(client, 7)
 		return
 	}
-	var host string
-	switch request[3] {
-	case 1:
-		address := make([]byte, 4)
-		if _, err := io.ReadFull(client, address); err != nil {
+	kind := request[3]
+	r.Discard(4)
+	size := 4
+	if kind == 3 {
+		length, err := r.ReadByte()
+		if err != nil || length == 0 {
 			return
 		}
-		host = net.IP(address).String()
-	case 3:
-		length := make([]byte, 1)
-		if _, err := io.ReadFull(client, length); err != nil || length[0] == 0 {
-			return
-		}
-		address := make([]byte, int(length[0]))
-		if _, err := io.ReadFull(client, address); err != nil {
-			return
-		}
-		host = string(address)
-	default:
+		size = int(length)
+	} else if kind != 1 {
 		socksReply(client, 8)
 		return
 	}
-	port := make([]byte, 2)
-	if _, err := io.ReadFull(client, port); err != nil {
+	address, err := r.Peek(size)
+	if err != nil {
 		return
 	}
-	p, err := e.resolve(ctx, net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(port)))))
+	var host string
+	if kind == 1 {
+		host = net.IP(address).String()
+	} else {
+		host = string(address)
+	}
+	r.Discard(size)
+	port, err := r.Peek(2)
+	if err != nil {
+		return
+	}
+	target := net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(port))))
+	r.Discard(2)
+	p, err := e.resolve(ctx, target)
 	if err != nil {
 		e.failure(id, err)
 		socksReply(client, 4)
@@ -423,19 +440,15 @@ func (e *engine) socks(ctx context.Context, client net.Conn) {
 		return
 	}
 	defer upstream.Close()
-	bound, err := net.ResolveTCPAddr("tcp4", upstream.LocalAddr().String())
-	if err != nil {
+	bound, ok := upstream.LocalAddr().(*net.TCPAddr)
+	if !ok || bound.IP.To4() == nil || bound.Port < 0 || bound.Port > 65535 {
 		socksReply(client, 1)
 		return
 	}
-	ip := bound.IP.To4()
-	if ip == nil {
-		socksReply(client, 1)
-		return
-	}
-	reply := []byte{5, 0, 0, 1}
-	reply = append(reply, ip...)
-	reply = append(reply, byte(bound.Port>>8), byte(bound.Port))
+	reply := make([]byte, 10)
+	reply[0], reply[3] = 5, 1
+	copy(reply[4:8], bound.IP.To4())
+	binary.BigEndian.PutUint16(reply[8:], uint16(bound.Port))
 	if _, err = client.Write(reply); err != nil {
 		return
 	}
