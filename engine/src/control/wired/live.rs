@@ -201,6 +201,53 @@ struct Case<'a> {
     label: &'a str,
 }
 impl Case<'_> {
+    // A test listener is not part of the app bundle. Verify that exact child
+    // separately and keep all sockets in the normal ownership check.
+    fn listener_key(&self, s: &State, snap: &mut Snapshot, owner: &Identity) -> Result<Key> {
+        ensure!(
+            owner.pid > 0 && owner.start > 0 && owner.credentials(s.uid, s.gid),
+            "unexpected helper identity"
+        );
+        let pos = snap
+            .processes
+            .iter()
+            .position(|p| p == owner)
+            .context("helper identity changed")?;
+        let family = if self.addr.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        let protocol = if self.proto == "tcp" {
+            libc::IPPROTO_TCP
+        } else {
+            libc::IPPROTO_UDP
+        };
+        let mut listener = None;
+        for (k, holder) in &snap.sockets {
+            if !holder.has(s.gid) {
+                continue;
+            }
+            ensure!(
+                holder.pid == owner.pid
+                    && holder.start == owner.start
+                    && holder.credentials(s.uid, s.gid),
+                "unexpected group socket holder"
+            );
+            ensure!(
+                k.family == family && k.protocol == protocol && listener.replace(*k).is_none(),
+                "unexpected test socket"
+            );
+        }
+        let key = listener.context("helper listener missing")?;
+        snap.processes.swap_remove(pos);
+        ensure!(
+            s.processes(snap)? == 0 && s.counts(snap)?.controlled == 1,
+            "unexpected session activity"
+        );
+        Ok(key)
+    }
+
     fn run(&self, mut live: Option<(&Mac, &mut State)>) -> Result<()> {
         let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("nonce unavailable"))?;
         let mut addr = self.addr;
@@ -254,19 +301,20 @@ impl Case<'_> {
         if let Some((_, s)) = live.as_mut()
             && self.server == Some((s.uid, s.gid))
         {
-            let snap = inspect(s)?;
             let pid = server.0.id() as i32;
-            let (key, _) = snap
-                .sockets
-                .iter()
-                .find(|(_, id)| id.pid == pid && id.credentials(s.uid, s.gid))
-                .context("helper socket missing")?;
+            let owner = identity(pid)?.context("helper exited")?;
+            ensure!(
+                Path::new(&owner.path) == std::env::current_exe()?.canonicalize()?,
+                "helper executable changed"
+            );
+            let mut snap = inspect(s)?;
+            let key = self.listener_key(s, &mut snap, &owner)?;
             s.observe(&snap)?;
             let receipt = State::read()?;
             let counts = receipt.counts(&snap)?;
             ensure!(
                 receipt.tracking
-                    && receipt.seen_sockets.contains(key)
+                    && receipt.seen_sockets.contains(&key)
                     && counts.controlled > 0
                     && counts.observed > 0,
                 "listener tracking was not persisted"
@@ -421,4 +469,58 @@ fn wired_pf_live() -> Result<()> {
     let outcome = exercise(&mac, &mut s, &a);
     release(&mac, &mut s, &a, None).map_err(|e| s.hold(e))?;
     outcome
+}
+
+#[test]
+fn only_the_verified_test_listener_can_run_outside_the_application_bundle() -> Result<()> {
+    let state = fixture();
+    let helper = Identity {
+        pid: 25,
+        start: 100,
+        path: "/test/pf-helper".into(),
+        uid: state.uid,
+        gid: state.gid,
+        real_gid: state.gid,
+        saved_gid: state.gid,
+    };
+    let key = Key {
+        handle: 7,
+        pcb: 8,
+        generation: 99,
+        family: libc::AF_INET,
+        protocol: libc::IPPROTO_TCP,
+    };
+    let snapshot = || Snapshot {
+        processes: vec![helper.clone()],
+        sockets: vec![(
+            key,
+            Identity {
+                path: String::new(),
+                ..helper.clone()
+            },
+        )],
+        ..Default::default()
+    };
+    let probe = control("tcp", LOOPBACK[0]);
+    let mut snap = snapshot();
+    assert!(state.processes(&snap).is_err());
+    assert_eq!(probe.listener_key(&state, &mut snap, &helper)?, key);
+    assert_eq!(state.counts(&snap)?.controlled, 1);
+    assert_eq!(state.processes(&snap)?, 0);
+    for i in 0..6 {
+        let mut snap = snapshot();
+        match i {
+            0 => snap.processes[0].start += 1,
+            1 => snap.processes[0].path = "/other".into(),
+            2 => snap.sockets[0].1.start += 1,
+            3 => snap.sockets[0].0.family = libc::AF_INET6,
+            4 => snap.sockets[0].0.protocol = libc::IPPROTO_UDP,
+            _ => snap.processes.push(Identity {
+                pid: 26,
+                ..helper.clone()
+            }),
+        }
+        assert!(probe.listener_key(&state, &mut snap, &helper).is_err());
+    }
+    Ok(())
 }

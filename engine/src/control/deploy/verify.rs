@@ -256,6 +256,32 @@ fn isolated_policy(text: &str, port: u16, log: &Path) -> String {
     }
     out
 }
+// launchctl bootstrap can return while xpcproxy is still preparing sockets.
+// Wait only for the first launch. An exit or replacement is a failed preflight.
+fn dns_started(
+    mut inspect: impl FnMut() -> Result<Launch>,
+    mut delay: impl FnMut(Duration) -> Result<()>,
+) -> Result<u32> {
+    let mut pid = 0;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let job = inspect()?;
+        ensure!(
+            matches!(job.exit.as_str(), "" | "(never exited)"),
+            "candidate DNS exited during startup"
+        );
+        if job.pid > 0 {
+            ensure!(pid == 0 || pid == job.pid, "candidate DNS restarted");
+            pid = job.pid;
+            if job.state == "running" {
+                return Ok(pid);
+            }
+        }
+        ensure!(Instant::now() < deadline, "candidate DNS did not start");
+        delay(Duration::from_millis(50))?;
+    }
+}
+
 fn preflight_dns(h: &Mac, bin: &str, c: &Service) -> Result<()> {
     let r = &c.routes;
     crate::dns_policy::installed(Path::new(DNS), r.dns)?;
@@ -300,10 +326,13 @@ fn preflight_dns(h: &Mac, bin: &str, c: &Service) -> Result<()> {
     );
     let result = (|| -> Result<()> {
         job.start(h)?;
+        let inspect = || job.inspect(h)?.context("missing candidate DNS");
+        let pid = dns_started(inspect, |d| h.wait(d))?;
         ensure!(dns(addr)?, "candidate DNS unavailable");
-        let pid = job.inspect(h)?.context("missing candidate DNS")?.pid;
+        let after = inspect()?;
         ensure!(
-            pid > 0
+            pid == after.pid
+                && after.state == "running"
                 && h.run(&["/bin/ps", "-p", &pid.to_string(), "-o", "user="])?
                     .trim()
                     == "nobody",
@@ -470,4 +499,22 @@ pub(super) fn accept(
         }
     }
     bail!("three acceptance rounds failed")
+}
+
+#[test]
+fn dns_preflight_waits_for_socket_activation_without_hiding_restarts() -> Result<()> {
+    let fixture = |state: &str, pid: u32, exit: &str| {
+        Launch::parse(&format!(
+            "state = {state}\npid = {pid}\nlast exit code = {exit}\n"
+        ))
+    };
+    let sequence = |next: Launch| {
+        let mut jobs = [fixture("xpcproxy", 18, "(never exited)"), next].into_iter();
+        dns_started(|| jobs.next().context("unexpected poll"), |_| Ok(()))
+    };
+    assert_eq!(sequence(fixture("running", 18, "(never exited)"))?, 18);
+    assert!(sequence(fixture("running", 19, "(never exited)")).is_err());
+    assert!(sequence(fixture("running", 18, "1")).is_err());
+    assert!(dns_started(|| Ok(fixture("waiting", 0, "")), |_| bail!("cancelled")).is_err());
+    Ok(())
 }

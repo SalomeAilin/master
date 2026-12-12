@@ -10,7 +10,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::unix::fs::{PermissionsExt, chown},
     process::{self, Command},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const EXE: &str = env!("CARGO_BIN_EXE_network-domain-engine");
@@ -32,6 +32,35 @@ fn dns_role_refuses_an_ordinary_process() -> Result<()> {
 }
 
 struct Fixture(String);
+impl Fixture {
+    fn running(&self) -> Result<u32> {
+        let deadline = Instant::now() + WAIT;
+        let mut pid = 0;
+        loop {
+            let info = Command::new("/bin/launchctl")
+                .args(["print", &self.0])
+                .output()?;
+            ensure!(info.status.success(), "DNS job disappeared");
+            let raw = std::str::from_utf8(&info.stdout)?;
+            let field = |name: &str| raw.lines().find_map(|line| line.trim().strip_prefix(name));
+            ensure!(
+                matches!(field("last exit code = "), None | Some("(never exited)")),
+                "DNS worker exited"
+            );
+            if let Some(raw) = field("pid = ") {
+                let next = raw.parse::<u32>()?;
+                ensure!(pid == 0 || pid == next, "DNS worker restarted");
+                pid = next;
+                if pid > 0 && field("state = ") == Some("running") {
+                    return Ok(pid);
+                }
+            }
+            ensure!(Instant::now() < deadline, "DNS job failed to start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let result = Command::new("/bin/launchctl")
@@ -178,7 +207,11 @@ log-facility={}
         .status()?;
     ensure!(status.success(), "launchd rejected DNS job");
     let job = Fixture(format!("system/{label}"));
-    let result = exercise((LOCAL, port).into());
+    let result = job.running().and_then(|pid| {
+        exercise((LOCAL, port).into())?;
+        ensure!(job.running()? == pid, "DNS worker changed during queries");
+        Ok::<_, anyhow::Error>(())
+    });
     if result.is_err() {
         let _ = Command::new("/bin/launchctl")
             .args(["print", &job.0])

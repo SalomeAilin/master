@@ -20,6 +20,35 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const PUBLIC: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 const DOMESTIC: Ipv4Addr = Ipv4Addr::new(223, 5, 5, 5);
 
+// TCP and UDP allocate ephemeral ports independently. Keep both descriptors
+// open so concurrent tests cannot claim either half of a DNS fixture.
+fn dns_pair(
+    first: Option<std::net::TcpListener>,
+) -> Result<(std::net::TcpListener, std::net::UdpSocket)> {
+    let mut first = first;
+    for _ in 0..16 {
+        let tcp = match first.take() {
+            Some(tcp) => tcp,
+            None => std::net::TcpListener::bind((LOCAL, 0)).context("allocate TCP fixture")?,
+        };
+        match std::net::UdpSocket::bind(tcp.local_addr()?) {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e).context("allocate UDP fixture"),
+        }
+    }
+    bail!("no common loopback port for DNS test")
+}
+
+#[test]
+fn dns_fixture_retries_an_occupied_udp_port() -> Result<()> {
+    let (tcp, occupied) = dns_pair(None)?;
+    let (tcp, udp) = dns_pair(Some(tcp))?;
+    assert_ne!(udp.local_addr()?, occupied.local_addr()?);
+    assert_eq!(tcp.local_addr()?, udp.local_addr()?);
+    Ok(())
+}
+
 fn resolver() -> Result<Resolver> {
     let hosts = Hosts::read(
         &b"127.0.0.1 localhost local-alias\n127.0.0.1 localhost\n::1 localhost # comment\n"[..],
@@ -91,9 +120,8 @@ fn flags_permissions_acl_and_socket_sets() -> Result<()> {
     assert!(!allowed.allows("[::1]:123".parse()?));
     let mut p = Policy::parse(FIXTURE)?;
     p.listen = vec![LOCAL];
-    let udp = std::net::UdpSocket::bind((LOCAL, 0))?;
+    let (tcp, udp) = dns_pair(None)?;
     p.port = udp.local_addr()?.port();
-    let tcp = std::net::TcpListener::bind((LOCAL, p.port))?;
     assert!(
         activation::listeners(
             &p,
@@ -441,8 +469,18 @@ async fn retries_and_loop_blocks_are_scoped_to_the_selected_egress() -> Result<(
 #[tokio::test]
 async fn simultaneous_requests_share_only_eligible_work_and_tcp_fallback() -> Result<()> {
     let mut r = resolver()?;
-    let socket = mock(&mut r, false, PUBLIC).await?;
-    let tcp = TcpListener::bind(socket.local_addr()?).await?;
+    let (tcp, socket) = dns_pair(None)?;
+    tcp.set_nonblocking(true)?;
+    socket.set_nonblocking(true)?;
+    let tcp = TcpListener::from_std(tcp)?;
+    let socket = UdpSocket::from_std(socket)?;
+    r.fixtures.insert(
+        Upstream {
+            wired: false,
+            ip: PUBLIC,
+        },
+        only_v4(socket.local_addr()?),
+    );
     let wired = mock(&mut r, true, DOMESTIC).await?;
     let mut q = query("a.Test.");
     let mut opt = Edns::new();
@@ -640,9 +678,8 @@ async fn activated_listeners_serve_both_protocols_then_release_the_port() -> Res
             let mut r = resolver()?;
             let journal = log_file()?;
             let log = journal::Journal::new(journal.path())?;
-            let tcp = std::net::TcpListener::bind((LOCAL, 0))?;
+            let (tcp, udp) = dns_pair(None)?;
             let addr = tcp.local_addr()?;
-            let udp = std::net::UdpSocket::bind(addr)?;
             r.policy.listen = vec![LOCAL];
             r.policy.port = addr.port();
             let sockets = activation::listeners(&r.policy, vec![udp.into()], vec![tcp.into()])?;
@@ -684,7 +721,8 @@ async fn activated_listeners_serve_both_protocols_then_release_the_port() -> Res
                     .count(),
                 3
             );
-            let _rebind = std::net::UdpSocket::bind(addr)?;
+            let _rebind =
+                std::net::UdpSocket::bind(addr).context("UDP port still in use after shutdown")?;
             assert!(TcpStream::connect(addr).await.is_err());
             Ok(())
         })
