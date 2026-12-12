@@ -22,7 +22,8 @@ struct Sample {
     failures: u8,
 }
 type Ticket = Rc<RefCell<Sample>>;
-type Key = (Rc<str>, u16);
+type Key = Rc<[u8]>;
+type Ranking = smallvec::SmallVec<[Candidate; 2]>;
 
 impl Sample {
     fn observe(&mut self, start: Instant, end: Instant, ok: bool) {
@@ -71,11 +72,8 @@ struct Candidate {
 
 impl History {
     fn reconcile(&mut self, ips: &[Ipv4Addr], now: Instant) {
-        let fresh = |s: &Ticket| {
-            s.borrow()
-                .measured
-                .is_none_or(|t| now.duration_since(t) < TTL)
-        };
+        let cutoff = now.checked_sub(TTL);
+        let fresh = |s: &Ticket| s.borrow().measured.is_none_or(|t| Some(t) > cutoff);
         if self.samples.len() == ips.len()
             && self
                 .samples
@@ -95,16 +93,16 @@ impl History {
         }
     }
 
-    fn order(&mut self, ips: &[Ipv4Addr], now: Instant) -> (&'static str, Vec<Candidate>) {
+    fn order(&mut self, ips: &[Ipv4Addr], now: Instant) -> (&'static str, Ranking) {
         self.used = now;
         self.requests += 1;
         self.reconcile(ips, now);
-        let mut ranked = Vec::with_capacity(ips.len());
+        let mut best_rank = (true, Duration::MAX);
         let mut best = 0;
         let mut preferred = None;
         let mut saw_delay = false;
         let mut reason = "dns_order";
-        for (i, (ip, ticket)) in self.samples.iter_mut().enumerate() {
+        let mut candidate = |i: usize, (ip, ticket): &(Ipv4Addr, Ticket)| {
             let sample = ticket.borrow();
             let delayed = sample.delayed(now);
             if !delayed && saw_delay {
@@ -112,19 +110,31 @@ impl History {
             }
             saw_delay |= delayed;
             let rank = (delayed, sample.rtt.unwrap_or(Duration::MAX));
-            ranked.push(Candidate {
-                ip: *ip,
-                sample: ticket.clone(),
-                rank,
-            });
-            if rank < ranked[best].rank {
+            if rank < best_rank {
                 best = i;
+                best_rank = rank;
             }
             if Some(*ip) == self.preferred {
                 preferred = Some(i);
             }
-        }
-        let (delayed, fastest) = ranked[best].rank;
+            Candidate {
+                ip: *ip,
+                sample: ticket.clone(),
+                rank,
+            }
+        };
+        // A pair fits inline. Collect longer answers into one exact-size
+        // allocation without checking the inline capacity on every push.
+        let mut ranked = match self.samples.as_slice() {
+            [a, b] => Ranking::from_buf([candidate(0, a), candidate(1, b)]),
+            many => Ranking::from_vec(
+                many.iter()
+                    .enumerate()
+                    .map(|(i, entry)| candidate(i, entry))
+                    .collect(),
+            ),
+        };
+        let (delayed, fastest) = best_rank;
         if !delayed && fastest != Duration::MAX {
             reason = "latency";
             if let Some(i) = preferred {
@@ -171,17 +181,40 @@ impl Nodes {
         port: u16,
         ips: &[Ipv4Addr],
         now: Instant,
-    ) -> (&'static str, Vec<Candidate>) {
-        let key = (Rc::from(host), port);
-        if let Some(old) = self.hosts.get(&key) {
-            self.lru.remove(&old.stamp);
-            if now.duration_since(old.used) >= TTL {
-                self.hosts.remove(&key);
-            }
-        }
+    ) -> (&'static str, Ranking) {
+        // Prefix the checked hostname with a fixed-width port. A borrowed
+        // lookup avoids allocating a hostname on every connection.
+        let mut temp = [0; 2 + crate::config::MAX_HOST_LEN];
+        let Some(key) = temp.get_mut(..2 + host.len()) else {
+            return ("dns_order", Ranking::new());
+        };
+        key[..2].copy_from_slice(&port.to_be_bytes());
+        key[2..].copy_from_slice(host.as_bytes());
+        let key: &[u8] = key;
         if !(2..=64).contains(&ips.len()) {
-            self.hosts.remove(&key);
-            return ("dns_order", Vec::new());
+            if let Some(old) = self.hosts.remove(key) {
+                self.lru.remove(&old.stamp);
+            }
+            return ("dns_order", Ranking::new());
+        }
+        if let Some(history) = self.hosts.get_mut(key) {
+            if now.duration_since(history.used) >= TTL {
+                history.requests = 0;
+                history.preferred = None;
+                history.samples.clear();
+            }
+            // Consecutive hits are already the newest entry. For any other
+            // hit, move the existing key to the end without copying its bytes.
+            if history.stamp != self.clock {
+                let entry = self
+                    .lru
+                    .remove(&history.stamp)
+                    .expect("indexed node history");
+                self.clock += 1;
+                history.stamp = self.clock;
+                self.lru.insert(self.clock, entry);
+            }
+            return history.order(ips, now);
         }
         if self.lru.len() >= 1024
             && let Some((_, old)) = self.lru.pop_first()
@@ -189,15 +222,15 @@ impl Nodes {
             self.hosts.remove(&old);
         }
         self.clock += 1;
+        let key = Key::from(key);
         self.lru.insert(self.clock, key.clone());
         let history = self.hosts.entry(key).or_insert_with(|| History {
             used: now,
-            stamp: 0,
+            stamp: self.clock,
             requests: 0,
             preferred: None,
             samples: Vec::new(),
         });
-        history.stamp = self.clock;
         history.order(ips, now)
     }
 }
@@ -399,6 +432,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hits_keep_the_right_port_and_evict_the_oldest_history() {
+        let mut nodes = Nodes::default();
+        let now = Instant::now();
+        let ips = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
+        let host = "a".repeat(crate::config::MAX_HOST_LEN);
+        let (_, first) = nodes.select(&host, 443, &ips, now);
+        let (_, other_port) = nodes.select(&host, 80, &ips, now);
+        assert!(!Rc::ptr_eq(&first[0].sample, &other_port[0].sample));
+        for n in 2..1024 {
+            nodes.select(&format!("host-{n}"), 443, &ips, now);
+        }
+        // Repeated hits must neither evict another host nor duplicate the key.
+        for _ in 0..3 {
+            let (_, hot) = nodes.select(&host, 443, &ips, now);
+            assert!(Rc::ptr_eq(&first[0].sample, &hot[0].sample));
+            assert!(!hot.spilled());
+        }
+        nodes.select("new", 443, &ips, now);
+        let (_, kept) = nodes.select(&host, 443, &ips, now);
+        let (_, replaced) = nodes.select(&host, 80, &ips, now);
+        assert!(Rc::ptr_eq(&first[0].sample, &kept[0].sample));
+        assert!(!Rc::ptr_eq(&other_port[0].sample, &replaced[0].sample));
+        other_port[0].sample.borrow_mut().observe(now, now, true);
+        assert!(replaced[0].sample.borrow().rtt.is_none());
+        assert_eq!((nodes.hosts.len(), nodes.lru.len()), (1024, 1024));
+        nodes.select(&host, 443, &ips[..1], now);
+        assert_eq!((nodes.hosts.len(), nodes.lru.len()), (1023, 1023));
+    }
+
+    #[test]
+    fn idle_history_forgets_inflight_results_and_exploration_counter() {
+        let mut nodes = Nodes::default();
+        let now = Instant::now();
+        let ips = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
+        let (_, old) = nodes.select("late", 443, &ips, now);
+        for _ in 1..7 {
+            nodes.select("late", 443, &ips, now);
+        }
+        let (why, new) = nodes.select("late", 443, &ips, now + TTL);
+        assert_eq!(why, "dns_order");
+        old[0].sample.borrow_mut().observe(now, now + TTL, true);
+        assert!(new[0].sample.borrow().rtt.is_none());
+        assert_eq!(nodes.lru.len(), 1);
+        let larger = [ips[1], ips[0], Ipv4Addr::new(8, 8, 8, 8)];
+        let (_, expanded) = nodes.select("late", 443, &larger, now + TTL);
+        assert!(expanded.spilled());
+        assert!(Rc::ptr_eq(&new[0].sample, &expanded[1].sample));
     }
 
     #[test]

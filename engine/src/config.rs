@@ -188,10 +188,12 @@ pub fn host(s: &str) -> Result<String> {
     Ok(checked(s)?.to_ascii_lowercase())
 }
 
+pub const MAX_HOST_LEN: usize = 253;
+
 pub fn checked(s: &str) -> Result<&str> {
     let s = s.strip_suffix('.').unwrap_or(s);
     ensure!(
-        s.len() <= 253
+        s.len() <= MAX_HOST_LEN
             && s.split('.').all(|label| {
                 (1..=63).contains(&label.len())
                     && !label.starts_with('-')

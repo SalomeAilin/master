@@ -282,7 +282,8 @@ pub async fn serve(
     from: SocketAddr,
     permit: OwnedSemaphorePermit,
 ) {
-    let failed = match immediate(&engine, &mut stream, from).await {
+    // Release DNS and dial state before the long-lived relay starts.
+    let failed = match Box::pin(immediate(&engine, &mut stream, from)).await {
         Some(Ok(upstream)) => {
             if stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_ok() {
                 let _ = tunnel(stream, upstream).await;

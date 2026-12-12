@@ -345,6 +345,13 @@ pub fn tunnel_rounds() -> Result<usize> {
 #[ignore = "bounded loopback test of idle and active tunnel memory"]
 fn held_tunnels() -> Result<()> {
     let rounds = tunnel_rounds()?;
+    // One transfer warms the relay buffers. Sampling afterward lets us
+    // measure idle residency without sending another 8 MiB per second.
+    let idle = env::var("SPLIT_BENCH_IDLE_SECONDS").map_or(Ok(0), |s| s.parse::<u64>())?;
+    ensure!(
+        idle == 0 || (rounds == 1 && idle <= 60),
+        "idle sampling requires one round and at most 60 seconds"
+    );
     let dir = tempfile::tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
@@ -387,6 +394,21 @@ fn held_tunnels() -> Result<()> {
         );
         if rounds > 4 {
             thread::sleep(Duration::from_secs((n + 1) as u64).saturating_sub(start.elapsed()));
+        }
+    }
+    for second in 1..=idle {
+        thread::sleep(Duration::from_secs(1));
+        println!("idle_seconds={second} rss_bytes={}", worker.rss()?);
+    }
+    if idle > 0 {
+        for (client, peer) in &peers {
+            for side in [client, peer] {
+                side.set_nonblocking(true)?;
+                ensure!(
+                    matches!(side.peek(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                    "idle socket closed or received unexpected data"
+                );
+            }
         }
     }
     drop(peers);

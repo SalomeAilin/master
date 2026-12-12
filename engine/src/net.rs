@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 pub struct Interface {
     index: NonZeroU32,
     flags: u32,
-    addresses: Vec<(u32, u32)>,
+    addresses: smallvec::SmallVec<[(u32, u32); 1]>,
 }
 
 fn index(name: &CStr) -> Result<NonZeroU32> {
@@ -141,7 +141,7 @@ impl Interface {
                 && link.get(8..8 + link[5] as usize) == Some(iface.as_bytes()),
             "egress changed or down"
         );
-        let mut addresses = Vec::new();
+        let mut addresses = smallvec::SmallVec::new();
         if family == libc::AF_INET {
             while !data.is_empty() {
                 addresses.push(prefix(record(&mut data, index, libc::RTM_NEWADDR)?)?);

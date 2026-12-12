@@ -204,34 +204,38 @@ impl Engine {
         }
     }
 
-    async fn socks(&self, mut client: BufReader<TcpStream>, from: SocketAddr) -> Result<()> {
+    async fn socks(
+        &self,
+        client: &mut BufReader<TcpStream>,
+        from: SocketAddr,
+    ) -> Result<Option<TcpStream>> {
         let id = self.incoming(from, "socks5");
-        let (name, port) = timeout(Duration::from_secs(10), negotiate(&mut client)).await??;
+        let (name, port) = timeout(Duration::from_secs(10), negotiate(client)).await??;
         let plan = match self.resolve(id, &name, port).await {
             Ok(plan) => plan,
             Err(e) => {
                 self.reject(id, &e);
-                reply(&mut client, 4).await?;
-                return Ok(());
+                reply(client, 4).await?;
+                return Ok(None);
             }
         };
         let socket = match self.connect(id, plan).await {
             Ok(socket) => socket,
             Err(e) => {
                 self.reject(id, &e);
-                reply(&mut client, 5).await?;
-                return Ok(());
+                reply(client, 5).await?;
+                return Ok(None);
             }
         };
         let SocketAddr::V4(bound) = socket.source else {
-            return reply(&mut client, 1).await;
+            reply(client, 1).await?;
+            return Ok(None);
         };
         let mut response = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         response[4..8].copy_from_slice(&bound.ip().octets());
         response[8..].copy_from_slice(&bound.port().to_be_bytes());
         client.write_all(&response).await?;
-        tunnel(client, socket.stream).await?;
-        Ok(())
+        Ok(Some(socket.stream))
     }
 
     pub async fn accept(
@@ -245,6 +249,7 @@ impl Engine {
             listener: listener.local_addr()?,
         });
         let mut failures = 0;
+        let mut burst = 0;
         loop {
             let (client, from) = match listener.accept().await {
                 Ok(pair) => pair,
@@ -275,12 +280,27 @@ impl Engine {
                     match first.first() {
                         None => {}
                         Some(5) => {
-                            let _ = engine.socks(client, from).await;
+                            if let Ok(Some(upstream)) =
+                                Box::pin(engine.socks(&mut client, from)).await
+                            {
+                                let _ = tunnel(client, upstream).await;
+                            }
                         }
                         _ => crate::http::serve(engine, client, from, token).await,
                     }
                 }
             });
+            // Give established streams a turn when the accept queue stays full.
+            // An idle listener incurs no extra timer or wakeup.
+            if limit - capacity.available_permits() < 8 {
+                burst = 0;
+            } else {
+                burst += 1;
+                if burst == 8 {
+                    burst = 0;
+                    tokio::task::yield_now().await;
+                }
+            }
         }
     }
 }
