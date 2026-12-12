@@ -130,7 +130,7 @@ impl Engine {
         };
         self.log.emit(Event::Route {
             id,
-            target: &format!("{host}:{port}"),
+            target: format_args!("{host}:{port}"),
             outbound: line,
             interface: &self.outbound(line).iface,
         });

@@ -8,6 +8,7 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -31,7 +32,7 @@ pub enum Event<'a> {
     },
     Route {
         id: u64,
-        target: &'a str,
+        target: std::fmt::Arguments<'a>,
         outbound: Line,
         interface: &'a str,
     },
@@ -190,9 +191,51 @@ impl Private {
 // Flush early during a burst, always at a complete record boundary.
 const GROUP_LIMIT: usize = 8 * 1024;
 
+// The UTC date and whole seconds occupy 19 bytes. Only reuse that prefix
+// when the event's wall clock still points to the same second.
+#[derive(Default)]
+struct Timestamp {
+    second: Option<u64>,
+    bytes: [u8; 30],
+}
+
+impl Timestamp {
+    fn format(&mut self, now: SystemTime) -> Result<&str> {
+        let elapsed = now.duration_since(UNIX_EPOCH).ok();
+        let end = if let Some(t) = elapsed
+            && self.second == Some(t.as_secs())
+        {
+            let mut nanos = t.subsec_nanos();
+            let mut end = 19;
+            if nanos != 0 {
+                self.bytes[19] = b'.';
+                for digit in self.bytes[20..29].iter_mut().rev() {
+                    *digit = b'0' + (nanos % 10) as u8;
+                    nanos /= 10;
+                }
+                end = 29;
+                while self.bytes[end - 1] == b'0' {
+                    end -= 1;
+                }
+            }
+            self.bytes[end] = b'Z';
+            end + 1
+        } else {
+            self.second = None;
+            // Use the actual write position, including all fractional digits.
+            let mut cursor = io::Cursor::new(self.bytes.as_mut_slice());
+            OffsetDateTime::from(now).format_into(&mut cursor, &Rfc3339)?;
+            self.second = elapsed.map(|t| t.as_secs());
+            cursor.position() as usize
+        };
+        Ok(std::str::from_utf8(&self.bytes[..end])?)
+    }
+}
+
 pub struct Log {
     file: RefCell<Option<Private>>,
     buf: RefCell<Vec<u8>>,
+    timestamp: RefCell<Timestamp>,
     grouping: Cell<bool>,
     #[cfg(test)]
     writes: Cell<u64>,
@@ -211,6 +254,7 @@ impl Log {
         Ok(Self {
             file: RefCell::new(file),
             buf: RefCell::new(Vec::with_capacity(1024)),
+            timestamp: RefCell::default(),
             grouping: Cell::new(false),
             #[cfg(test)]
             writes: Cell::new(0),
@@ -274,7 +318,7 @@ impl Log {
     fn append(&self, event: Event<'_>) {
         let mut buf = self.buf.borrow_mut();
         let start = buf.len();
-        if let Err(e) = Self::encode(&mut buf, event) {
+        if let Err(e) = self.encode(&mut buf, event) {
             buf.truncate(start);
             eprintln!("cannot encode proxy event: {e}");
             return;
@@ -298,19 +342,18 @@ impl Log {
         buf.clear();
     }
 
-    fn encode(buf: &mut Vec<u8>, event: Event<'_>) -> Result<()> {
+    fn encode(&self, buf: &mut Vec<u8>, event: Event<'_>) -> Result<()> {
         #[derive(Serialize)]
         struct Record<'a> {
             time: &'a str,
             #[serde(flatten)]
             event: Event<'a>,
         }
-        let mut stamp = io::Cursor::new([0u8; 40]);
-        OffsetDateTime::now_utc().format_into(&mut stamp, &Rfc3339)?;
+        let mut stamp = self.timestamp.borrow_mut();
         serde_json::to_writer(
             &mut *buf,
             &Record {
-                time: std::str::from_utf8(&stamp.get_ref()[..stamp.position() as usize])?,
+                time: stamp.format(SystemTime::now())?,
                 event,
             },
         )?;
@@ -348,6 +391,101 @@ mod tests {
             from: "127.0.0.1:8000".parse().unwrap(),
             protocol: "http",
         }
+    }
+
+    #[test]
+    fn timestamps_match_rfc3339_across_rollovers_and_clock_changes() -> Result<()> {
+        use std::time::Duration;
+        let mut stamp = Timestamp::default();
+        for instant in [
+            UNIX_EPOCH,
+            UNIX_EPOCH + Duration::from_secs(1_709_251_199),
+            UNIX_EPOCH + Duration::from_secs(1_709_251_200),
+            UNIX_EPOCH - Duration::from_secs(1),
+            UNIX_EPOCH + Duration::from_secs(42),
+            UNIX_EPOCH,
+        ] {
+            for nanos in [
+                123_456_789,
+                1,
+                10,
+                1000,
+                10_000_000,
+                0,
+                999_999_999,
+                500_001_000,
+            ] {
+                let t = instant + Duration::from_nanos(nanos);
+                assert_eq!(stamp.format(t)?, OffsetDateTime::from(t).format(&Rfc3339)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn formatted_target_remains_a_single_json_string() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("routes");
+        let log = Log::new(Some(path.clone()), 1024, 1)?;
+        let host = "video.example.test";
+        let port = 65535u16;
+        log.emit(Event::Route {
+            id: 9,
+            target: format_args!("{host}:{port}"),
+            outbound: Line::Foreign,
+            interface: "test",
+        });
+        let record: Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(record["target"], "video.example.test:65535");
+        assert_eq!(record["outbound"], "foreign");
+        OffsetDateTime::parse(record["time"].as_str().unwrap(), &Rfc3339)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "explicit connection log encoding benchmark without file writes"]
+    fn connection_records() -> Result<()> {
+        use std::{hint::black_box, time::Instant};
+        let root = tempfile::tempdir()?;
+        let log = Log::new(Some(root.path().join("bench")), 1 << 20, 1)?;
+        let source = "127.0.0.1:8000".parse()?;
+        let destination = "192.0.2.1:443".parse()?;
+        let start = Instant::now();
+        for id in 1..=16384 {
+            log.append(Event::Incoming {
+                id,
+                from: source,
+                protocol: "http",
+            });
+            log.append(Event::Route {
+                id,
+                target: format_args!("video.example.test:443"),
+                outbound: Line::Domestic,
+                interface: "wired",
+            });
+            log.append(Event::Connected {
+                id,
+                source,
+                destination,
+                outbound: Line::Domestic,
+                reused: false,
+                timing: Some(Metrics {
+                    tcp_connect_ms: 0.275,
+                    dial_total_ms: 0.333,
+                    dial_attempts: 1,
+                    node_selection: "latency",
+                }),
+            });
+            let mut buf = log.buf.borrow_mut();
+            black_box(buf.as_slice());
+            buf.clear();
+        }
+        println!(
+            "three_records ns={:.2}",
+            start.elapsed().as_nanos() as f64 / 16384.
+        );
+        assert_eq!(log.groups(), 0);
+        Ok(())
     }
 
     #[test]

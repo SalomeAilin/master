@@ -6,7 +6,6 @@ use anyhow::{Context, Result, ensure};
 use regex::bytes::{RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr},
@@ -92,6 +91,48 @@ impl Ranges {
         let x = u32::from(ip);
         let at = self.0.partition_point(|&(_, hi)| hi < x);
         self.0.get(at).is_some_and(|&(lo, _)| lo <= x)
+    }
+
+    fn include(&mut self, fixed: &Self) {
+        if !fixed.0.is_empty() {
+            self.0.extend_from_slice(&fixed.0);
+            self.merge();
+        }
+    }
+
+    // Classify the whole interval around x, including gaps between domestic
+    // ranges. A previous end is strictly below x and a next start above it.
+    fn span(&self, x: u32) -> (u32, u32, Line) {
+        let at = self.0.partition_point(|&(_, hi)| hi < x);
+        let end = match self.0.get(at) {
+            Some(&(lo, hi)) if lo <= x => return (lo, hi, Line::Domestic),
+            Some(&(lo, _)) => lo - 1,
+            None => u32::MAX,
+        };
+        let start = if at == 0 { 0 } else { self.0[at - 1].1 + 1 };
+        (start, end, Line::Foreign)
+    }
+
+    fn filter(&self, first: Ipv4Addr, ips: &mut Vec<Ipv4Addr>) -> Line {
+        if ips.len() == 1 {
+            return if self.contains(first) {
+                Line::Domestic
+            } else {
+                Line::Foreign
+            };
+        }
+        let mut span = self.span(first.into());
+        let chosen = span.2;
+        // Reuse the search only within this DNS answer. Retain preserves
+        // duplicates and order, which also determine node selection ties.
+        ips.retain(|&ip| {
+            let x = u32::from(ip);
+            if x < span.0 || x > span.1 {
+                span = self.span(x);
+            }
+            span.2 == chosen
+        });
+        chosen
     }
 }
 
@@ -258,8 +299,10 @@ impl Policy {
 pub struct Rules {
     protected: Set,
     local: Set,
+    fixed: Ranges,
     china: Ranges,
-    sets: HashMap<Kind, Set>,
+    domestic: Set,
+    foreign: Set,
     policy: Option<Policy>,
     cache: PathBuf,
     names: Decisions,
@@ -267,19 +310,25 @@ pub struct Rules {
 
 impl Rules {
     pub fn new(c: &mut Config, path: &Path) -> Result<Self> {
-        let mut sets = HashMap::new();
+        let (mut domestic, mut foreign, mut china) = (None, None, None);
         for src in &c.rule_sources {
             let load = |path: &Path| Set::parse(src.kind, &read(path)?);
             let set = load(&c.cache_directory.join(src.kind.file()))
                 .or_else(|_| load(&src.seed))
                 .with_context(|| format!("no usable {:?} rules", src.kind))?;
-            sets.insert(src.kind, set);
+            match src.kind {
+                Kind::Domestic => domestic = Some(set),
+                Kind::Foreign => foreign = Some(set),
+                Kind::China => china = Some(set.ranges),
+            }
         }
-        let mut china = Ranges::default();
+        let mut fixed = Ranges::default();
         for value in std::mem::take(&mut c.china_cidr) {
-            china.add(&value, false)?;
+            fixed.add(&value, false)?;
         }
-        china.merge();
+        fixed.merge();
+        let mut china = china.context("missing IPv4 rules")?;
+        china.include(&fixed);
         let managed = path == Path::new("/usr/local/etc/network-domain-proxy.json")
             && c.cache_directory == Path::new("/var/db/network-domain-proxy/independent-cache");
         Ok(Self {
@@ -293,8 +342,10 @@ impl Rules {
                 signature: None,
                 active: None,
             }),
+            fixed,
             china,
-            sets,
+            domestic: domestic.context("missing domestic rules")?,
+            foreign: foreign.context("missing foreign rules")?,
             cache: c.cache_directory.clone(),
             names: Decisions::default(),
         })
@@ -313,8 +364,8 @@ impl Rules {
             [
                 (&self.protected, Line::Foreign),
                 (&self.local, Line::Domestic),
-                (&self.sets[&Kind::Foreign], Line::Foreign),
-                (&self.sets[&Kind::Domestic], Line::Domestic),
+                (&self.foreign, Line::Foreign),
+                (&self.domestic, Line::Domestic),
             ]
             .into_iter()
             .find_map(|(s, l)| s.matches(name).then_some(l))
@@ -331,32 +382,29 @@ impl Rules {
     }
     pub fn group(&mut self, ips: &mut Vec<Ipv4Addr>) -> Result<Line> {
         let first = *ips.first().context("no IPv4 answers")?;
-        let mut filter = |is_cn: &dyn Fn(Ipv4Addr) -> bool| {
-            let domestic = is_cn(first);
-            if ips.len() > 1 {
-                ips.retain(|ip| is_cn(*ip) == domestic);
-            }
-            if domestic {
-                Line::Domestic
-            } else {
-                Line::Foreign
-            }
+        let table = match self.managed() {
+            Some(active) => active,
+            None => &self.china,
         };
-        Ok(match self.managed() {
-            Some(table) => filter(&|ip| table.contains(ip)),
-            None => {
-                filter(&|ip| self.china.contains(ip) || self.sets[&Kind::China].ranges.contains(ip))
-            }
-        })
+        Ok(table.filter(first, ips))
     }
     pub fn apply(&mut self, kind: Kind, data: &[u8]) -> Result<()> {
-        let set = Set::parse(kind, data)?;
+        let mut set = Set::parse(kind, data)?;
+        // Keep the downloaded document intact. Only its in-memory fallback
+        // includes the fixed ranges. A verified managed table stands alone.
+        if kind == Kind::China {
+            set.ranges.include(&self.fixed);
+        }
         self.private_cache()?;
         let mut f = tempfile::NamedTempFile::new_in(&self.cache)?;
         f.write_all(data)?;
         f.as_file().sync_all()?;
         f.persist(self.cache.join(kind.file()))?;
-        self.sets.insert(kind, set);
+        match kind {
+            Kind::China => self.china = set.ranges,
+            Kind::Domestic => self.domestic = set,
+            Kind::Foreign => self.foreign = set,
+        }
         if kind != Kind::China {
             self.names.clear();
         }
@@ -367,6 +415,130 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_one_set_preserves_precedence_and_invalidates_prior_decisions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (_, mut rules, _) = crate::tests::fixture(root.path())?;
+        let name = "edge.example.test";
+        let both = br#"{"version":2,"rules":[{"domain":["edge.example.test","video.local.test","protected.local.test"]}]}"#;
+        let other = br#"{"version":2,"rules":[{"domain":["other.example.test"]}]}"#;
+        assert_eq!(rules.domain(name), None);
+        rules.apply(Kind::Domestic, both)?;
+        assert_eq!(rules.domain(name), Some(Line::Domestic));
+        rules.apply(Kind::Foreign, both)?;
+        assert_eq!(rules.domain(name), Some(Line::Foreign));
+        assert_eq!(rules.domain("video.local.test"), Some(Line::Domestic));
+        assert_eq!(rules.domain("protected.local.test"), Some(Line::Foreign));
+        rules.apply(Kind::Foreign, other)?;
+        assert_eq!(rules.domain(name), Some(Line::Domestic));
+        rules.apply(Kind::Domestic, other)?;
+        assert_eq!(rules.domain(name), None);
+        assert_eq!(rules.domain("other.example.test"), Some(Line::Foreign));
+        Ok(())
+    }
+
+    #[test]
+    fn answer_filter_matches_individual_queries_including_gaps_and_edges() {
+        let mut state = 41u32;
+        for ranges in [
+            vec![],
+            vec![(0, u32::MAX)],
+            vec![(0, 0), (5, 10), (12, 13), (u32::MAX, u32::MAX)],
+            (0..76).map(|i| (i * 41 + 1, i * 41 + 17)).collect(),
+        ] {
+            let table = Ranges(ranges);
+            let edges = [0, 1, 4, 5, 10, 11, 12, 13, 14, u32::MAX - 1, u32::MAX];
+            for i in 0..1024 {
+                let mut ips: Vec<_> = (0..=i % 64)
+                    .map(|j| {
+                        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let x = if j % 3 == 0 {
+                            edges[(i + j) % edges.len()]
+                        } else {
+                            (state >> 16) % 4096
+                        };
+                        Ipv4Addr::from(x)
+                    })
+                    .collect();
+                let mut reference = ips.clone();
+                let first = table.contains(reference[0]);
+                reference.retain(|&ip| table.contains(ip) == first);
+                assert_eq!(table.filter(ips[0], &mut ips) == Line::Domestic, first);
+                assert_eq!(ips, reference);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_ranges_survive_updates_but_do_not_override_managed_policy() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut c, _, _) = crate::tests::fixture(root.path())?;
+        c.china_cidr = vec!["1.1.1.0/24".into(), "223.5.5.128/25".into()];
+        let mut rules = Rules::new(&mut c, &root.path().join("config.json"))?;
+        let fixed = Ipv4Addr::new(1, 1, 1, 1);
+        let old = Ipv4Addr::new(223, 5, 5, 1);
+        let overlap = Ipv4Addr::new(223, 5, 5, 160);
+        let new = Ipv4Addr::new(8, 8, 8, 8);
+        let check = |r: &mut Rules, expected: &[Ipv4Addr]| -> Result<()> {
+            let mut ips = vec![fixed, old, overlap, new, fixed];
+            assert_eq!(r.group(&mut ips)?, Line::Domestic);
+            assert_eq!(ips, expected);
+            Ok(())
+        };
+        check(&mut rules, &[fixed, old, overlap, fixed])?;
+        let update = br#"{"version":2,"rules":[{"ip_cidr":["8.8.8.0/24"]}]}"#;
+        rules.apply(Kind::China, update)?;
+        assert_eq!(fs::read(rules.cache.join(Kind::China.file()))?, update);
+        check(&mut rules, &[fixed, overlap, new, fixed])?;
+        assert!(rules.apply(Kind::China, b"bad").is_err());
+        check(&mut rules, &[fixed, overlap, new, fixed])?;
+        let files = [root.path().join("managed"), root.path().join("extra")];
+        fs::write(&files[0], format!("{VERIFIED}223.5.5.0/25\n"))?;
+        fs::write(&files[1], b"")?;
+        rules.policy = Some(Policy {
+            files,
+            signature: None,
+            active: None,
+        });
+        let mut ips = vec![fixed, old, overlap, new];
+        assert_eq!(rules.group(&mut ips)?, Line::Foreign);
+        assert_eq!(ips, [fixed, overlap, new]);
+        assert!(rules.group(&mut Vec::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "explicit IPv4 answer classification benchmark"]
+    fn group_answers() -> Result<()> {
+        use std::{hint::black_box, time::Instant};
+        let root = tempfile::tempdir()?;
+        let (_, mut rules, _) = crate::tests::fixture(root.path())?;
+        let table = &mut rules.china;
+        table.0 = (0..8192u32)
+            .map(|n| {
+                let start = 0x0100_0000 + n * 512;
+                (start, start + 255)
+            })
+            .collect();
+        for (count, step) in [(1, 1), (2, 1), (8, 1), (64, 1), (64, 769)] {
+            let mut ips = Vec::with_capacity(count);
+            let start = Instant::now();
+            for i in 0..16384u32 {
+                let base = 0x0100_0000 + (i * 7919 % 16384) * 256;
+                ips.clear();
+                ips.extend((0..count).map(|j| Ipv4Addr::from(base + j as u32 * step)));
+                black_box(rules.group(black_box(&mut ips))?);
+                black_box(&ips);
+            }
+            println!(
+                "group_{count}_{step} ns={:.2}",
+                start.elapsed().as_nanos() as f64 / 16384.
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn borrowed_and_escaped_rules_outlive_the_source_buffer() -> Result<()> {
         let rules = {

@@ -2,9 +2,41 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-12，Rust 0.5.10。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-12，Rust 0.5.11。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.11 减少了同一批 IPv4 地址的重复查表。** 单个地址直接做二分查找。多个地址仍按首个地址选择线路，后续地址只要落在刚刚查到的连续区间内，就沿用该区间的判断。国内地址段之间的空隙也有明确的起止位置。筛选保留原有顺序和重复项，每份 DNS 答案都重新查表。
+
+国内、境外和 IPv4 三类规则各自存放。加载和更新 IPv4 规则时，程序提前合并配置中固定的地址段和下载的地址段，磁盘上的原始文件保持原样。存在经核验的托管地址表时仍只使用该表。日志保留每条事件的 UTC 时间和小数秒精度，同一秒内复用日期和整秒部分。
+
+首轮还试过合并拨号前的网卡查询。用同一程序分别测 8 组，每组准备 2,048 个回环套接字，单次准备耗时中位数从 6.65 微秒降到 5.72 微秒。但加入这项改动后，和 0.5.10 交替测试的 8 路、64 路完整连接总吞吐分别下降 5.9% 和 6.4%。单轮数据无法定位原因。最终保留 0.5.10 的拨号、网卡核验、超时和重试流程。
+
+同一台 Mac 上交替运行两个版本的 release 构建，各测 8 组，表中记录中位数。0.5.10 在临时目录中补入相同的测试。地址测试使用 8,192 个合成区间，每组构造并筛选 16,384 份答案。它使用普通规则表，不含托管文件状态检查。日志测试每组编码 16,384 组接入、选路和建连记录，不写磁盘。
+
+| 每次处理的内容 | 0.5.10 | 0.5.11 | 耗时减少 |
+|---|---:|---:|---:|
+| 1 个 IP | 19.77 ns | 11.05 ns | 44.1% |
+| 2 个相邻 IP | 52.97 ns | 13.20 ns | 75.1% |
+| 8 个相邻 IP | 157.12 ns | 19.86 ns | 87.4% |
+| 64 个相邻 IP | 1,168.68 ns | 89.44 ns | 92.3% |
+| 64 个分散 IP | 1,138.01 ns | 745.07 ns | 34.5% |
+| 每条连接的三条日志 | 1,006.13 ns | 901.28 ns | 10.4% |
+
+最终版的完整连接测试采用 0.5.10 的客户端，固定 DNS 答案、分流规则和本机回传服务。每版每档各 3 组，交替测试，组间至少间隔 34 秒。每组 4 批，每批 512 条新连接，HTTP CONNECT 和 SOCKS5 各半。共核对 24,576 条连接的选路、双向数据和日志顺序。
+
+| 版本 | 并发 | 三组的每批平均耗时（ms） | 总吞吐（连接/秒） | 按中位数折算（连接/秒） | 每批 CPU 时间（ms） | 单连接 P95（ms） |
+|---|---:|---|---:|---:|---:|---:|
+| 0.5.10 | 8 | 37.761、77.290、34.344 | 10,281 | 13,559 | 34.11 | 1.265 |
+| 0.5.11 | 8 | 35.764、97.363、35.445 | 9,112 | 14,316 | 32.86 | 1.255 |
+| 0.5.10 | 64 | 59.160、73.461、37.937 | 9,006 | 8,654 | 55.15 | 10.851 |
+| 0.5.11 | 64 | 34.271、36.292、33.507 | 14,759 | 14,940 | 31.61 | 9.565 |
+
+总吞吐按每版每档的 6,144 条连接除以三组累计用时计算。另一列用 512 除以三组每批耗时的中位数。CPU 时间包括子进程启动和退出，按批次平摊。CPU 时间和单连接 P95 各取三组中位数。
+
+8 路的总吞吐下降 11.4%，按中位数折算提高 5.6%。64 路的总吞吐提高 63.9%，但旧版有两组明显偏慢。测试期间同机负载波动较大，保留了全部慢样本。仅凭这次对照无法确认整体吞吐稳定提高，也无法推算外部网站的访问速度。
+
+两个代理各保持 128 条回环隧道，收发合计 8 MiB 后空闲 60 秒。0.5.10 和 0.5.11 的常驻内存首秒分别为 12.56 和 12.64 MiB，中位数为 5.98 和 6.94 MiB，末秒为 6.34 和 7.23 MiB。新版在本轮空闲时占用更多内存。只测了一轮，无法判断长期趋势。程序体积从 3,063,072 字节增至 3,079,584 字节。
 
 **0.5.10 优化了 DNS 缓存和节点选择。** 两处都用哈希表定位记录，用数组下标维护最近使用顺序。命中时只更新相邻位置，连续查询同一项时可直接比较键。系统 DNS 在栈上拼出查询键，未命中时才为上游请求分配字符串。缓存仍按原来的时间、条数和字节数限制回收，过期记录不会被当作命中。
 
@@ -321,6 +353,7 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact dns_policy::worker::tests::cached_packets --nocapture
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact nodes::select_batch --nocapture
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture dns_policy::worker::tests::cached_lookups nodes::rotating_hosts nodes::rotating_answers
+  cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture rules::tests::group_answers logs::tests::connection_records
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact batch::connections --nocapture
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact control::observer::journal_batch --nocapture
   "$CARGO_TARGET_DIR/release/network-domain-engine" check-dns -c ../config/dnsmasq-network-split.conf
