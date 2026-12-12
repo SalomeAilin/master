@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"time"
 
+	"network-owned-engine/internal/healthcheck"
 	"network-owned-engine/internal/netbind"
 	"network-owned-engine/internal/runtimecheck"
 )
@@ -36,15 +37,26 @@ func RunCommand(timeout time.Duration, name string, args ...string) (string, str
 
 // Router binds authorized addresses to the Ethernet gateway with host routes.
 type Router struct {
-	Policy    interface{ Allowed(string) bool }
-	Command   CommandFunc
-	Log       *Logger
-	Gateway   string
-	Interface string
+	LockBindings func() (func(), error)
+	Policy       interface{ Allowed(string) bool }
+	Command      CommandFunc
+	Log          *Logger
+	Gateway      string
+	Interface    string
 }
 
 // Bind enforces the address policy before any route lookup or change.
 func (r *Router) Bind(domain, ip string) {
+	if r.LockBindings != nil {
+		unlock, err := r.LockBindings()
+		if err != nil {
+			if !errors.Is(err, healthcheck.ErrBusy) {
+				r.Log.Error("DNS route lock failed: %v", err)
+			}
+			return
+		}
+		defer unlock()
+	}
 	if !r.Policy.Allowed(ip) {
 		return
 	}

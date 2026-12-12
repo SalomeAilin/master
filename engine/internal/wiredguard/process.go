@@ -51,6 +51,9 @@ func reservedProcess(p Identity) bool {
 
 func protectedProcess(p kernelProcess, s *State) bool {
 	name := strings.ToLower(p.Comm)
+	if s != nil && s.Target == feishu && (strings.Contains(name, "feishu") || strings.Contains(name, "lark")) {
+		return true
+	}
 	if reservedProcess(p.Identity) || strings.Contains(name, "baidu") || strings.Contains(name, "netdisk") {
 		return true
 	}

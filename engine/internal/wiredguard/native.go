@@ -201,10 +201,7 @@ func (n *Native) pfSnapshot(ctx context.Context) (PFSnapshot, error) {
 }
 
 func (n *Native) Preflight(ctx context.Context, s *State) error {
-	if err := trustedExecutable(App); err != nil {
-		return err
-	}
-	if _, err := command(ctx, "", "/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", appRequirement, AppBundle); err != nil {
+	if err := n.verifyApplication(ctx, s); err != nil {
 		return err
 	}
 	wired, err := installedWiredInterface(ctx, true)
@@ -229,7 +226,7 @@ func (n *Native) Preflight(ctx context.Context, s *State) error {
 		return err
 	}
 	p.Wired = wired
-	if s == nil {
+	if s == nil || (s.Phase == "reserved" && s.RuleHash == "" && s.Token == "") {
 		if err := ValidatePF(p, ""); err != nil {
 			return fmt.Errorf("%w; live PF main filter: %q", err, p.Root)
 		}
@@ -599,7 +596,11 @@ func (n *Native) LaunchApp(ctx context.Context, s *State) (Identity, error) {
 	case <-time.After(15 * time.Second):
 		return Identity{}, errors.New("GUI producer handshake timed out; launch remains unacknowledged")
 	}
-	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+	timeout := 15 * time.Second
+	if s.Target == feishu {
+		timeout += 30 * time.Second
+	} // Allow the second signature check to finish before observing launch.
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
 		select {
 		case err := <-exited:
 			return Identity{}, fmt.Errorf("GUI launcher exited: %v", err)
@@ -610,7 +611,7 @@ func (n *Native) LaunchApp(ctx context.Context, s *State) (Identity, error) {
 			return Identity{}, err
 		}
 		for _, p := range snap.Processes {
-			if p.Path == App && p.UID == s.UID && p.GID == s.GID && p.RealGID == s.GID && p.SavedGID == s.GID {
+			if p.Path == s.executable() && p.UID == s.UID && p.GID == s.GID && p.RealGID == s.GID && p.SavedGID == s.GID {
 				return p, nil
 			}
 		}
@@ -776,8 +777,8 @@ func (n *Native) launchChild(ctx context.Context, s State) error {
 		return err
 	}
 	for _, p := range snap.Processes {
-		if IsBaidu(p) {
-			return errors.New("Baidu already running; GUI launch refused")
+		if s.matchesApp(p) {
+			return errors.New("application already running; GUI launch refused")
 		}
 	}
 	self, err := nativeIdentity(os.Getpid())
@@ -795,10 +796,15 @@ func (n *Native) launchChild(ctx context.Context, s State) error {
 	if err != nil {
 		return err
 	}
-	if stored.Phase != "launching" || stored.Launcher == nil || !SameProcess(self, *stored.Launcher) || stored.UID != s.UID || stored.GID != s.GID {
+	if stored.Target != s.Target || stored.Version != s.Version || stored.BootID != s.BootID || stored.Phase != "launching" || stored.Launcher == nil || !SameProcess(self, *stored.Launcher) || stored.UID != s.UID || stored.GID != s.GID {
 		return errors.New("GUI launch ownership changed before application creation")
 	}
-	cmd := exec.Command(App)
+	if s.Target == feishu {
+		if err := n.verifyApplication(ctx, &s); err != nil {
+			return err
+		}
+	}
+	cmd := exec.Command(s.executable(), s.launchArgs()...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + n.Account.Home, "USER=" + n.Account.Name, "LOGNAME=" + n.Account.Name, "TMPDIR=/tmp/", "LC_ALL=C"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: s.UID, Gid: s.GID, Groups: n.Account.Groups}, Setpgid: true}
 	return cmd.Run()

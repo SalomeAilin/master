@@ -1,4 +1,4 @@
-// Package wiredguard manages an on-demand Baidu session. The PF barrier outlives
+// Package wiredguard manages an on-demand wired application session. The PF barrier outlives
 // the controller; only an explicit release after an empty ownership scan removes it.
 package wiredguard
 
@@ -64,6 +64,7 @@ type Account struct {
 }
 
 type State struct {
+	Target                   string      `json:"target,omitempty"`
 	Version                  int         `json:"version"`
 	BootID                   string      `json:"boot_id,omitempty"`
 	UID                      uint32      `json:"uid"`
@@ -83,7 +84,7 @@ type State struct {
 }
 
 func (s State) Validate() error {
-	if s.Version != 1 || s.UID == 0 || s.UID > 2147483647 || s.GID < 62000 || s.GID > 62127 {
+	if !((s.Version == 1 && s.Target == "") || (s.Version == 2 && s.Target == feishu)) || s.UID == 0 || s.UID > 2147483647 || s.GID < 62000 || s.GID > 62127 {
 		return errors.New("invalid wired session identity")
 	}
 	if !regexp.MustCompile(`^en[0-9]+$`).MatchString(s.Wired) {
@@ -116,7 +117,7 @@ func (s State) Validate() error {
 			return errors.New("invalid recorded process identity")
 		}
 	}
-	if s.App != nil && (s.App.Path != App || s.App.UID != s.UID || s.App.GID != s.GID || s.App.RealGID != s.GID || s.App.SavedGID != s.GID) {
+	if s.App != nil && (s.App.Path != s.executable() || s.App.UID != s.UID || s.App.GID != s.GID || s.App.RealGID != s.GID || s.App.SavedGID != s.GID) {
 		return errors.New("recorded application identity differs from the dedicated session")
 	}
 	if s.Proxy != nil && (s.Proxy.Path != Binary || s.Proxy.UID != 4294967294 || s.Proxy.GID != 4294967294 || s.Proxy.RealGID != 4294967294 || s.Proxy.SavedGID != 4294967294) {
@@ -221,12 +222,12 @@ func Ownership(s State, snap Snapshot) (processes int, sockets int, err error) {
 		}
 		if p.GID == s.GID || p.RealGID == s.GID || p.SavedGID == s.GID {
 			processes++
-			if p.UID != s.UID || p.GID != s.GID || p.RealGID != s.GID || p.SavedGID != s.GID || !strings.HasPrefix(p.Path, AppBundle+"/") {
+			if p.UID != s.UID || p.GID != s.GID || p.RealGID != s.GID || p.SavedGID != s.GID || !strings.HasPrefix(p.Path, s.bundle()+"/") {
 				err = errors.New("unrecognized process uses the reserved GID; barrier retained")
 			}
 		}
-		if IsBaidu(p) && (p.UID != s.UID || p.GID != s.GID) {
-			err = errors.New("Baidu process outside the controlled session; coverage is incomplete")
+		if s.matchesApp(p) && (p.UID != s.UID || p.GID != s.GID) {
+			err = errors.New("application process outside the controlled session; coverage is incomplete")
 		}
 	}
 	counts, socketErr := CountSockets(s, snap)
@@ -325,13 +326,13 @@ func (c Controller) Start(ctx context.Context, s *State) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	snap, err := c.System.Inspect(ctx, nil)
+	snap, err := c.System.Inspect(ctx, s)
 	if err != nil {
 		return err
 	}
 	for _, p := range snap.Processes {
-		if IsBaidu(p) || p.GID == s.GID || p.RealGID == s.GID || p.SavedGID == s.GID {
-			return errors.New("old Baidu process or GID collision; close the existing app before starting")
+		if s.matchesApp(p) || p.GID == s.GID || p.RealGID == s.GID || p.SavedGID == s.GID {
+			return errors.New("old application process or GID collision; close the existing app before starting")
 		}
 	}
 	for _, socket := range snap.Sockets {
@@ -339,7 +340,7 @@ func (c Controller) Start(ctx context.Context, s *State) error {
 			return errors.New("reserved GID already holds a socket")
 		}
 	}
-	if err = c.System.Preflight(ctx, nil); err != nil {
+	if err = c.System.Preflight(ctx, s); err != nil {
 		return err
 	}
 	s.Phase = "reserved"
@@ -374,14 +375,14 @@ func (c Controller) Start(ctx context.Context, s *State) error {
 		return err
 	}
 	// Recheck immediately before launch. A foreground guard cannot prevent a
-	// different launcher from creating an unrelated Baidu process later.
+	// different launcher from creating an unrelated application process later.
 	snap, err = c.System.Inspect(ctx, s)
 	if err != nil {
 		return c.hold(s, err)
 	}
 	for _, p := range snap.Processes {
-		if IsBaidu(p) {
-			return c.hold(s, errors.New("Baidu appeared outside the launcher"))
+		if s.matchesApp(p) {
+			return c.hold(s, errors.New("application appeared outside the launcher"))
 		}
 	}
 	s.Phase = "launching"

@@ -72,6 +72,7 @@ func (c Config) Validate() error {
 
 type Guard struct {
 	Config
+	Updates    *AddressUpdater
 	Run        func(...string) (string, error)
 	BootID     func() (string, error)
 	ReadBlocks func() (netbind.FallbackRoutes, error)
@@ -498,6 +499,16 @@ func (g *Guard) Foreign() (bool, error) {
 }
 
 func (g *Guard) Bind(domain, ip string) error {
+	if g.Updates != nil {
+		unlock, err := g.LockBindings()
+		if errors.Is(err, healthcheck.ErrBusy) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	address, ok := policy.ParseIPv4(ip)
 	if !ok || !g.Policy.Allowed(address.String()) {
 		return nil
@@ -733,7 +744,7 @@ func (g *Guard) RunOnce(ctx context.Context) error {
 		return errors.New("local DNS listener did not respond")
 	}
 	bad := !g.fixedRoutesHealthy()
-	if !g.matches("163.181.253.200", g.WiredGateway, g.WiredInterface) {
+	if !g.matches(guardTarget, g.WiredGateway, g.WiredInterface) {
 		bad = true
 	}
 	// A slow DNS scan must not defer recovery until every domain has timed out.
@@ -767,7 +778,7 @@ func (g *Guard) RunOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if pending {
+	if pending || g.updateDue() {
 		details, _ := g.Run("/bin/launchctl", "print", ChinaLabel)
 		if !strings.Contains(details, "state = running") {
 			if _, err := g.Run("/bin/launchctl", "kickstart", ChinaLabel); err != nil {
@@ -791,6 +802,11 @@ func (g *Guard) Rebuild(ctx context.Context) error {
 		return err
 	}
 	defer release()
+	if g.Updates != nil && g.pendingUpdate() {
+		if err := g.syncAddresses(ctx); err != nil {
+			return err
+		}
+	}
 	var prefixes []netip.Prefix
 	for _, path := range []string{g.ChinaList, g.ExtraList} {
 		lines, err := ReadLines(path)
@@ -821,6 +837,14 @@ func (g *Guard) Rebuild(ctx context.Context) error {
 		return err
 	}
 	if !pending && g.fixedRoutesHealthy() {
+		if g.updateDue() {
+			if err := g.syncAddresses(ctx); err != nil {
+				g.Log("domestic address synchronization deferred: %v", err)
+				if g.pendingUpdate() {
+					return err
+				}
+			}
+		}
 		return g.domains(ctx, nil)
 	}
 	// Claim this pass before changing routes. A later request can then use

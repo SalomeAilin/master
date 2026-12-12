@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"network-owned-engine/internal/runtimecheck"
 )
 
 type DNSConfig struct {
@@ -42,16 +44,17 @@ type RuleSource struct {
 }
 
 type Config struct {
-	Version    int          `json:"version"`
-	Listen     string       `json:"listen"`
-	Domestic   Egress       `json:"domestic"`
-	Foreign    Egress       `json:"foreign"`
-	Protected  DomainRules  `json:"protected_foreign"`
-	Local      DomainRules  `json:"local_domestic"`
-	ChinaCIDR  []string     `json:"china_cidr"`
-	Sources    []RuleSource `json:"rule_sources"`
-	CacheDir   string       `json:"cache_directory"`
-	MaxClients int          `json:"max_clients"`
+	managedPolicy bool
+	Version       int          `json:"version"`
+	Listen        string       `json:"listen"`
+	Domestic      Egress       `json:"domestic"`
+	Foreign       Egress       `json:"foreign"`
+	Protected     DomainRules  `json:"protected_foreign"`
+	Local         DomainRules  `json:"local_domestic"`
+	ChinaCIDR     []string     `json:"china_cidr"`
+	Sources       []RuleSource `json:"rule_sources"`
+	CacheDir      string       `json:"cache_directory"`
+	MaxClients    int          `json:"max_clients"`
 }
 
 func decodeJSON(data []byte, value any) error {
@@ -83,6 +86,7 @@ func loadConfig(path string) (Config, error) {
 	if err = decodeJSON(data, &c); err != nil {
 		return c, err
 	}
+	c.managedPolicy = path == runtimecheck.Production.Config && c.CacheDir == runtimecheck.Production.Cache
 	return c, c.validate()
 }
 

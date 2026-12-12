@@ -3,6 +3,7 @@
 package policy
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"net/netip"
@@ -13,6 +14,9 @@ import (
 	"sync"
 	"syscall"
 )
+
+// ManagedHeader marks a list published after a verified route transaction.
+const ManagedHeader = "# network-domain-engine verified IPv4 list v1\n"
 
 // Files are the production address lists.
 var Files = []string{"/usr/local/etc/china_ip_list.txt", "/usr/local/etc/domestic_extra_routes.txt"}
@@ -52,6 +56,7 @@ type Policy struct {
 	mu        sync.Mutex
 	signature []fileSignature
 	ranges    IPv4Ranges
+	managed   bool
 }
 
 func New(files ...string) *Policy {
@@ -75,6 +80,22 @@ func (p *Policy) Allowed(ip string) bool {
 	return p.ranges.Contains(address)
 }
 
+// ManagedRanges returns one immutable policy snapshot for an entire DNS
+// answer. Once activated, a read failure must not resurrect stale seeds.
+func (p *Policy) ManagedRanges() (IPv4Ranges, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.refresh(); err != nil {
+		// A transient read error must not move domestic proxy traffic
+		// onto Wi-Fi. Only a fully parsed replacement changes this snapshot.
+		return p.ranges, p.managed
+	}
+	if !p.managed {
+		return nil, false
+	}
+	return p.ranges, true
+}
+
 // Ranges returns the number of merged ranges currently loaded, for tests.
 func (p *Policy) Ranges() int {
 	p.mu.Lock()
@@ -96,10 +117,14 @@ func (p *Policy) refresh() error {
 		return nil
 	}
 	var ranges IPv4Ranges
-	for _, path := range p.files {
+	managed := false
+	for i, path := range p.files {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
+		}
+		if i == 0 {
+			managed = bytes.HasPrefix(data, []byte(ManagedHeader))
 		}
 		lines, err := asciiLines(data)
 		if err != nil {
@@ -117,7 +142,7 @@ func (p *Policy) refresh() error {
 			ranges = append(ranges, [2]uint32{first, last})
 		}
 	}
-	p.signature, p.ranges = signature, ranges.Merge()
+	p.signature, p.ranges, p.managed = signature, ranges.Merge(), managed
 	return nil
 }
 
@@ -148,6 +173,20 @@ func ParseIPv4(text string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return address, true
+}
+
+// PublicPrefix checks the whole range, including reserved blocks between
+// two otherwise routable endpoints.
+func PublicPrefix(p netip.Prefix) bool {
+	if !p.IsValid() || !p.Addr().Is4() || p != p.Masked() || p.Overlaps(multicast) || p.Overlaps(sharedAddressSpace) {
+		return false
+	}
+	for _, blocked := range privateNetworks {
+		if p.Overlaps(blocked) {
+			return p.Bits() == 32 && Global(p.Addr())
+		}
+	}
+	return true
 }
 
 // Global mirrors Python's IPv4Address.is_global.

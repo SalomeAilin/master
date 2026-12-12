@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"network-owned-engine/internal/healthcheck"
 	"network-owned-engine/internal/netbind"
 	"network-owned-engine/internal/policy"
 )
@@ -399,5 +400,21 @@ func TestEventRouteReadFailureSkipsMutation(t *testing.T) {
 				t.Fatal(calls)
 			}
 		})
+	}
+}
+
+func TestObserverSkipsBindingDuringAddressChange(t *testing.T) {
+	rec := &recorder{}
+	r := router(t, rec)
+	r.LockBindings = func() (func(), error) { return nil, healthcheck.ErrBusy }
+	r.Bind("test.cn", "223.5.5.5")
+	if len(rec.calls) != 0 {
+		t.Fatal(rec.calls)
+	}
+	unlocked := false
+	r.LockBindings = func() (func(), error) { return func() { unlocked = true }, nil }
+	r.Bind("test.cn", "223.5.5.5")
+	if len(rec.calls) == 0 || !unlocked {
+		t.Fatal("binding did not resume")
 	}
 }

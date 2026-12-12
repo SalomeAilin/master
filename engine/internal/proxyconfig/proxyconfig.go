@@ -17,6 +17,8 @@ import (
 )
 
 const (
+	ruleBase       = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/"
+	ChinaURL       = ruleBase + "geo/geoip/cn.json"
 	RulesDirectory = "/usr/local/etc/network-domain-rules-independent"
 	CacheDirectory = "/var/db/network-domain-proxy/independent-cache"
 )
@@ -99,7 +101,7 @@ func Build(policyDir, rulesDirectory, cacheDirectory string) (Config, error) {
 	for _, source := range ruleSources {
 		c.RuleSources = append(c.RuleSources, RuleSource{
 			Kind:     source[0],
-			URL:      "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/" + source[1] + ".json",
+			URL:      ruleBase + source[1] + ".json",
 			Seed:     filepath.Join(rulesDirectory, source[0]+".json"),
 			Interval: "1h",
 		})

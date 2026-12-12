@@ -143,6 +143,7 @@ func parseRuleData(data []byte, kind string) (*matcher, error) {
 }
 
 type ruleStore struct {
+	managed                 *policy.Policy
 	mu                      sync.RWMutex
 	sets                    map[string]*matcher
 	protected, local, china *matcher
@@ -151,6 +152,9 @@ type ruleStore struct {
 
 func newRules(c Config) (*ruleStore, error) {
 	r := &ruleStore{sets: map[string]*matcher{}, cache: c.CacheDir}
+	if c.managedPolicy {
+		r.managed = policy.New(policy.Files...)
+	}
 	var err error
 	if r.protected, err = compileRules(c.Protected); err != nil {
 		return nil, err
@@ -224,6 +228,11 @@ func (r *ruleStore) chinaGroup(ips []netip.Addr) (bool, []netip.Addr) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	isChina := func(ip netip.Addr) bool { return r.china.ip(ip) || r.sets["china"].ip(ip) }
+	if r.managed != nil {
+		if ranges, active := r.managed.ManagedRanges(); active {
+			isChina = ranges.Contains
+		}
+	}
 	china := isChina(ips[0])
 	filtered := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
@@ -274,7 +283,7 @@ func (r *ruleStore) apply(kind string, data []byte) error {
 	return nil
 }
 
-func (r *ruleStore) updater(ctx context.Context, source RuleSource, foreign Egress, dns lookupFunc, log *eventLog) {
+func ruleClient(foreign Egress, dns lookupFunc) *http.Client {
 	transport := &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, TLSHandshakeTimeout: 8 * time.Second, IdleConnTimeout: 30 * time.Second,
 		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
@@ -301,8 +310,11 @@ func (r *ruleStore) updater(ctx context.Context, source RuleSource, foreign Egre
 			}
 			return dialAddresses(ctx, foreign.Interface, ips, port)
 		}}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("rule redirect rejected") }}
+	return &http.Client{Transport: transport, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("rule redirect rejected") }}
+}
+func (r *ruleStore) updater(ctx context.Context, source RuleSource, foreign Egress, dns lookupFunc, log *eventLog) {
+	client := ruleClient(foreign, dns)
+	defer client.CloseIdleConnections()
 	interval, _ := time.ParseDuration(source.Interval)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -314,6 +326,11 @@ func (r *ruleStore) updater(ctx context.Context, source RuleSource, foreign Egre
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		if source.Kind == "china" && r.managed != nil {
+			if _, active := r.managed.ManagedRanges(); active {
+				continue
+			}
 		}
 		event, err := r.fetch(ctx, client, source, &etag)
 		if err != nil {

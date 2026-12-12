@@ -47,6 +47,15 @@ type Runner struct {
 }
 
 func Probe(ctx context.Context, target string) Result {
+	return probe(ctx, target, http.MethodGet)
+}
+
+// ProbeHead observes the selected socket without following redirects.
+func ProbeHead(ctx context.Context, target string) Result {
+	return probe(ctx, target, http.MethodHead)
+}
+
+func probe(ctx context.Context, target, method string) Result {
 	started := time.Now()
 	result := Result{Phase: "request"}
 	var mu sync.Mutex
@@ -76,12 +85,15 @@ func Probe(ctx context.Context, target string) Result {
 		}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(request *http.Request, via []*http.Request) error {
+		if method == http.MethodHead {
+			return http.ErrUseLastResponse
+		}
 		if len(via) >= 10 || via[0].URL.Scheme == "https" && request.URL.Scheme != "https" {
 			return errors.New("unsafe health redirect")
 		}
 		return nil
 	}}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	request, err := http.NewRequestWithContext(ctx, method, target, nil)
 	if err == nil {
 		request.Header.Set("User-Agent", "network-split-health/1")
 		var response *http.Response

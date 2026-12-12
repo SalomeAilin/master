@@ -48,8 +48,8 @@ func previousBoot(s State, bootID string, bootMicros int64) error {
 
 func emptyAfterReboot(s State, snap Snapshot) error {
 	for _, p := range snap.Processes {
-		if IsBaidu(p) || reservedProcess(p) {
-			return errors.New("Baidu or a reserved-GID process is still present")
+		if s.matchesApp(p) || reservedProcess(p) {
+			return errors.New("application or a reserved-GID process is still present")
 		}
 		for _, old := range []*Identity{s.Proxy, s.App, s.Launcher} {
 			if old != nil && SameProcess(p, *old) {

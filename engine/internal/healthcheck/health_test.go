@@ -388,3 +388,17 @@ func TestRouteCheckUsesConfiguredInterfaceAndScopedGateway(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeHeadReportsOriginalSocketWithoutFollowingRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead || r.URL.Path != "/original" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer srv.Close()
+	result := ProbeHead(t.Context(), srv.URL+"/original")
+	if result.Err != nil || result.Status != http.StatusFound || result.RemoteIP != "127.0.0.1" || result.LocalIP != "127.0.0.1" || result.LocalInterface == "" {
+		t.Fatal(result)
+	}
+}

@@ -14,8 +14,8 @@ import (
 
 func Run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("wired-app: plan | preflight | open | start | status | evidence | recover | recover-reboot | release [-uid <existing-user-id>]")
-		fmt.Println("start requires the installed engine, administrator authorization, and all existing Baidu processes closed. No daemon is installed.")
+		fmt.Println("wired-app: plan | preflight | open | start | status | evidence | recover | recover-reboot | release [-uid <existing-user-id>] [-app baidu|feishu]")
+		fmt.Println("start requires the installed engine, administrator authorization, and all existing target application processes closed. No daemon is installed.")
 		fmt.Println("open reuses a verified session for the same user or starts a new foreground session. Direct application launches are not covered.")
 		fmt.Println("evidence samples the proxy and controlled app processes three times, with private PF counters and recent proxy logs in JSON.")
 		return nil
@@ -33,6 +33,10 @@ func Run(ctx context.Context, args []string) error {
 			uidDefault = parsed
 		}
 	}
+	appName := "baidu"
+	if action != "_launch" && action != "status" && action != "evidence" {
+		flags.StringVar(&appName, "app", "baidu", "target application (baidu or feishu)")
+	}
 	uid := flags.Uint("uid", uint(uidDefault), "existing unprivileged GUI account UID")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
@@ -40,6 +44,11 @@ func Run(ctx context.Context, args []string) error {
 	if flags.NArg() != 0 || uint64(*uid) > 2147483647 {
 		return errors.New("invalid wired-app arguments")
 	}
+	intent, err := targetState(appName)
+	if err != nil {
+		return err
+	}
+	intent.UID = uint32(*uid)
 	if action == "plan" {
 		account, err := LookupAccount(uint32(*uid))
 		if err != nil {
@@ -49,7 +58,7 @@ func Run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"application": App, "uid": account.UID, "original_gid": account.GID, "groups_before_primary_replacement": account.Groups, "proxy": "127.0.0.1:17891", "interface": wired, "anchor": Anchor, "state_directory": Directory, "deployment_verified": false, "requires": "administrator preflight, explicit app restart, live PF/socket verification and physical wired disconnect test", "boundary": "only processes and TCP/UDP sockets retaining the dedicated session credentials; external Finder/XPC brokers are not included"})
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"application": intent.executable(), "launch_arguments": intent.launchArgs(), "uid": account.UID, "original_gid": account.GID, "groups_before_primary_replacement": account.Groups, "proxy": "127.0.0.1:17891", "interface": wired, "anchor": Anchor, "state_directory": Directory, "deployment_verified": false, "requires": "administrator preflight, explicit app restart, live PF/socket verification and physical wired disconnect test", "boundary": "only processes and TCP/UDP sockets retaining the dedicated session credentials; external Finder/XPC brokers are not included"})
 	}
 	if os.Geteuid() != 0 {
 		return errors.New("administrator authorization is required for PF and complete socket ownership inspection")
@@ -97,6 +106,9 @@ func Run(ctx context.Context, args []string) error {
 	if action == "open" {
 		state, readErr := store.Read()
 		if readErr == nil {
+			if intent.Target != state.Target {
+				return errors.New("another application owns the current wired session")
+			}
 			return reuseSession(ctx, store, state, uint32(*uid))
 		}
 		if !os.IsNotExist(readErr) {
@@ -131,7 +143,7 @@ func Run(ctx context.Context, args []string) error {
 		if !os.IsNotExist(err) {
 			return err
 		}
-		snap, err := native.Inspect(ctx, nil)
+		snap, err := native.Inspect(ctx, &intent)
 		if err != nil {
 			return err
 		}
@@ -140,14 +152,19 @@ func Run(ctx context.Context, args []string) error {
 			return err
 		}
 		for _, p := range snap.Processes {
-			if IsBaidu(p) {
-				return errors.New("existing Baidu process must be closed before start")
+			if intent.matchesApp(p) {
+				return errors.New("existing application process must be closed before start")
 			}
 		}
-		if err = native.Preflight(ctx, nil); err != nil {
+		intent.Wired, err = installedWiredInterface(ctx, true)
+		if err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"preflight": "passed", "uid": account.UID, "candidate_gid": gid, "unresolved_paths": snap.UnresolvedPaths, "system_changed": false, "live_disconnect_test": "not_run"})
+		intent.Phase, intent.GID = "reserved", gid
+		if err = native.Preflight(ctx, &intent); err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"preflight": "passed", "application": intent.executable(), "uid": account.UID, "candidate_gid": gid, "unresolved_paths": snap.UnresolvedPaths, "system_changed": false, "live_disconnect_test": "not_run"})
 	}
 	release, err := store.Lock()
 	if err != nil {
@@ -167,7 +184,7 @@ func Run(ctx context.Context, args []string) error {
 			return err
 		}
 		native := &Native{Store: store, Account: account}
-		snap, err := native.Inspect(ctx, nil)
+		snap, err := native.Inspect(ctx, &intent)
 		if err != nil {
 			return err
 		}
@@ -183,18 +200,22 @@ func Run(ctx context.Context, args []string) error {
 		if bootErr != nil {
 			return bootErr
 		}
-		state = State{Version: 1, BootID: bootID, UID: account.UID, GID: gid, Phase: "reserved", Wired: wired}
+		state = intent
+		state.BootID, state.GID, state.Phase, state.Wired = bootID, gid, "reserved", wired
 		controller := Controller{System: native}
 		if err = controller.Start(ctx, &state); err != nil {
 			return err
 		}
-		if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"session": "started", "state": state, "unresolved_paths": native.lastUnresolvedPaths, "download_verified": false, "instruction": "set Baidu's HTTP proxy to 127.0.0.1:17891; verify controlled helpers and an actual download before claiming wired-only operation"}); err != nil {
+		if err = json.NewEncoder(os.Stdout).Encode(map[string]any{"session": "started", "state": state, "unresolved_paths": native.lastUnresolvedPaths, "download_verified": false, "instruction": state.instruction()}); err != nil {
 			return err
 		}
 		return controller.supervise(ctx, &state, wait)
 	}
 	if err != nil {
 		return err
+	}
+	if intent.Target != state.Target {
+		return errors.New("specify the application that owns the wired session")
 	}
 	account, err := LookupAccount(state.UID)
 	if err != nil {
