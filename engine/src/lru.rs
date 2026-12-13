@@ -36,6 +36,20 @@ impl<K: Eq + Hash + ?Sized, V> Lru<K, V> {
         self.entries.get(self.first).map(|e| &e.key)
     }
 
+    pub fn expire_oldest(&mut self, expired: impl FnOnce(&V) -> bool) -> bool {
+        let Some(e) = self.entries.get(self.first).filter(|e| expired(&e.value)) else {
+            return false;
+        };
+        let removed = self.remove(&e.key.clone()).is_some();
+        let capacity = self.entries.capacity();
+        if capacity >= 512 && self.entries.len() <= capacity / 8 {
+            let target = (self.entries.len() * 2).max(128);
+            self.entries.shrink_to(target);
+            self.index.shrink_to(target);
+        }
+        removed
+    }
+
     fn link(&mut self, older: usize, newer: usize) {
         if older == END {
             self.first = newer;

@@ -202,6 +202,14 @@ impl Nodes {
         ips: &[Ipv4Addr],
         now: Instant,
     ) -> (&'static str, Ranking) {
+        for _ in 0..4 {
+            if !self
+                .hosts
+                .expire_oldest(|h| now.duration_since(h.used) >= TTL)
+            {
+                break;
+            }
+        }
         let mut temp = [0; 2 + crate::config::MAX_HOST_LEN];
         let Some(key) = temp.get_mut(..2 + host.len()) else {
             return ("dns_order", Ranking::new());
@@ -343,6 +351,31 @@ pub async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expired_bursts_release_samples_without_evicting_active_nodes() {
+        let mut nodes = Nodes::default();
+        let start = Instant::now();
+        let ips = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
+        for port in 1..=1024 {
+            nodes.select("burst", port, &ips, start);
+        }
+        let (_, active) = nodes.select("burst", 1, &ips, start + TTL / 2);
+        let (_, stale) = nodes.select("burst", 2, &ips, start + TTL / 2);
+        let later = start + TTL;
+        nodes.select("other", 80, &ips[..1], later);
+        assert_eq!(nodes.hosts.len(), 1020);
+        for _ in 0..256 {
+            nodes.select("other", 80, &ips[..1], later);
+        }
+        assert_eq!(nodes.hosts.len(), 2);
+        assert!(nodes.hosts.capacity() < 512);
+        let (_, fresh) = nodes.select("burst", 1, &ips, later);
+        assert!(Rc::ptr_eq(&fresh[0].sample, &active[0].sample));
+        nodes.select("other", 80, &ips[..1], later + TTL);
+        assert_eq!(nodes.hosts.capacity(), 0);
+        assert_eq!(Rc::strong_count(&stale[0].sample), 1);
+    }
+
     #[test]
     fn ordering_tracks_latency_backoff_exploration_and_dns_changes() {
         let mut nodes = Nodes::default();

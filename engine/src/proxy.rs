@@ -237,7 +237,7 @@ impl Engine {
 
     async fn socks(
         &self,
-        client: &mut BufReader<TcpStream>,
+        client: &mut BufReader<crate::net::Client>,
         from: SocketAddr,
     ) -> Result<Option<TcpStream>> {
         let id = self.incoming(from, "socks5");
@@ -276,6 +276,10 @@ impl Engine {
         limit: usize,
     ) -> Result<()> {
         let capacity = Rc::new(());
+        let inherit_nodelay = socket2::SockRef::from(&listener)
+            .set_tcp_nodelay(true)
+            .is_ok();
+        let mut confirmed = false;
         self.log.emit(Event::Started {
             version: crate::VERSION,
             listener: listener.local_addr()?,
@@ -318,9 +322,14 @@ impl Engine {
                 continue;
             };
             let engine = self.clone();
-            let _ = client.set_nodelay(true);
+            if !confirmed {
+                confirmed = inherit_nodelay && client.nodelay().unwrap_or(false);
+                if !confirmed {
+                    let _ = client.set_nodelay(true);
+                }
+            }
             spawn_local(async move {
-                let mut client = BufReader::with_capacity(262, client);
+                let mut client = net::Client::buffered(client);
                 if let Ok(Ok(first)) = timeout(Duration::from_secs(10), client.fill_buf()).await {
                     match first.first() {
                         None => {}
@@ -345,7 +354,7 @@ async fn reply(s: &mut (impl AsyncWrite + Unpin), code: u8) -> Result<()> {
 }
 
 async fn negotiate<'a>(
-    s: &mut BufReader<TcpStream>,
+    s: &mut BufReader<crate::net::Client>,
     data: &'a mut [u8; 255],
 ) -> Result<(Cow<'a, str>, u16)> {
     ensure!(s.read_u8().await? == 5, "unsupported SOCKS version");
@@ -378,8 +387,14 @@ async fn negotiate<'a>(
     Ok((name, s.read_u16().await?))
 }
 
-pub async fn run(mut c: Config, rules: Rules, log: Rc<Log>, inherited: Option<i32>) -> Result<()> {
+pub async fn run(
+    mut c: Config,
+    mut rules: Rules,
+    log: Rc<Log>,
+    inherited: Option<i32>,
+) -> Result<()> {
     rules.private_cache()?;
+    rules.prime_policy();
     let sources = std::mem::take(&mut c.rule_sources);
     let cap = c.max_clients;
     let listener = net::listener(c.listen, inherited)
@@ -414,7 +429,7 @@ mod tests {
             for delayed in [false, true] {
                 let mut peer = TcpStream::connect(listener.local_addr()?).await?;
                 let (stream, _) = listener.accept().await?;
-                let mut client = BufReader::with_capacity(262, stream);
+                let mut client = net::Client::buffered(stream);
                 if delayed {
                     let mut first = std::pin::pin!(client.fill_buf());
                     std::future::poll_fn(|cx| {

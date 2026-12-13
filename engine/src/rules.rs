@@ -243,9 +243,23 @@ struct Policy {
     files: [PathBuf; 2],
     signature: Option<[Signature; 2]>,
     active: Option<Ranges>,
+    primed: bool,
 }
 
 impl Policy {
+    fn prime(&mut self) {
+        self.primed = self.refresh().is_ok();
+    }
+
+    fn current(&mut self) -> Option<&Ranges> {
+        let primed = std::mem::take(&mut self.primed);
+        if self.refresh().is_err() && primed {
+            self.signature = None;
+            self.active = None;
+        }
+        self.active.as_ref()
+    }
+
     fn signature(&self) -> Result<[Signature; 2]> {
         let stat = |path: &Path| -> Result<Signature> {
             let m = fs::symlink_metadata(path)?;
@@ -342,6 +356,7 @@ impl Rules {
                 ],
                 signature: None,
                 active: None,
+                primed: false,
             }),
             fixed,
             china,
@@ -372,10 +387,13 @@ impl Rules {
             .find_map(|(s, l)| s.matches(name).then_some(l))
         })
     }
+    pub fn prime_policy(&mut self) {
+        if let Some(p) = &mut self.policy {
+            p.prime();
+        }
+    }
     fn managed(&mut self) -> Option<&Ranges> {
-        let p = self.policy.as_mut()?;
-        let _ = p.refresh();
-        p.active.as_ref()
+        self.policy.as_mut()?.current()
     }
     pub fn skip(&mut self, kind: Kind) -> bool {
         kind == Kind::China && self.managed().is_some()
@@ -469,6 +487,78 @@ mod tests {
     }
 
     #[test]
+    fn primed_table_requires_confirmation_before_first_use() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut p = Policy {
+            files: [root.path().join("table"), root.path().join("extra")],
+            signature: None,
+            active: None,
+            primed: false,
+        };
+        p.prime();
+        assert!(!p.primed);
+        fs::write(&p.files[0], format!("{VERIFIED}1.1.1.0/24\n"))?;
+        fs::write(&p.files[1], "")?;
+        p.prime();
+        assert!(p.primed);
+        fs::remove_file(&p.files[1])?;
+        assert!(p.current().is_none());
+        fs::write(&p.files[1], "")?;
+        p.prime();
+        fs::write(&p.files[0], format!("{VERIFIED}223.5.5.0/24\n"))?;
+        let confirmed = p.current().unwrap();
+        assert!(!confirmed.contains(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(confirmed.contains(Ipv4Addr::new(223, 5, 5, 5)));
+        fs::remove_file(&p.files[1])?;
+        assert!(p.current().unwrap().contains(Ipv4Addr::new(223, 5, 5, 5)));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "explicit first lookup benchmark using private fixture files"]
+    fn first_policy_lookup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let files = [root.path().join("table"), root.path().join("extra")];
+        let mut data = String::from(VERIFIED);
+        for i in 0..8800 {
+            data.push_str(&format!("10.{}.{}.0/25\n", i / 256, i % 256));
+        }
+        fs::write(&files[0], data)?;
+        fs::write(&files[1], "")?;
+        for warm in [false, true] {
+            let mut first = Vec::new();
+            let mut total = Vec::new();
+            for _ in 0..31 {
+                let mut table = Policy {
+                    files: files.clone(),
+                    signature: None,
+                    active: None,
+                    primed: false,
+                };
+                let start = std::time::Instant::now();
+                if warm {
+                    table.prime();
+                }
+                let lookup = std::time::Instant::now();
+                assert!(
+                    table
+                        .current()
+                        .unwrap()
+                        .contains(Ipv4Addr::new(10, 1, 2, 3))
+                );
+                first.push(lookup.elapsed().as_nanos());
+                total.push(start.elapsed().as_nanos());
+            }
+            println!(
+                "primed={warm} first_ns={} total_ns={}",
+                first.select_nth_unstable(15).1,
+                total.select_nth_unstable(15).1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fixed_ranges_survive_updates_but_do_not_override_managed_policy() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (mut c, _, _) = crate::tests::fixture(root.path())?;
@@ -498,6 +588,7 @@ mod tests {
             files,
             signature: None,
             active: None,
+            primed: false,
         });
         let mut ips = smallvec::smallvec![fixed, old, overlap, new];
         assert_eq!(rules.group(&mut ips)?, Line::Foreign);
@@ -644,6 +735,7 @@ mod tests {
             files: [root.path().join("table"), root.path().join("extra")],
             signature: None,
             active: None,
+            primed: false,
         };
         fs::write(
             &policy.files[0],

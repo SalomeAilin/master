@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     future::poll_fn,
     io,
     mem::MaybeUninit,
@@ -8,7 +7,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
+    io::{AsyncRead, AsyncWrite, BufReader, ReadBuf},
     net::TcpStream,
     time::{Instant, sleep_until},
 };
@@ -21,7 +20,7 @@ fn forward_ready<const N: usize>(
     cx: &mut Context<'_>,
     source: &mut (impl AsyncRead + Unpin),
     dest: &mut (impl AsyncWrite + Unpin),
-    moved: &Cell<Instant>,
+    moved: &mut Instant,
 ) -> Poll<io::Result<(usize, Vec<u8>)>> {
     let mut space = [MaybeUninit::uninit(); N];
     let mut frame = ReadBuf::uninit(&mut space);
@@ -36,97 +35,210 @@ fn forward_ready<const N: usize>(
             return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
         }
         rest = &rest[sent..];
-        moved.set(Instant::now());
+        *moved = Instant::now();
     }
     Poll::Ready(Ok((frame.filled().len(), rest.to_vec())))
 }
 
-async fn pump(
-    mut source: impl AsyncRead + Unpin,
-    mut dest: impl AsyncWrite + Unpin,
-    moved: &Cell<Instant>,
-) -> io::Result<()> {
-    let mut full = 0;
-    loop {
-        let (n, pending) = poll_fn(|cx| {
-            if full < 2 {
-                forward_ready::<SMALL>(cx, &mut source, &mut dest, moved)
+#[derive(Default)]
+struct Direction {
+    pending: Vec<u8>,
+    sent: usize,
+    full: u8,
+    eof: bool,
+    closed: bool,
+}
+
+impl Direction {
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        source: &mut (impl AsyncRead + Unpin),
+        dest: &mut (impl AsyncWrite + Unpin),
+        moved: &mut Instant,
+    ) -> Poll<io::Result<()>> {
+        if self.closed {
+            return Poll::Ready(Ok(()));
+        }
+        let mut frames = 0;
+        while !self.eof {
+            while self.sent < self.pending.len() {
+                let n = ready!(Pin::new(&mut *dest).poll_write(cx, &self.pending[self.sent..]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                self.sent += n;
+                *moved = Instant::now();
+            }
+            if self.sent != 0 {
+                self.pending = Vec::new();
+                self.sent = 0;
+            }
+            if frames == 8 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let (n, tail) = if self.full < 2 {
+                ready!(forward_ready::<SMALL>(cx, source, dest, moved))?
             } else {
-                forward_ready::<LARGE>(cx, &mut source, &mut dest, moved)
+                ready!(forward_ready::<LARGE>(cx, source, dest, moved))?
+            };
+            if n == 0 {
+                self.eof = true;
+                break;
             }
-        })
-        .await?;
-        if n == 0 {
-            return dest.shutdown().await;
-        }
-        let mut sent = 0;
-        while sent < pending.len() {
-            let m = dest.write(&pending[sent..]).await?;
-            if m == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
+            if self.full < 2 {
+                self.full = if n == SMALL { self.full + 1 } else { 0 };
             }
-            sent += m;
-            moved.set(Instant::now());
+            frames += 1;
+            if !tail.is_empty() {
+                self.pending = tail;
+                return Poll::Pending;
+            }
         }
-        if full < 2 {
-            full = if n == SMALL { full + 1 } else { 0 };
-        }
+        ready!(Pin::new(dest).poll_shutdown(cx))?;
+        self.closed = true;
+        Poll::Ready(Ok(()))
     }
 }
 
-pub async fn tunnel(client: BufReader<TcpStream>, mut upstream: TcpStream) -> io::Result<()> {
+const IDLE: Duration = Duration::from_secs(300);
+const LINGER: Duration = Duration::from_secs(30);
+
+pub async fn tunnel(
+    client: BufReader<crate::net::Client>,
+    mut upstream: TcpStream,
+) -> io::Result<()> {
     let first = client.buffer().to_vec();
-    let mut stream = client.into_inner();
-    let (read, write) = stream.split();
-    relay((first.as_slice().chain(read), write), upstream.split()).await
+    let mut stream = client.into_inner().stream;
+    transfer(stream.split(), upstream.split(), first, IDLE, LINGER).await
 }
 
 pub async fn relay(
     client: (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
     upstream: (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
 ) -> io::Result<()> {
-    transfer(
-        client,
-        upstream,
-        Duration::from_secs(300),
-        Duration::from_secs(30),
-    )
-    .await
+    transfer(client, upstream, Vec::new(), IDLE, LINGER).await
 }
 
 async fn transfer(
-    (ar, aw): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
-    (br, bw): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    (mut ar, mut aw): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    (mut br, mut bw): (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    first: Vec<u8>,
     idle: Duration,
     linger: Duration,
 ) -> io::Result<()> {
-    let moved = Cell::new(Instant::now());
-    let upload = pump(ar, bw, &moved);
-    let download = pump(br, aw, &moved);
-    tokio::pin!(upload, download);
-    let (mut sent, mut received) = (false, false);
+    let mut upload = Direction {
+        pending: first,
+        ..Direction::default()
+    };
+    let mut download = Direction::default();
+    let mut moved = Instant::now();
+    let timer = sleep_until(moved + idle);
+    tokio::pin!(timer);
     let mut half = None;
-    while !sent || !received {
-        let deadline = match half {
-            Some(at) if at >= moved.get() => at + linger,
-            _ => moved.get() + idle,
-        };
-        tokio::select! {
-            result=&mut upload,if !sent=>{result?;sent=true;half=Some(Instant::now());},
-            result=&mut download,if !received=>{result?;received=true;half=Some(Instant::now());},
-            _=sleep_until(deadline)=>if moved.get()+idle<=Instant::now() ||
-                half.is_some_and(|at|at>=moved.get() && at+linger<=Instant::now()){
-                    return Err(io::ErrorKind::TimedOut.into());
-                },
+    poll_fn(|cx| {
+        let sent = upload.poll(cx, &mut ar, &mut bw, &mut moved)?.is_ready();
+        let upload_end = (sent && half.is_none()).then(Instant::now);
+        let received = download.poll(cx, &mut br, &mut aw, &mut moved)?.is_ready();
+        if sent && received {
+            return Poll::Ready(Ok(()));
         }
-    }
-    Ok(())
+        if (sent || received) && half.is_none() {
+            let at = upload_end.unwrap_or_else(Instant::now);
+            half = Some(at);
+            timer.as_mut().reset(at + linger);
+        }
+        while timer.as_mut().poll(cx).is_ready() {
+            let deadline = match half {
+                Some(at) if at >= moved => at + linger,
+                _ => moved + idle,
+            };
+            if deadline <= Instant::now() {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            timer.as_mut().reset(deadline);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::duplex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn pending_prefix_frees_storage_as_soon_as_it_drains() {
+        let (mut stream, _sender) = duplex(1);
+        let (mut dest, mut receiver) = duplex(2);
+        let mut direction = Direction {
+            pending: vec![1, 2, 3, 4],
+            ..Direction::default()
+        };
+        let mut moved = Instant::now();
+        for expected in [[1, 2], [3, 4]] {
+            poll_fn(|cx| {
+                assert!(
+                    direction
+                        .poll(cx, &mut stream, &mut dest, &mut moved)
+                        .is_pending()
+                );
+                Poll::Ready(())
+            })
+            .await;
+            let mut out = [0; 2];
+            receiver.read_exact(&mut out).await.unwrap();
+            assert_eq!(out, expected);
+        }
+        assert_eq!(direction.pending.capacity(), 0);
+        assert!(!direction.closed);
+    }
+
+    #[tokio::test]
+    async fn a_busy_direction_yields_and_resumes_without_losing_bytes() {
+        let data = vec![7u8; LARGE * 12];
+        let mut source = data.as_slice();
+        let mut out = Vec::new();
+        let mut moved = Instant::now();
+        let mut dir = Direction::default();
+        let mut polls = 0;
+        let copy = poll_fn(|cx| {
+            polls += 1;
+            dir.poll(cx, &mut source, &mut out, &mut moved)
+        });
+        tokio::time::timeout(Duration::from_secs(1), copy)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(polls > 1);
+        assert_eq!(out, data);
+    }
+
+    #[tokio::test]
+    async fn a_late_write_rearms_the_idle_timer() {
+        let (mut client, a) = duplex(32);
+        let (b, mut peer) = duplex(32);
+        let limit = Duration::from_millis(80);
+        let task = tokio::spawn(transfer(
+            tokio::io::split(a),
+            tokio::io::split(b),
+            Vec::new(),
+            limit,
+            limit,
+        ));
+        client.write_all(b"a").await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'a');
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        peer.write_all(b"b").await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'b');
+        let end = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
 
     #[tokio::test]
     async fn larger_reads_require_two_consecutive_full_frames() {
@@ -145,7 +257,10 @@ mod tests {
             }
         }
         let mut output = Vec::new();
-        pump(Frames(0), &mut output, &Cell::new(Instant::now()))
+        let mut dir = Direction::default();
+        let mut frames = Frames(0);
+        let mut moved = Instant::now();
+        poll_fn(|cx| dir.poll(cx, &mut frames, &mut output, &mut moved))
             .await
             .unwrap();
         let expected = [SMALL, 1, SMALL, SMALL, LARGE, 1]
@@ -203,7 +318,13 @@ mod tests {
             };
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
-                transfer(tokio::io::split(a), tokio::io::split(b), idle, limit),
+                transfer(
+                    tokio::io::split(a),
+                    tokio::io::split(b),
+                    Vec::new(),
+                    idle,
+                    limit,
+                ),
             )
             .await
             .unwrap();

@@ -242,7 +242,7 @@ fn plain_connect(buf: &[u8]) -> Option<(Host<'_>, u16, usize)> {
 
 async fn immediate(
     engine: &Engine,
-    stream: &mut BufReader<TcpStream>,
+    stream: &mut BufReader<crate::net::Client>,
     from: SocketAddr,
 ) -> Option<Result<TcpStream>> {
     let (host, port, consumed) = plain_connect(stream.buffer())?;
@@ -256,7 +256,7 @@ async fn immediate(
         let mut one = [0];
         tokio::select! {
             r=&mut open=>r,
-            peek=stream.get_ref().peek(&mut one), if consumed==stream.buffer().len()=>{
+            peek=stream.get_ref().stream.peek(&mut one), if consumed==stream.buffer().len()=>{
                 if matches!(peek,Ok(1)){open.await} else {Err(anyhow::anyhow!("client closed"))}
             }
         }
@@ -275,7 +275,7 @@ async fn immediate(
 
 pub async fn serve(
     engine: Rc<Engine>,
-    mut stream: BufReader<TcpStream>,
+    mut stream: BufReader<crate::net::Client>,
     from: SocketAddr,
     permit: ClientSlot,
 ) {
