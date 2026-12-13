@@ -1,6 +1,6 @@
 [package]
 name = "network-domain-engine"
-version = "0.5.15"
+version = "0.5.16"
 edition = "2024"
 rust-version = "1.88"
 publish = false
@@ -13,6 +13,7 @@ hickory-proto = { version = "0.25.2", default-features = false, features = ["std
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+itoa = "1"
 libc = "0.2"
 memmap2 = "0.9"
 regex = { version = "1", default-features = false, features = ["std", "perf-dfa", "perf-inline"] }

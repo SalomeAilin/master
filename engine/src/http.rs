@@ -1,7 +1,7 @@
 use crate::{
     config::Line,
     logs::Event,
-    proxy::{Engine, Host, Plan},
+    proxy::{ClientSlot, Engine, Host, Plan},
     relay::{relay, tunnel},
 };
 use anyhow::{Context, Result, ensure};
@@ -26,13 +26,12 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
-    sync::OwnedSemaphorePermit,
     task::spawn_local,
     time::timeout,
 };
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
-type Slot = Rc<OwnedSemaphorePermit>;
+type Slot = Rc<ClientSlot>;
 
 fn response(code: StatusCode, msg: &'static str) -> Response<Body> {
     let body = Full::new(Bytes::from_static(msg.as_bytes()))
@@ -278,7 +277,7 @@ pub async fn serve(
     engine: Rc<Engine>,
     mut stream: BufReader<TcpStream>,
     from: SocketAddr,
-    permit: OwnedSemaphorePermit,
+    permit: ClientSlot,
 ) {
     let failed = match Box::pin(immediate(&engine, &mut stream, from)).await {
         Some(Ok(upstream)) => {

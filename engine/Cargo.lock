@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "network-domain-engine"
-version = "0.5.15"
+version = "0.5.16"
 dependencies = [
  "anyhow",
  "bytes",
@@ -541,6 +541,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "itoa",
  "libc",
  "memmap2",
  "regex",

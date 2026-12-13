@@ -2,9 +2,15 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-13，Rust 0.5.15。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-13，Rust 0.5.16。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.16 优化连接日志和并发计数。** [日志模块](engine/src/logs.rs)把接入、选路和建连记录的固定字段直接写进原缓冲区，用十进制整数拼接 IPv4 地址与端口。可变字符串和浮点数仍由原 JSON 库编码。回归测试逐字节对照原格式，覆盖连接复用、特殊字符和 IPv6。写入时机、轮转上限、选路和断线保护不变。
+
+[代理](engine/src/proxy.rs)在单线程中按连接计数，省去跨线程信号量操作。HTTP 请求和升级后的隧道共享一个名额，最后一个使用者退出时释放。达到上限后，已有连接继续工作，新连接仍会被拒绝。
+
+2026-12-13 与 0.5.15 交替压测，每版每档并发各 8,192 条回环连接。每组三条日志的编码耗时中位数从 829 降至 357 纳秒，不含写盘。8 路总吞吐从每秒 15,329 升至 16,060 条，P99 从 1.575 降至 1.366 毫秒，四组中三组吞吐更高。64 路总吞吐变化不到 1%，P95 从 4.578 升至 4.653 毫秒，每批 CPU 时间中位数从 28.602 升至 29.084 毫秒。高并发下没有观察到稳定提速。测试使用固定 DNS 应答和本机回显，无法衡量公网访问速度。
 
 **0.5.15 收到 Wi-Fi 事件就检查路由。** [主服务](engine/src/control/wifi.rs)订阅 macOS 的链路和 IPv4 地址变化，收到通知后读取当前接口状态，调用与定时巡检相同的保护和恢复逻辑。断线时先装两条拒绝路由。重新连上后，只有可用地址、网关和默认路由通过核验，才按原有归属规则清除阻断。重复通知会合并，网关尚未就绪或操作失败时会短暂重试。事件监听出错时保留 30 秒巡检，下一轮重新订阅。没有新增常驻进程或公网探测。
 

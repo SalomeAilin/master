@@ -168,6 +168,7 @@ struct Network {
 impl Host for Network {
     fn wait(&self, delay: Duration) -> Result<()> {
         if delay == Duration::from_millis(50) {
+            std::thread::sleep(delay);
             return Ok(());
         }
         assert_eq!(delay, Duration::from_secs(3));
@@ -406,7 +407,12 @@ fn link_loss_with_stale_ip_blocks_and_only_a_usable_address_restores_wifi() -> R
     h.link_lost.set(true);
     let mut guard = Guard::new(&h, &r, &file);
     let other = exclusive(file.with_extension("wifi"))?;
-    assert!(guard.foreign().is_err());
+    let start = Instant::now();
+    assert_eq!(
+        guard.foreign().unwrap_err().to_string(),
+        "operation already in progress"
+    );
+    assert!(start.elapsed() >= Duration::from_millis(50));
     assert!(h.mutations.borrow().is_empty());
     drop(other);
     h.media_error.set(true);

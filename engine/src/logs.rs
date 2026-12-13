@@ -333,23 +333,94 @@ impl Log {
     }
 
     fn encode(&self, buf: &mut Vec<u8>, event: Event<'_>) -> Result<()> {
-        #[derive(Serialize)]
-        struct Record<'a> {
-            time: &'a str,
-            #[serde(flatten)]
-            event: Event<'a>,
-        }
         let mut stamp = self.timestamp.borrow_mut();
-        serde_json::to_writer(
-            &mut *buf,
-            &Record {
-                time: stamp.format(SystemTime::now())?,
-                event,
-            },
-        )?;
+        encode_record(buf, stamp.format(SystemTime::now())?, &event)?;
         buf.push(b'\n');
         Ok(())
     }
+}
+
+#[derive(Serialize)]
+struct Record<'a> {
+    time: &'a str,
+    #[serde(flatten)]
+    event: &'a Event<'a>,
+}
+
+fn address(buf: &mut Vec<u8>, addr: &SocketAddr) -> serde_json::Result<()> {
+    let SocketAddr::V4(v4) = addr else {
+        return serde_json::to_writer(buf, addr);
+    };
+    let mut digits = itoa::Buffer::new();
+    buf.push(b'"');
+    for (octet, sep) in v4.ip().octets().into_iter().zip(*b"...:") {
+        buf.extend_from_slice(digits.format(octet).as_bytes());
+        buf.push(sep);
+    }
+    buf.extend_from_slice(digits.format(v4.port()).as_bytes());
+    buf.push(b'"');
+    Ok(())
+}
+
+fn encode_record(buf: &mut Vec<u8>, time: &str, event: &Event<'_>) -> serde_json::Result<()> {
+    macro_rules! fields {
+        ($($field:ident),+) => {
+            $(
+                buf.extend_from_slice(concat!(",\"", stringify!($field), "\":").as_bytes());
+                serde_json::to_writer(&mut *buf, $field)?;
+            )+
+        };
+    }
+    let mut prefix = |kind: &[u8], id: u64| {
+        buf.extend_from_slice(br#"{"time":""#);
+        buf.extend_from_slice(time.as_bytes());
+        buf.extend_from_slice(kind);
+        buf.extend_from_slice(itoa::Buffer::new().format(id).as_bytes());
+    };
+    match event {
+        Event::Incoming { id, from, protocol } => {
+            prefix(br#"","event":"incoming","id":"#, *id);
+            buf.extend_from_slice(br#","from":"#);
+            address(buf, from)?;
+            fields!(protocol);
+        }
+        Event::Route {
+            id,
+            target,
+            outbound,
+            interface,
+        } => {
+            prefix(br#"","event":"route","id":"#, *id);
+            fields!(target, outbound, interface);
+        }
+        Event::Connected {
+            id,
+            source,
+            destination,
+            outbound,
+            reused,
+            timing,
+        } => {
+            prefix(br#"","event":"connected","id":"#, *id);
+            buf.extend_from_slice(br#","source":"#);
+            address(buf, source)?;
+            buf.extend_from_slice(br#","destination":"#);
+            address(buf, destination)?;
+            fields!(outbound, reused);
+            if let Some(Metrics {
+                tcp_connect_ms,
+                dial_total_ms,
+                dial_attempts,
+                node_selection,
+            }) = timing
+            {
+                fields!(tcp_connect_ms, dial_total_ms, dial_attempts, node_selection);
+            }
+        }
+        _ => return serde_json::to_writer(buf, &Record { time, event }),
+    }
+    buf.push(b'}');
+    Ok(())
 }
 
 #[cfg(test)]
@@ -410,6 +481,57 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn connection_bytes_match_serde() -> Result<()> {
+        let time = "2026-12-13T00:00:00.012Z";
+        let mut actual = Vec::new();
+        let mut check = |event: Event<'_>| -> Result<()> {
+            let start = actual.len();
+            encode_record(&mut actual, time, &event)?;
+            assert_eq!(
+                &actual[start..],
+                serde_json::to_vec(&Record {
+                    time,
+                    event: &event
+                })?
+            );
+            Ok(())
+        };
+        let target = "a\"b\\c\n示例";
+        for outbound in [Line::Domestic, Line::Foreign] {
+            check(Event::Route {
+                id: u64::MAX,
+                target: format_args!("{target}:{}", u16::MAX),
+                outbound,
+                interface: "\t\\\"",
+            })?;
+            for source in ["0.9.10.99:0", "100.101.254.255:65535", "[::1]:80"] {
+                let source = source.parse()?;
+                check(Event::Incoming {
+                    id: 0,
+                    from: source,
+                    protocol: "sock\"s",
+                })?;
+                for reused in [true, false] {
+                    check(Event::Connected {
+                        id: 42,
+                        source,
+                        destination: "192.0.2.1:443".parse()?,
+                        outbound,
+                        reused,
+                        timing: (!reused).then_some(Metrics {
+                            tcp_connect_ms: 1.25e-8,
+                            dial_total_ms: 12.345,
+                            dial_attempts: 2,
+                            node_selection: "a\nb",
+                        }),
+                    })?;
+                }
+            }
+        }
+        check(event(7))
     }
 
     #[test]

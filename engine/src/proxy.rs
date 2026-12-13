@@ -13,16 +13,27 @@ use std::{
     cell::{Cell, RefCell},
     net::{Ipv4Addr, SocketAddr},
     rc::Rc,
-    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
-    sync::Semaphore,
     task::spawn_local,
     time::{sleep, timeout},
 };
+
+pub(crate) struct ClientSlot {
+    _owner: Rc<()>,
+}
+
+impl ClientSlot {
+    fn acquire(owner: &Rc<()>, limit: usize) -> Option<Self> {
+        let active = Rc::strong_count(owner) - 1;
+        (active < limit).then(|| Self {
+            _owner: owner.clone(),
+        })
+    }
+}
 
 pub struct Engine {
     rules: RefCell<Rules>,
@@ -264,7 +275,7 @@ impl Engine {
         listener: tokio::net::TcpListener,
         limit: usize,
     ) -> Result<()> {
-        let capacity = Arc::new(Semaphore::new(limit));
+        let capacity = Rc::new(());
         self.log.emit(Event::Started {
             version: crate::VERSION,
             listener: listener.local_addr()?,
@@ -303,7 +314,7 @@ impl Engine {
             };
             failures = 0;
             remaining -= 1;
-            let Ok(token) = capacity.clone().try_acquire_owned() else {
+            let Some(token) = ClientSlot::acquire(&capacity, limit) else {
                 continue;
             };
             let engine = self.clone();
@@ -433,6 +444,22 @@ mod tests {
             Ok(())
         })
         .await?
+    }
+
+    #[test]
+    fn shared_http_slot_counts_once_until_last_user_leaves() {
+        let owner = Rc::new(());
+        assert!(ClientSlot::acquire(&owner, 0).is_none());
+        let first = Rc::new(ClientSlot::acquire(&owner, 2).unwrap());
+        let upgraded = first.clone();
+        let second = ClientSlot::acquire(&owner, 2).unwrap();
+        drop(first);
+        assert!(ClientSlot::acquire(&owner, 2).is_none());
+        drop(upgraded);
+        let third = ClientSlot::acquire(&owner, 2).unwrap();
+        assert!(ClientSlot::acquire(&owner, 2).is_none());
+        drop((second, third));
+        assert_eq!(Rc::strong_count(&owner), 1);
     }
 
     #[test]
