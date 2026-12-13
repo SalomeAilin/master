@@ -470,6 +470,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let networks = activation::networks()?;
     let log = journal::Journal::new(&resolver.policy.query_log)?;
     let rt = tokio::runtime::Builder::new_current_thread()
+        .max_io_events_per_tick(128)
         .enable_all()
         .build()?;
     let result = tokio::task::LocalSet::new().block_on(&rt, async {

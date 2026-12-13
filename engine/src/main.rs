@@ -93,11 +93,19 @@ fn parse(cmd: &str, mut args: impl Iterator<Item = String>) -> Result<Options> {
     Ok(opts)
 }
 
-async fn proxy_tasks<T>(log: &Log, run: impl Future<Output = T>) -> T {
+fn proxy_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    Builder::new_current_thread()
+        .max_io_events_per_tick(512)
+        .max_io_events_per_busy_tick(64)
+        .enable_all()
+        .build()
+}
+
+async fn proxy_tasks(log: &Log, run: impl Future<Output = Result<()>> + 'static) -> Result<()> {
     let tasks = LocalSet::new();
-    let service = tasks.run_until(run);
+    let service = tasks.run_until(tasks.spawn_local(run));
     tokio::pin!(service);
-    std::future::poll_fn(|cx| log.group(|| service.as_mut().poll(cx))).await
+    std::future::poll_fn(|cx| log.group(|| service.as_mut().poll(cx))).await?
 }
 
 async fn serve(opts: Options, config: Config, rules: Rules, log: Rc<Log>) -> Result<()> {
@@ -114,6 +122,17 @@ async fn serve(opts: Options, config: Config, rules: Rules, log: Rc<Log>) -> Res
 fn command() -> Result<()> {
     let mut args = env::args().skip(1);
     let cmd = args.next().unwrap_or_default();
+    if cfg!(split_resident) {
+        if cmd == "version" {
+            println!("network-domain-resident {VERSION}");
+            return Ok(());
+        }
+        ensure!(
+            matches!(cmd.as_str(), "service" | "worker"),
+            "resident command required"
+        );
+        return control::command(&cmd, args.collect());
+    }
     if control::COMMANDS.contains(&cmd.as_str()) {
         return control::command(&cmd, args.collect());
     }
@@ -148,7 +167,7 @@ fn command() -> Result<()> {
         if opts.check {
             return Ok(());
         }
-        let rt = Builder::new_current_thread().enable_all().build()?;
+        let rt = proxy_runtime()?;
         rt.block_on(proxy_tasks(&log, serve(opts, c, rules, log.clone())))
     };
     let status = start();

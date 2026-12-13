@@ -52,6 +52,7 @@ fn masked_controller() -> Result<()> {
     assert!(blocked(libc::SIGCHLD) && blocked(libc::SIGUSR1));
     unsafe { libc::alarm(12) };
     let mac = Mac::new()?;
+    assert!(mac.runtime.get().is_none());
     let t = Instant::now();
     let out = mac.exec(
         &[
@@ -62,6 +63,8 @@ fn masked_controller() -> Result<()> {
         4,
     )?;
     assert_eq!(out.ok()?, "ready");
+    let runtime = mac.runtime.get().unwrap();
+    assert!(std::ptr::eq(runtime, mac.runtime()?));
     let elapsed = t.elapsed();
     println!("short_command_ms={}", elapsed.as_millis());
     ensure!(

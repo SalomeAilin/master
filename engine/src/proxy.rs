@@ -35,6 +35,26 @@ impl ClientSlot {
         }
     }
 
+    async fn next(
+        owner: &Rc<()>,
+        listener: &tokio::net::TcpListener,
+        remaining: &mut usize,
+    ) -> std::io::Result<(TcpStream, SocketAddr)> {
+        std::future::poll_fn(|cx| {
+            if *remaining == 0 {
+                *remaining = Self::burst(owner);
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            let next = listener.poll_accept(cx);
+            if next.is_pending() {
+                *remaining = Self::burst(owner);
+            }
+            next
+        })
+        .await
+    }
+
     fn acquire(owner: &Rc<()>, limit: usize) -> Option<Self> {
         let active = Rc::strong_count(owner) - 1;
         (active < limit).then(|| Self {
@@ -295,18 +315,7 @@ impl Engine {
         let mut failures = 0;
         let mut remaining = ClientSlot::burst(&capacity);
         loop {
-            if remaining == 0 {
-                tokio::task::yield_now().await;
-                remaining = ClientSlot::burst(&capacity);
-            }
-            let accepted = std::future::poll_fn(|cx| {
-                let next = listener.poll_accept(cx);
-                if next.is_pending() {
-                    remaining = ClientSlot::burst(&capacity);
-                }
-                next
-            })
-            .await;
+            let accepted = ClientSlot::next(&capacity, &listener, &mut remaining).await;
             let (client, from) = match accepted {
                 Ok(pair) => pair,
                 Err(error) => {
@@ -418,6 +427,29 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_queued_connection_waits_for_runnable_clients_after_a_burst() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = TcpStream::connect(listener.local_addr()?).await?;
+        let log = Log::new(None, 1024, 1)?;
+        timeout(
+            Duration::from_secs(2),
+            crate::proxy_tasks(&log, async move {
+                let ran = Rc::new(Cell::new(false));
+                let flag = ran.clone();
+                spawn_local(async move { flag.set(true) });
+                let mut remaining = 0;
+                let owner = Rc::new(());
+                let (_, from) = ClientSlot::next(&owner, &listener, &mut remaining).await?;
+                assert_eq!(from, client.local_addr()?);
+                assert!(ran.get());
+                assert_eq!(remaining, ClientSlot::burst(&owner));
+                Ok(())
+            }),
+        )
+        .await?
+    }
 
     #[test]
     fn accept_budget_tracks_live_slots_and_recovers_after_a_burst() {

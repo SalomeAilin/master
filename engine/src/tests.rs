@@ -321,9 +321,13 @@ async fn absolute_http_strips_proxy_headers_and_reuses_connection() -> Result<()
         .await?
 }
 
-#[tokio::test]
+#[test]
 #[ignore]
-async fn batch_worker() -> Result<()> {
+fn batch_worker() -> Result<()> {
+    proxy_runtime()?.block_on(run_batch_worker())
+}
+
+async fn run_batch_worker() -> Result<()> {
     let root = PathBuf::from(env::var("SPLIT_BENCH_ROOT")?);
     let path = root.join("input.json");
     let mut c = Config::load(&path)?;
@@ -352,7 +356,7 @@ async fn batch_worker() -> Result<()> {
         &mut fs::OpenOptions::new().write(true).open("/dev/fd/4")?,
         &[1],
     )?;
-    proxy_tasks(&log, async {
+    proxy_tasks(&log, async move {
         tokio::select! {
             r=server=>r,
             _=stop.recv()=>Ok(()),

@@ -165,7 +165,7 @@ fn attempt(mac: &Mac, pid: &str, host: &str) -> Result<Value> {
     let before = sockets(mac, pid)?;
     let start = OffsetDateTime::now_utc();
     let clock = Instant::now();
-    let (port, mut tls) = mac.runtime.block_on(async {
+    let (port, mut tls) = mac.runtime()?.block_on(async {
         timeout(Duration::from_secs(30), async {
             let mut conn = TcpStream::connect("127.0.0.1:17890").await?;
             let port = conn.local_addr()?.port();
@@ -178,7 +178,7 @@ fn attempt(mac: &Mac, pid: &str, host: &str) -> Result<Value> {
         .await
     })??;
     let after = sockets(mac, pid)?;
-    let status=mac.runtime.block_on(async{
+    let status=mac.runtime()?.block_on(async{
         timeout(Duration::from_secs(10),async{
             tls.write_all(format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: network-split-verification/1\r\n\r\n").as_bytes()).await?;
             let mut line=String::new();

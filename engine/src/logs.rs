@@ -641,10 +641,11 @@ mod tests {
     async fn yielding_and_cancelling_a_proxy_flush_the_pending_group() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("events");
-        let log = Log::new(Some(path.clone()), 1024, 1)?;
-        let mut service = Box::pin(crate::proxy_tasks(&log, async {
-            log.emit(incoming(1));
-            std::future::pending::<()>().await;
+        let log = std::rc::Rc::new(Log::new(Some(path.clone()), 1024, 1)?);
+        let worker = log.clone();
+        let mut service = Box::pin(crate::proxy_tasks(&log, async move {
+            worker.emit(incoming(1));
+            std::future::pending().await
         }));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(service.as_mut().poll(&mut context).is_pending());

@@ -284,6 +284,22 @@ fn percentile(latencies: &mut [Duration], percent: usize) -> Duration {
     *latencies.select_nth_unstable(rank).1
 }
 
+fn worst_batch_p99(times: &mut [Duration]) -> Duration {
+    times
+        .chunks_mut(512)
+        .map(|batch| percentile(batch, 99))
+        .max()
+        .unwrap_or_default()
+}
+
+#[test]
+fn one_stalled_wave_is_visible_even_when_the_aggregate_is_fast() {
+    let mut times = vec![Duration::from_millis(1); 2048];
+    times[1024..1032].fill(Duration::from_millis(22));
+    assert_eq!(worst_batch_p99(&mut times), Duration::from_millis(22));
+    assert_eq!(percentile(&mut times, 99), Duration::from_millis(1));
+}
+
 #[test]
 fn percentiles_match_the_sorted_connection_times() -> Result<()> {
     let mut times: Vec<_> = (0..2048)
@@ -314,6 +330,10 @@ fn measure(
         }
         Ok(start.elapsed())
     })?;
+    println!(
+        "worst_batch_p99_ns={}",
+        worst_batch_p99(&mut latencies).as_nanos()
+    );
     let first = &mut latencies[..512];
     println!("first_p99_ns={}", percentile(first, 99).as_nanos());
     Ok((clients, duration / 4, p95(&mut latencies)?))
@@ -431,6 +451,10 @@ fn paired_connections() -> Result<()> {
             let nanos: Vec<_> = times.iter().map(Duration::as_nanos).collect();
             println!("samples_side={side} ns={}", serde_json::to_string(&nanos)?);
         }
+        println!(
+            "batch_side={side} worst_batch_p99_ns={}",
+            worst_batch_p99(times).as_nanos()
+        );
         let (first, rest) = times.split_at_mut(512);
         println!(
             "latency_side={side} first_p95_ns={} rest_p95_ns={} first_p99_ns={} rest_p99_ns={} p99_ns={}",

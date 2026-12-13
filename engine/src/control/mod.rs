@@ -369,20 +369,29 @@ impl Drop for ChildSignal {
     }
 }
 struct Mac {
-    runtime: Runtime,
+    runtime: std::cell::OnceCell<Runtime>,
     child_signal: ChildSignal,
 }
 impl Mac {
     fn new() -> Result<Self> {
         let child_signal = ChildSignal::enable().context("enable child exit notifications")?;
-        let runtime = Builder::new_current_thread().enable_all().build()?;
         Ok(Self {
-            runtime,
+            runtime: std::cell::OnceCell::new(),
             child_signal,
         })
     }
+    fn runtime(&self) -> Result<&Runtime> {
+        if let Some(runtime) = self.runtime.get() {
+            return Ok(runtime);
+        }
+        let runtime = Builder::new_current_thread()
+            .max_io_events_per_tick(32)
+            .enable_all()
+            .build()?;
+        Ok(self.runtime.get_or_init(|| runtime))
+    }
     fn local<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
-        LocalSet::new().block_on(&self.runtime, f)
+        LocalSet::new().block_on(self.runtime()?, f)
     }
     fn pipe(&self, args: &[&str], seconds: u64, stdin: &[u8]) -> Result<Response> {
         use tokio::io::AsyncWriteExt;
@@ -390,7 +399,7 @@ impl Mac {
             !args.is_empty() && Path::new(args[0]).is_absolute(),
             "absolute command required"
         );
-        self.runtime.block_on(async {
+        self.runtime()?.block_on(async {
             let mut cmd = tokio::process::Command::new(args[0]);
             cmd.args(&args[1..])
                 .env_clear()
@@ -518,9 +527,27 @@ fn command_args(args: &[String], takes: &[&str], switches: &[&str]) -> Result<Ve
     }
     Ok(positional)
 }
+fn installed_worker(rest: &[String]) -> Result<Service> {
+    root()?;
+    ensure!(
+        (rest.is_empty() || rest == ["-service-config", CFG])
+            && std::env::current_exe()?.canonicalize()? == Path::new(BIN),
+        "installed worker required"
+    );
+    unsafe {
+        libc::umask(0o077);
+    }
+    Service::load(CFG, true)
+}
+
 fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
     match cmd {
-        "service" | "prepare-service" | "check-service" => service::command(mac, cmd, args),
+        "service" => service::command(mac, "service", args),
+        "worker" if args.first().is_some_and(|r| r == "observe") => {
+            observer::run(mac, &installed_worker(&args[1..])?)
+        }
+        _ if cfg!(split_resident) => bail!("unsupported resident command"),
+        "prepare-service" | "check-service" => service::command(mac, cmd, args),
         "worker" => {
             let (role, rest) = args.split_first().context("missing worker role")?;
             if role == "verify-page" {
@@ -530,25 +557,11 @@ fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
                 ensure!(uid() != 0, "status must be unprivileged");
                 return status::run(mac, rest);
             }
-            ensure!(
-                matches!(role.as_str(), "guard" | "observe" | "routes" | "health"),
-                "unknown worker role"
-            );
-            root()?;
-            ensure!(
-                (rest.is_empty() || rest == ["-service-config", CFG])
-                    && std::env::current_exe()?.canonicalize()? == Path::new(BIN),
-                "installed worker required"
-            );
-            unsafe {
-                libc::umask(0o077);
-            }
-            let c = Service::load(CFG, true)?;
             match role.as_str() {
-                "guard" => routes::guard(mac, &c),
-                "routes" => routes::rebuild(mac, &c),
-                "observe" => observer::run(mac, &c),
-                _ => health::run(mac, &c),
+                "guard" => routes::guard(mac, &installed_worker(rest)?),
+                "routes" => routes::rebuild(mac, &installed_worker(rest)?),
+                "health" => health::run(mac, &installed_worker(rest)?),
+                _ => bail!("unknown worker role"),
             }
         }
         "status" => {
