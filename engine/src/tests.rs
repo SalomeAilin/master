@@ -188,11 +188,11 @@ async fn a_full_listener_preserves_existing_clients_and_reuses_the_slot() -> Res
             };
             let mut first = greet().await?;
             let mut extra = Vec::new();
-            for _ in 0..17 {
-                extra.push(TcpStream::connect(addr).await?);
+            for _ in 0..65 {
+                extra.push(spawn_local(TcpStream::connect(addr)));
             }
-            for mut stream in extra {
-                assert_eq!(stream.read(&mut [0]).await?, 0);
+            for stream in extra {
+                assert_eq!(stream.await??.read(&mut [0]).await?, 0);
             }
             first.write_all(&[5, 2, 0, 1]).await?;
             assert_eq!(first.read_u16().await?, 0x0507);

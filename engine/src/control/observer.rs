@@ -58,8 +58,15 @@ impl Correlator {
     }
     fn idle(&mut self, t: Instant) {
         self.expire(t);
-        if self.order.is_empty() && self.entries.capacity() > 128 {
+        let len = self.entries.len();
+        let capacity = self.entries.capacity().max(self.order.capacity());
+        if len == 0 && capacity > 128 {
             self.clear();
+        } else if capacity >= 512 && len <= capacity / 8 {
+            self.order.retain(|(_, key)| Rc::strong_count(key) > 1);
+            let target = (len * 2).max(128);
+            self.entries.shrink_to(target);
+            self.order.shrink_to(target);
         }
     }
     pub fn process<'a>(
@@ -202,6 +209,14 @@ impl Reader {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             let complete = part.ends_with(b"\n");
             let data = part.strip_suffix(b"\n").unwrap_or(part);
+            if complete && self.partial.is_empty() && !self.overflow {
+                if data.len() <= PARTIAL
+                    && let Ok(line) = std::str::from_utf8(data)
+                {
+                    process(line);
+                }
+                continue;
+            }
             self.overflow |= self.partial.len() + data.len() > PARTIAL;
             if !self.overflow {
                 self.partial.extend_from_slice(data);
@@ -213,6 +228,9 @@ impl Reader {
                     process(line);
                 }
                 self.partial.clear();
+                if self.partial.capacity() > 4096 {
+                    self.partial = Vec::new();
+                }
                 self.overflow = false;
             }
         }
@@ -325,6 +343,40 @@ mod tests {
             r.consume(data, |l| seen.push(l.to_owned()));
         }
         assert_eq!(seen, ["fragment", "last"]);
+        r.consume(&vec![b'x'; PARTIAL], |_| unreachable!());
+        r.consume(b"\n\xff\nok\n", |l| seen.push(l.to_owned()));
+        assert_eq!(seen[2].len(), PARTIAL);
+        assert_eq!(&seen[3..], ["ok"]);
+        assert_eq!(r.partial.capacity(), 0);
+        r.consume(b"direct\n", |line| assert_eq!(line, "direct"));
+        assert_eq!(r.partial.capacity(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn idle_shrink_retains_live_query_and_original_expiry() -> Result<()> {
+        let mut c = Correlator::default();
+        c.reload("")?;
+        let t = Instant::now();
+        for n in 0..MAX {
+            c.process(&format!("network-dns[1]: {n} x query[A] a.cn from x"), t);
+        }
+        let peak = c.order.capacity();
+        let later = t + Duration::from_secs(20);
+        c.process("network-dns[1]: 4 x query[A] a.cn from x", later);
+        for _ in 0..512 {
+            c.process("network-dns[1]: 5 x query[A] b.cn from x", later);
+        }
+        c.idle(t + Duration::from_secs(31));
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.order.len(), 2);
+        assert!(c.order.capacity() < peak / 2 && c.entries.capacity() < peak / 2);
+        let reply = "network-dns[1]: 5 x reply cdn.test is 1.2.3.4";
+        assert_eq!(
+            c.process(reply, t + Duration::from_secs(49)).unwrap().0,
+            "b.cn"
+        );
+        assert!(c.process(reply, t + Duration::from_secs(50)).is_none());
         Ok(())
     }
 }

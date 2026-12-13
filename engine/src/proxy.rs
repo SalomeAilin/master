@@ -285,17 +285,20 @@ impl Engine {
             listener: listener.local_addr()?,
         });
         let mut failures = 0;
-        const ACCEPT_BURST: usize = 8;
-        let mut remaining = ACCEPT_BURST;
+        const INITIAL: usize = 8;
+        let mut quota = INITIAL;
+        let mut remaining = quota;
         loop {
             if remaining == 0 {
                 tokio::task::yield_now().await;
-                remaining = ACCEPT_BURST;
+                quota = (quota * 2).min(32);
+                remaining = quota;
             }
             let accepted = std::future::poll_fn(|cx| {
                 let next = listener.poll_accept(cx);
                 if next.is_pending() {
-                    remaining = ACCEPT_BURST;
+                    quota = INITIAL;
+                    remaining = quota;
                 }
                 next
             })
@@ -311,7 +314,8 @@ impl Engine {
                         self.log.emit(Event::AcceptRetry { errno });
                     }
                     failures += 1;
-                    remaining = ACCEPT_BURST;
+                    quota = INITIAL;
+                    remaining = quota;
                     sleep(delay).await;
                     continue;
                 }
