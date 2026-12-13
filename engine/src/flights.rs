@@ -21,6 +21,9 @@ impl<T> Drop for Lease<'_, T> {
                 .is_some_and(|v| Rc::ptr_eq(v, &self.cell))
         {
             map.remove(self.name);
+            if map.is_empty() && map.capacity() >= 128 {
+                *map = HashMap::new();
+            }
         }
     }
 }
@@ -64,4 +67,30 @@ impl<T: Clone> Flights<T> {
             .await;
         value.clone().map_err(anyhow::Error::msg)
     }
+}
+
+#[tokio::test]
+async fn cancelled_burst_releases_the_index_after_the_last_waiter() {
+    let flights = Flights::<()>::default();
+    let names: Vec<_> = (0..256).map(|i| format!("{i}.test")).collect();
+    let mut queries: Vec<_> = names
+        .iter()
+        .chain(names.first())
+        .map(|name| Box::pin(flights.lookup(name, std::future::pending())))
+        .collect();
+    std::future::poll_fn(|cx| {
+        for q in &mut queries {
+            assert!(q.as_mut().poll(cx).is_pending());
+        }
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(flights.0.borrow().len(), 256);
+    let last = queries.pop().unwrap();
+    drop(queries);
+    assert_eq!(flights.0.borrow().len(), 1);
+    drop(last);
+    assert_eq!(flights.0.borrow().capacity(), 0);
+    flights.lookup(&names[0], async { Ok(()) }).await.unwrap();
+    assert!(flights.is_empty());
 }

@@ -276,11 +276,11 @@ fn with_echo<T>(server: TcpListener, test: impl FnOnce() -> Result<T>) -> Result
 
 fn p95(latencies: &mut [Duration]) -> Result<Duration> {
     ensure!(latencies.len() == 2048, "incomplete samples");
-    Ok(percentile95(latencies))
+    Ok(percentile(latencies, 95))
 }
 
-fn percentile95(latencies: &mut [Duration]) -> Duration {
-    let rank = (latencies.len() * 95).div_ceil(100) - 1;
+fn percentile(latencies: &mut [Duration], percent: usize) -> Duration {
+    let rank = (latencies.len() * percent).div_ceil(100) - 1;
     *latencies.select_nth_unstable(rank).1
 }
 
@@ -291,9 +291,11 @@ fn percentiles_match_the_sorted_connection_times() -> Result<()> {
         .collect();
     for n in [512, 1536, 2048] {
         let mut sample = times[..n].to_vec();
-        let p = percentile95(&mut sample);
+        let p95 = percentile(&mut sample, 95);
+        let p99 = percentile(&mut sample, 99);
         sample.sort_unstable();
-        assert_eq!(p, sample[(95 * n).div_ceil(100) - 1]);
+        assert_eq!(p95, sample[(95 * n).div_ceil(100) - 1]);
+        assert_eq!(p99, sample[(99 * n).div_ceil(100) - 1]);
     }
     assert!(p95(&mut times[..512]).is_err());
     Ok(())
@@ -313,8 +315,7 @@ fn measure(
         Ok(start.elapsed())
     })?;
     let first = &mut latencies[..512];
-    let (_, tail, _) = first.select_nth_unstable((512usize * 99).div_ceil(100) - 1);
-    println!("first_p99_ns={}", tail.as_nanos());
+    println!("first_p99_ns={}", percentile(first, 99).as_nanos());
     Ok((clients, duration / 4, p95(&mut latencies)?))
 }
 
@@ -432,9 +433,12 @@ fn paired_connections() -> Result<()> {
         }
         let (first, rest) = times.split_at_mut(512);
         println!(
-            "latency_side={side} first_p95_ns={} rest_p95_ns={}",
-            percentile95(first).as_nanos(),
-            percentile95(rest).as_nanos()
+            "latency_side={side} first_p95_ns={} rest_p95_ns={} first_p99_ns={} rest_p99_ns={} p99_ns={}",
+            percentile(first, 95).as_nanos(),
+            percentile(rest, 95).as_nanos(),
+            percentile(first, 99).as_nanos(),
+            percentile(rest, 99).as_nanos(),
+            percentile(times, 99).as_nanos()
         );
         println!(
             "side={side} workers={clients} p95_us={} cpu_us={} rss_bytes={rss} footprint={footprint} log_bytes={}",

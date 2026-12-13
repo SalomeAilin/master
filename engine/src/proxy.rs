@@ -27,6 +27,14 @@ pub(crate) struct ClientSlot {
 }
 
 impl ClientSlot {
+    fn burst(owner: &Rc<()>) -> usize {
+        match Rc::strong_count(owner) - 1 {
+            0..=15 => 8,
+            16..=63 => 16,
+            _ => 4,
+        }
+    }
+
     fn acquire(owner: &Rc<()>, limit: usize) -> Option<Self> {
         let active = Rc::strong_count(owner) - 1;
         (active < limit).then(|| Self {
@@ -285,20 +293,16 @@ impl Engine {
             listener: listener.local_addr()?,
         });
         let mut failures = 0;
-        const INITIAL: usize = 8;
-        let mut quota = INITIAL;
-        let mut remaining = quota;
+        let mut remaining = ClientSlot::burst(&capacity);
         loop {
             if remaining == 0 {
                 tokio::task::yield_now().await;
-                quota = (quota * 2).min(32);
-                remaining = quota;
+                remaining = ClientSlot::burst(&capacity);
             }
             let accepted = std::future::poll_fn(|cx| {
                 let next = listener.poll_accept(cx);
                 if next.is_pending() {
-                    quota = INITIAL;
-                    remaining = quota;
+                    remaining = ClientSlot::burst(&capacity);
                 }
                 next
             })
@@ -314,8 +318,7 @@ impl Engine {
                         self.log.emit(Event::AcceptRetry { errno });
                     }
                     failures += 1;
-                    quota = INITIAL;
-                    remaining = quota;
+                    remaining = ClientSlot::burst(&capacity);
                     sleep(delay).await;
                     continue;
                 }
@@ -415,6 +418,24 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_budget_tracks_live_slots_and_recovers_after_a_burst() {
+        let owner = Rc::new(());
+        let mut slots = Vec::new();
+        for (active, budget) in [
+            (0, 8),
+            (15, 8),
+            (16, 16),
+            (63, 16),
+            (64, 4),
+            (128, 4),
+            (8, 8),
+        ] {
+            slots.resize_with(active, || ClientSlot::acquire(&owner, 128).unwrap());
+            assert_eq!(ClientSlot::burst(&owner), budget);
+        }
+    }
 
     #[test]
     fn a_normalized_hostname_can_borrow_the_request_bytes() -> Result<()> {

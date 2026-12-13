@@ -1,7 +1,8 @@
 use super::*;
+use crate::lru::Lru;
 use routes::{Policy, Signature};
 use std::io::{Seek, SeekFrom};
-use std::{borrow::Cow, collections::VecDeque, rc::Rc};
+use std::{borrow::Cow, rc::Rc};
 const LOG: &str = "/var/log/network-split-dns-event-route-agent.log";
 const MAX: usize = 4096;
 const PARTIAL: usize = 65536;
@@ -10,13 +11,11 @@ const HIGH: u64 = 48 << 20;
 #[derive(Default)]
 pub(super) struct Correlator {
     suffixes: HashSet<String>,
-    entries: HashMap<Rc<str>, Box<str>>,
-    order: VecDeque<(Instant, Rc<str>)>,
+    entries: Lru<str, (Instant, Box<str>)>,
 }
 impl Correlator {
     fn clear(&mut self) {
-        self.entries = HashMap::new();
-        self.order = VecDeque::new();
+        self.entries = Lru::default();
     }
     pub fn reload(&mut self, policy: &str) -> Result<()> {
         let mut names = HashSet::from(["cn".to_string()]);
@@ -41,32 +40,11 @@ impl Correlator {
             domain = suffix;
         }
     }
-    fn pop(&mut self) {
-        if let Some((_, key)) = self.order.pop_front()
-            && Rc::strong_count(&key) > 1
-        {
-            self.entries.remove(key.as_ref());
-        }
-    }
     fn expire(&mut self, t: Instant) {
-        while self.order.front().is_some_and(|(at, key)| {
-            Rc::strong_count(key) == 1
-                || t.saturating_duration_since(*at) >= Duration::from_secs(30)
-        }) {
-            self.pop();
-        }
-    }
-    fn idle(&mut self, t: Instant) {
-        self.expire(t);
-        let len = self.entries.len();
-        let capacity = self.entries.capacity().max(self.order.capacity());
-        if len == 0 && capacity > 128 {
-            self.clear();
-        } else if capacity >= 512 && len <= capacity / 8 {
-            self.order.retain(|(_, key)| Rc::strong_count(key) > 1);
-            let target = (len * 2).max(128);
-            self.entries.shrink_to(target);
-            self.order.shrink_to(target);
+        while self
+            .entries
+            .expire_oldest(|(at, _)| t.saturating_duration_since(*at) >= Duration::from_secs(30))
+        {
         }
     }
     pub fn process<'a>(
@@ -112,18 +90,20 @@ impl Correlator {
             }
         };
         if kind.starts_with("query[") && kind.ends_with(']') && op == "from" {
-            self.entries.remove(key.as_ref());
             let name = normalized();
-            if crate::config::checked(&name).is_ok() && self.domestic(&name) {
-                while self.entries.len() == MAX {
-                    self.pop();
+            if crate::config::checked(&name).is_err() || !self.domestic(&name) {
+                self.entries.remove(key.as_ref());
+            } else if let Some((at, old)) = self.entries.get_mut(key.as_ref()) {
+                *at = t;
+                if old.as_ref() != name {
+                    *old = Box::from(name);
                 }
-                if self.order.len() >= MAX * 2 {
-                    self.order.retain(|(_, key)| Rc::strong_count(key) > 1);
+            } else {
+                if self.entries.len() == MAX {
+                    self.entries.expire_oldest(|_| true);
                 }
-                let key = Rc::<str>::from(key.as_ref());
-                self.order.push_back((t, key.clone()));
-                self.entries.insert(key, Box::from(name));
+                self.entries
+                    .insert_new(Rc::from(key.as_ref()), (t, Box::from(name)));
             }
             return None;
         }
@@ -131,7 +111,7 @@ impl Correlator {
             return None;
         }
         let ip = tokens.next()?.trim_end_matches('.').parse().ok()?;
-        if let Some(original) = self.entries.get(key.as_ref()) {
+        if let Some((_, original)) = self.entries.peek(key.as_ref()) {
             return Some((Cow::Borrowed(original), ip));
         }
         let name = normalized();
@@ -140,14 +120,7 @@ impl Correlator {
     }
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        assert!(self.order.len() <= MAX * 2);
-        assert_eq!(
-            self.order
-                .iter()
-                .filter(|(_, k)| Rc::strong_count(k) > 1)
-                .count(),
-            self.entries.len()
-        );
+        assert_eq!(self.entries.indexed(), self.entries.len());
         self.entries.len()
     }
 }
@@ -264,7 +237,7 @@ pub(super) fn run(h: &dyn Host, c: &Service) -> Result<()> {
             let r = reader.as_mut().context("no query reader")?;
             let n = r.f.read(&mut data)?;
             if n == 0 {
-                correlator.idle(Instant::now());
+                correlator.expire(Instant::now());
                 if r.offset >= HIGH {
                     let old = r.offset;
                     if r.reclaim(QUERY, c.version == 2)? {
@@ -361,16 +334,15 @@ mod tests {
         for n in 0..MAX {
             c.process(&format!("network-dns[1]: {n} x query[A] a.cn from x"), t);
         }
-        let peak = c.order.capacity();
+        let peak = c.entries.capacity();
         let later = t + Duration::from_secs(20);
         c.process("network-dns[1]: 4 x query[A] a.cn from x", later);
         for _ in 0..512 {
             c.process("network-dns[1]: 5 x query[A] b.cn from x", later);
         }
-        c.idle(t + Duration::from_secs(31));
+        c.expire(t + Duration::from_secs(31));
         assert_eq!(c.len(), 2);
-        assert_eq!(c.order.len(), 2);
-        assert!(c.order.capacity() < peak / 2 && c.entries.capacity() < peak / 2);
+        assert!(c.entries.capacity() < peak / 2);
         let reply = "network-dns[1]: 5 x reply cdn.test is 1.2.3.4";
         assert_eq!(
             c.process(reply, t + Duration::from_secs(49)).unwrap().0,
@@ -453,7 +425,7 @@ fn reused_sequence_keeps_the_latest_client_until_its_own_expiry() -> Result<()> 
         );
     }
     assert_eq!(c.len(), 512);
-    c.idle(t + Duration::from_secs(64));
-    assert_eq!((c.entries.capacity(), c.order.capacity()), (0, 0));
+    c.expire(t + Duration::from_secs(64));
+    assert_eq!(c.entries.capacity(), 0);
     Ok(())
 }

@@ -187,6 +187,10 @@ impl Outbound {
         if let Some(ips) = self.answers.borrow_mut().get(host, Instant::now()) {
             return Ok(ips);
         }
+        Box::pin(self.lookup_miss(host)).await
+    }
+
+    async fn lookup_miss(&self, host: &str) -> Result<Ips> {
         timeout(
             Duration::from_secs(5),
             self.flights.lookup(host, async {
