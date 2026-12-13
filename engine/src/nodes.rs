@@ -18,7 +18,6 @@ struct Sample {
     measured: Option<Instant>,
     started: Option<Instant>,
     rtt: Option<Duration>,
-    retry: Option<Instant>,
     failures: u8,
 }
 type Ticket = Rc<RefCell<Sample>>;
@@ -40,16 +39,17 @@ impl Sample {
                     last - (last - t) / 4
                 }
             }));
-            self.retry = None;
             self.failures = 0;
         } else {
             self.rtt = None;
             self.failures = (self.failures + 1).min(3);
-            self.retry = Some(end + Duration::from_secs(30 << (self.failures - 1)));
         }
     }
     fn delayed(&self, now: Instant) -> bool {
-        self.retry.is_some_and(|until| until > now)
+        self.failures != 0
+            && self.measured.is_some_and(|at| {
+                now.saturating_duration_since(at) < Duration::from_secs(30 << (self.failures - 1))
+            })
     }
 }
 
@@ -352,6 +352,24 @@ pub async fn connect(
 mod tests {
     use super::*;
     #[test]
+    fn backoff_ends_at_the_original_deadline_and_resets_on_success() {
+        let mut sample = Sample::default();
+        let mut now = Instant::now();
+        assert!(!sample.delayed(now));
+        for seconds in [30, 60, 120, 120] {
+            sample.observe(now, now, false);
+            let end = now + Duration::from_secs(seconds);
+            assert!(sample.delayed(end - Duration::from_nanos(1)));
+            assert!(!sample.delayed(end));
+            now = end;
+        }
+        sample.observe(now, now, false);
+        sample.observe(now, now, true);
+        assert!(!sample.delayed(now));
+        sample.observe(now, now, false);
+        assert!(!sample.delayed(now + Duration::from_secs(30)));
+    }
+    #[test]
     fn expired_bursts_release_samples_without_evicting_active_nodes() {
         let mut nodes = Nodes::default();
         let start = Instant::now();
@@ -485,10 +503,11 @@ mod tests {
                         .rtt
                         .map(|_| start + Duration::from_millis((i % 4) as u64));
                     let delayed = (round + i) % 5 == 0;
+                    sample.failures = u8::from(delayed);
                     if delayed {
                         sample.rtt = None;
+                        sample.measured = Some(now);
                     }
-                    sample.retry = delayed.then_some(now + Duration::from_secs(1));
                     records.push((
                         *ip,
                         delayed,

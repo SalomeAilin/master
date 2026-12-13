@@ -205,6 +205,39 @@ async fn a_full_listener_preserves_existing_clients_and_reuses_the_slot() -> Res
 }
 
 #[tokio::test]
+async fn partial_handshakes_do_not_block_a_complete_tunnel() -> Result<()> {
+    LocalSet::new()
+        .run_until(timeout(Duration::from_secs(5), async {
+            let root = tempfile::tempdir()?;
+            let upstream = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = local_proxy(root.path(), &upstream).await?;
+            let mut slow = Vec::new();
+            for _ in 0..7 {
+                let mut s = TcpStream::connect(addr).await?;
+                s.write_all(b"CON").await?;
+                slow.push(s);
+            }
+            let mut fast = TcpStream::connect(addr).await?;
+            fast.write_all(b"\x05\x01\x00\x05\x01\x00\x03\x0bremote.test\x01\xbbx")
+                .await?;
+            let mut ack = [0; 12];
+            fast.read_exact(&mut ack).await?;
+            assert_eq!(ack[..6], [5, 0, 5, 0, 0, 1]);
+            assert_eq!(upstream.accept().await?.0.read_u8().await?, b'x');
+            for (i, mut s) in slow.into_iter().enumerate() {
+                s.write_all(b"NECT mixed.test:443 HTTP/1.1\r\nHost: mixed.test:443\r\n\r\n")
+                    .await?;
+                assert!(headers(&mut s).await?.starts_with("HTTP/1.1 200"));
+                let mut peer = upstream.accept().await?.0;
+                peer.write_u8(i as u8).await?;
+                assert_eq!(s.read_u8().await?, i as u8);
+            }
+            Ok(())
+        }))
+        .await?
+}
+
+#[tokio::test]
 async fn connect_and_socks_preserve_early_payload_and_half_close() -> Result<()> {
     LocalSet::new()
         .run_until(timeout(Duration::from_secs(5), async {

@@ -2,97 +2,13 @@ use anyhow::{Context, Result, ensure};
 use socket2::{SockRef, TcpKeepalive};
 use std::{
     ffi::{CStr, CString},
-    io::{self, Read, Write},
+    io,
     net::{SocketAddr, SocketAddrV4},
     num::NonZeroU32,
     os::fd::FromRawFd,
-    pin::Pin,
-    task::{Context as TaskContext, Poll},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader, ReadBuf},
-    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
-};
-
-pub(crate) struct Client {
-    pub stream: TcpStream,
-    first_read: bool,
-    first_write: bool,
-}
-
-impl Client {
-    pub fn buffered(stream: TcpStream) -> BufReader<Self> {
-        BufReader::with_capacity(
-            262,
-            Self {
-                stream,
-                first_read: true,
-                first_write: true,
-            },
-        )
-    }
-}
-
-impl AsyncRead for Client {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if std::mem::take(&mut self.first_read) && buf.remaining() != 0 {
-            match (&*SockRef::from(&self.stream)).read(buf.initialize_unfilled()) {
-                Ok(n) => {
-                    buf.advance(n);
-                    return Poll::Ready(Ok(()));
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-        }
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Client {
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
-    }
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if std::mem::take(&mut self.first_write) {
-            match (&*SockRef::from(&self.stream)).write(buf) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) => {}
-                result => return Poll::Ready(result),
-            }
-        }
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 
 #[derive(Eq, PartialEq)]
 pub struct Interface {

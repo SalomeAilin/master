@@ -51,7 +51,7 @@ const MAX_ANSWERS: usize = 4096;
 
 #[derive(Default)]
 struct Answers {
-    entries: HashMap<Rc<str>, (Instant, Vec<Ipv4Addr>)>,
+    entries: HashMap<Rc<str>, (Instant, Box<[Ipv4Addr]>)>,
     expiry: BTreeSet<(Instant, Rc<str>)>,
 }
 
@@ -74,6 +74,10 @@ impl Answers {
     fn evict(&mut self) {
         if let Some((_, key)) = self.expiry.pop_first() {
             self.entries.remove(&key);
+            let capacity = self.entries.capacity();
+            if capacity >= 512 && self.entries.len() <= capacity / 8 {
+                self.entries.shrink_to((self.entries.len() * 2).max(128));
+            }
         }
     }
 
@@ -88,7 +92,7 @@ impl Answers {
             Rc::from(host)
         };
         self.expiry.insert((until, key.clone()));
-        self.entries.insert(key, (until, ips));
+        self.entries.insert(key, (until, ips.into_boxed_slice()));
     }
 }
 
@@ -428,6 +432,13 @@ mod tests {
         assert_eq!(cache.entries.len(), MAX_ANSWERS - 8);
         assert_eq!(cache.get("name-0", after), Some(smallvec::smallvec![ip]));
         assert_eq!(cache.entries.len(), cache.expiry.len());
+        let peak = cache.entries.capacity();
+        for _ in 0..MAX_ANSWERS / 8 {
+            assert_eq!(cache.get("name-0", after).unwrap().as_slice(), &[ip]);
+        }
+        assert_eq!(cache.expiry.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.entries.capacity() < peak / 2);
     }
 
     #[test]

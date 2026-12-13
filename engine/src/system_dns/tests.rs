@@ -415,6 +415,20 @@ fn cache_key_isolation_eviction_and_idle_expiry() -> Result<()> {
     cache.reclaim(later);
     assert_eq!(cache.accounting(), (0, 0, 0, 0));
     assert_eq!(cache.capacity(), 0);
+    for i in 0..1024 {
+        cache.insert(&i.to_string(), packet.clone(), &policy, t);
+    }
+    cache.insert("live", packet.clone(), &policy, t + Duration::from_secs(30));
+    let peak = cache.capacity();
+    for _ in 0..16 {
+        cache.reclaim(later);
+    }
+    assert!(cache.capacity() < peak / 2);
+    assert!(Rc::ptr_eq(
+        &cache.get("live", later).unwrap().packet,
+        &packet
+    ));
+    assert_eq!(cache.accounting().0, 1);
     Ok(())
 }
 

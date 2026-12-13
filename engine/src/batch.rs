@@ -312,6 +312,9 @@ fn measure(
         }
         Ok(start.elapsed())
     })?;
+    let first = &mut latencies[..512];
+    let (_, tail, _) = first.select_nth_unstable((512usize * 99).div_ceil(100) - 1);
+    println!("first_p99_ns={}", tail.as_nanos());
     Ok((clients, duration / 4, p95(&mut latencies)?))
 }
 

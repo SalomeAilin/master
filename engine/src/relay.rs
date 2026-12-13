@@ -105,12 +105,9 @@ impl Direction {
 const IDLE: Duration = Duration::from_secs(300);
 const LINGER: Duration = Duration::from_secs(30);
 
-pub async fn tunnel(
-    client: BufReader<crate::net::Client>,
-    mut upstream: TcpStream,
-) -> io::Result<()> {
+pub async fn tunnel(client: BufReader<TcpStream>, mut upstream: TcpStream) -> io::Result<()> {
     let first = client.buffer().to_vec();
-    let mut stream = client.into_inner().stream;
+    let mut stream = client.into_inner();
     transfer(stream.split(), upstream.split(), first, IDLE, LINGER).await
 }
 

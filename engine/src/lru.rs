@@ -40,14 +40,7 @@ impl<K: Eq + Hash + ?Sized, V> Lru<K, V> {
         let Some(e) = self.entries.get(self.first).filter(|e| expired(&e.value)) else {
             return false;
         };
-        let removed = self.remove(&e.key.clone()).is_some();
-        let capacity = self.entries.capacity();
-        if capacity >= 512 && self.entries.len() <= capacity / 8 {
-            let target = (self.entries.len() * 2).max(128);
-            self.entries.shrink_to(target);
-            self.index.shrink_to(target);
-        }
-        removed
+        self.remove(&e.key.clone()).is_some()
     }
 
     fn link(&mut self, older: usize, newer: usize) {
@@ -102,6 +95,10 @@ impl<K: Eq + Hash + ?Sized, V> Lru<K, V> {
         }
         if self.entries.is_empty() && self.index.capacity() > 64 {
             *self = Self::default();
+        } else if self.entries.capacity() >= 512 && self.len() <= self.entries.capacity() / 8 {
+            let target = (self.len() * 2).max(128);
+            self.entries.shrink_to(target);
+            self.index.shrink_to(target);
         }
         Some((removed.key, removed.value))
     }

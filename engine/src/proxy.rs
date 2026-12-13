@@ -237,7 +237,7 @@ impl Engine {
 
     async fn socks(
         &self,
-        client: &mut BufReader<crate::net::Client>,
+        client: &mut BufReader<TcpStream>,
         from: SocketAddr,
     ) -> Result<Option<TcpStream>> {
         let id = self.incoming(from, "socks5");
@@ -329,7 +329,7 @@ impl Engine {
                 }
             }
             spawn_local(async move {
-                let mut client = net::Client::buffered(client);
+                let mut client = BufReader::with_capacity(262, client);
                 if let Ok(Ok(first)) = timeout(Duration::from_secs(10), client.fill_buf()).await {
                     match first.first() {
                         None => {}
@@ -354,7 +354,7 @@ async fn reply(s: &mut (impl AsyncWrite + Unpin), code: u8) -> Result<()> {
 }
 
 async fn negotiate<'a>(
-    s: &mut BufReader<crate::net::Client>,
+    s: &mut BufReader<TcpStream>,
     data: &'a mut [u8; 255],
 ) -> Result<(Cow<'a, str>, u16)> {
     ensure!(s.read_u8().await? == 5, "unsupported SOCKS version");
@@ -429,7 +429,7 @@ mod tests {
             for delayed in [false, true] {
                 let mut peer = TcpStream::connect(listener.local_addr()?).await?;
                 let (stream, _) = listener.accept().await?;
-                let mut client = net::Client::buffered(stream);
+                let mut client = BufReader::with_capacity(262, stream);
                 if delayed {
                     let mut first = std::pin::pin!(client.fill_buf());
                     std::future::poll_fn(|cx| {
