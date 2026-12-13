@@ -45,19 +45,27 @@ impl ClientSlot {
             tokio::task::yield_now().await;
             *remaining = Self::burst(pending);
         }
-        std::future::poll_fn(|cx| {
-            if *remaining == 0 {
-                *remaining = Self::burst(pending);
-                cx.waker().wake_by_ref();
-                return std::task::Poll::Pending;
-            }
+        let mut waited = false;
+        let pair = std::future::poll_fn(|cx| {
             let next = listener.poll_accept(cx);
-            if next.is_pending() {
-                *remaining = Self::burst(pending);
-            }
+            waited |= next.is_pending();
             next
         })
-        .await
+        .await?;
+        if *remaining == 0 && !waited {
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut waited, true) {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            })
+            .await;
+        }
+        if waited {
+            *remaining = Self::burst(pending);
+        }
+        Ok(pair)
     }
 
     fn acquire(owner: &Rc<()>, limit: usize) -> Option<Self> {
@@ -435,6 +443,43 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_listener_waits_for_io_and_resizes_the_next_burst_on_wake() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::task::{Context, Wake, Waker};
+
+        struct Marker(AtomicBool);
+        impl Wake for Marker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let pending = Rc::new(());
+        for (before, after, mut remaining) in [(0, 48, 0), (48, 8, 3)] {
+            let mut active = vec![pending.clone(); before];
+            let flag = Arc::new(Marker(AtomicBool::new(false)));
+            let waker = Waker::from(flag.clone());
+            let mut next = Box::pin(ClientSlot::next(&pending, &listener, &mut remaining));
+            assert!(
+                next.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(!flag.0.load(Ordering::Relaxed));
+            active.resize_with(after, || pending.clone());
+            let peer = TcpStream::connect(listener.local_addr()?).await?;
+            let (_, from) = timeout(Duration::from_secs(2), next).await??;
+            assert_eq!(from, peer.local_addr()?);
+            assert_eq!(remaining, ClientSlot::burst(&pending));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_queued_connection_waits_for_runnable_clients_after_a_burst() -> Result<()> {

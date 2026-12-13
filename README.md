@@ -2,9 +2,21 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-13，Rust 0.5.22 候选版。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-13，Rust 0.5.23 候选版。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.23 候选版，暂缓上线。** [代理](engine/src/proxy.rs)在轻载时先检查是否有连接排队。接入队列空了就等系统通知，醒来后根据当时还在握手的连接数重新计算接入量。连续接入达到上限且积压至少 16 条握手时，仍然先让已就绪的连接运行。HTTP CONNECT 等待上游时直接注册读就绪通知，检查客户端是否已经断开。连接上限、选路、接口绑定和断线保护不变。
+
+[压测](engine/src/batch.rs)继续用每批 512 条完整连接计算 P99，另取各客户端的第一次请求，合并计算 P99。分组和连续对照每版每档各跑 8,192 条，保留全部慢批次。合并两轮后，128 路吞吐从每秒 16,140 增至 16,491 条，首批 P99 从 21.56 降到 21.39 毫秒。8 路吞吐从每秒 15,445 增至 15,734 条，P99 从 1.24 升至 1.30 毫秒，最慢一批从 30.18 降到 2.90 毫秒。8 组中只有 2 组吞吐更高，旧版的慢批次影响了总吞吐。
+
+分别间隔 32 秒启动单个代理，按候选版、旧版、旧版、候选版的顺序测试 128 路首批，P99 依次为 22.95、22.68、21.74 和 22.29 毫秒。另用固定回环目标保留握手、两段 TCP 连接、数据回传和关闭流程，省去选路与日志，两次首批 P99 仍为 27.51 和 22.47 毫秒。该对照仅说明省去这两项工作后仍出现慢批次。冷启动未达到 15 毫秒。
+
+再只跑 8 路，每版 8,192 条，吞吐从每秒 16,304 降至 16,011 条，P99 从 1.30 升至 1.33 毫秒，候选版最慢一批达到 15.80 毫秒。合计三轮 48 批中，旧版有 3 批、候选版有 2 批 P99 超过 2 毫秒。吞吐和延迟仍有波动。
+
+另用临时计时代码跑 12 轮 8 路回环测试。两次长停顿期间，代理两次处理就绪任务之间分别间隔 22.20 和 20.51 毫秒，同时有多个客户端在等待本机 TCP 建连。未测到超过 0.5 毫秒的常规日志写入。尚不能确定停顿原因，带计时的样本没有计入上述对照。
+
+轻量构建在隔离环境中初始化主控、DNS 和观察进程。代理以 128 路、8 路并发各处理 2,048 条连接，每档采集 20 次四进程合计 RSS，最高分别为 17.77 和 17.41 MiB。另保持 128 条隧道，双向收发合计 8 MiB 后空闲 60 秒。每秒采样一次，四进程合计 RSS 均为 17.61 MiB，未见意外断开。采样可能漏掉瞬时峰值，未覆盖线上四进程持续工作时的内存。
 
 **0.5.22 候选版，暂缓上线。** [代理](engine/src/proxy.rs)按尚未完成握手的连接数安排下一批接入，空闲隧道仍占连接名额，但不再挤占握手预算。小批量接入后把监听任务重新排队，握手积压达到 16 条时交还调度权，等就绪事件处理后再接入。HTTP CONNECT 和 SOCKS5 共用这一计数，出错、取消和超时都会释放名额。分流规则和出口绑定保持原样。
 
@@ -467,6 +479,8 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
   "$CARGO_TARGET_DIR/release/network-domain-engine" check-dns -c ../config/dnsmasq-network-split.conf
 )
 ```
+
+文件描述符充足时，用 `cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact tests::one_ready_client_among_127_partial_handshakes` 复测 127 条未完成握手与一条完整连接同时存在时的收发。
 
 单独运行 `batch::paired_connections` 时，可将 `SPLIT_BENCH_PROGRAM` 和 `SPLIT_BENCH_COMPARE` 分别设为两版 release 单元测试程序的绝对路径。未指定时使用当前测试程序。两版共用同一个客户端和回传服务，默认 8 路并发。用 `SPLIT_BENCH_WORKERS` 调整并发数。
 

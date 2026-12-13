@@ -149,6 +149,7 @@ async fn headers(s: &mut TcpStream) -> Result<String> {
 async fn local_proxy(
     root: &std::path::Path,
     upstream: &TcpListener,
+    limit: usize,
 ) -> Result<std::net::SocketAddr> {
     let (c, rules, log) = fixture(root)?;
     let mut e = Engine::new(c, rules, log)?;
@@ -166,7 +167,7 @@ async fn local_proxy(
     }));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    spawn_local(Rc::new(e).accept(listener, 8));
+    spawn_local(Rc::new(e).accept(listener, limit));
     Ok(address)
 }
 
@@ -206,13 +207,23 @@ async fn a_full_listener_preserves_existing_clients_and_reuses_the_slot() -> Res
 
 #[tokio::test]
 async fn partial_handshakes_do_not_block_a_complete_tunnel() -> Result<()> {
+    partial_handshakes(8).await
+}
+
+#[tokio::test]
+#[ignore = "requires enough descriptors for 128 simultaneous loopback clients"]
+async fn one_ready_client_among_127_partial_handshakes() -> Result<()> {
+    partial_handshakes(128).await
+}
+
+async fn partial_handshakes(limit: usize) -> Result<()> {
     LocalSet::new()
         .run_until(timeout(Duration::from_secs(5), async {
             let root = tempfile::tempdir()?;
             let upstream = TcpListener::bind("127.0.0.1:0").await?;
-            let addr = local_proxy(root.path(), &upstream).await?;
+            let addr = local_proxy(root.path(), &upstream, limit).await?;
             let mut slow = Vec::new();
-            for _ in 0..7 {
+            for _ in 1..limit {
                 let mut s = TcpStream::connect(addr).await?;
                 s.write_all(b"CON").await?;
                 slow.push(s);
@@ -243,7 +254,7 @@ async fn connect_and_socks_preserve_early_payload_and_half_close() -> Result<()>
         .run_until(timeout(Duration::from_secs(5), async {
             let root = tempfile::tempdir()?;
             let upstream = TcpListener::bind("127.0.0.1:0").await?;
-            let address = local_proxy(root.path(), &upstream).await?;
+            let address = local_proxy(root.path(), &upstream, 8).await?;
             for socks in [false, true] {
                 let mut client = TcpStream::connect(address).await?;
                 if socks {
@@ -288,7 +299,7 @@ async fn absolute_http_strips_proxy_headers_and_reuses_connection() -> Result<()
         .run_until(timeout(Duration::from_secs(5), async {
             let root = tempfile::tempdir()?;
             let upstream = TcpListener::bind("127.0.0.1:0").await?;
-            let address = local_proxy(root.path(), &upstream).await?;
+            let address = local_proxy(root.path(), &upstream, 8).await?;
             let mut client = TcpStream::connect(address).await?;
             let msg = concat!(
                 "GET http://mixed.test/q?x HTTP/1.1\r\nHost: other.test\r\n",
@@ -399,7 +410,7 @@ async fn rejected_connect_can_be_followed_by_a_valid_request() -> Result<()> {
         .run_until(timeout(Duration::from_secs(4), async {
             let root = tempfile::tempdir()?;
             let upstream = TcpListener::bind("127.0.0.1:0").await?;
-            let addr = local_proxy(root.path(), &upstream).await?;
+            let addr = local_proxy(root.path(), &upstream, 8).await?;
             let mut client = TcpStream::connect(addr).await?;
             client
                 .write_all(b"CONNECT bad.test:443 HTTP/1.1\r\nHost: bad.test:443\r\n\r\n")
@@ -426,7 +437,7 @@ async fn websocket_upgrade_keeps_prefetched_bytes() -> Result<()> {
         .run_until(timeout(Duration::from_secs(4), async {
             let root = tempfile::tempdir()?;
             let upstream = TcpListener::bind("127.0.0.1:0").await?;
-            let addr = local_proxy(root.path(), &upstream).await?;
+            let addr = local_proxy(root.path(), &upstream, 8).await?;
             let mut client = TcpStream::connect(addr).await?;
             let get = concat!(
                 "GET http://mixed.test/chat HTTP/1.1\r\nHost: mixed.test\r\n",

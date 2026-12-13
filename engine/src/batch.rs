@@ -292,6 +292,34 @@ fn worst_batch_p99(times: &mut [Duration]) -> Duration {
         .unwrap_or_default()
 }
 
+fn initial_attempt_p99(batch: &[Duration], clients: usize) -> Duration {
+    let mut first = [Duration::ZERO; 128];
+    let per_client = batch.len() / clients;
+    let extra = batch.len() % clients;
+    for (n, t) in first[..clients].iter_mut().enumerate() {
+        *t = batch[n * per_client + n.min(extra)];
+    }
+    percentile(&mut first[..clients], 99)
+}
+
+#[test]
+fn first_attempts_follow_client_order_even_for_uneven_batches() {
+    for clients in [1, 8, 37, 127, 128] {
+        let mut batch = vec![];
+        for n in 0..clients {
+            for i in (n..512).step_by(clients) {
+                batch.push(Duration::from_millis(if i == n { 17 } else { 1 }));
+            }
+        }
+        let original = batch.clone();
+        assert_eq!(
+            initial_attempt_p99(&batch, clients),
+            Duration::from_millis(17)
+        );
+        assert_eq!(batch, original);
+    }
+}
+
 #[test]
 fn one_stalled_wave_is_visible_even_when_the_aggregate_is_fast() {
     let mut times = vec![Duration::from_millis(1); 2048];
@@ -330,6 +358,10 @@ fn measure(
         }
         Ok(start.elapsed())
     })?;
+    println!(
+        "initial_attempt_p99_ns={}",
+        initial_attempt_p99(&latencies[..512], clients).as_nanos()
+    );
     println!(
         "worst_batch_p99_ns={}",
         worst_batch_p99(&mut latencies).as_nanos()
@@ -451,6 +483,10 @@ fn paired_connections() -> Result<()> {
             let nanos: Vec<_> = times.iter().map(Duration::as_nanos).collect();
             println!("samples_side={side} ns={}", serde_json::to_string(&nanos)?);
         }
+        println!(
+            "batch_side={side} initial_attempt_p99_ns={}",
+            initial_attempt_p99(&times[..512], clients).as_nanos()
+        );
         println!(
             "batch_side={side} worst_batch_p99_ns={}",
             worst_batch_p99(times).as_nanos()

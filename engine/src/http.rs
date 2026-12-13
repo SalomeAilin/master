@@ -253,10 +253,14 @@ async fn immediate(
             engine.connect(id, plan).await.map(|c| c.stream)
         };
         tokio::pin!(open);
-        let mut one = [0];
+        let peek = std::future::poll_fn(|cx| {
+            stream
+                .get_ref()
+                .poll_peek(cx, &mut tokio::io::ReadBuf::new(&mut [0]))
+        });
         tokio::select! {
             r=&mut open=>r,
-            peek=stream.get_ref().peek(&mut one), if consumed==stream.buffer().len()=>{
+            peek=peek, if consumed==stream.buffer().len()=>{
                 if matches!(peek,Ok(1)){open.await} else {Err(anyhow::anyhow!("client closed"))}
             }
         }
