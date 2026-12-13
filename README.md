@@ -2,9 +2,17 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-13，Rust 0.5.21 候选版。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-13，Rust 0.5.22 候选版。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.22 候选版，暂缓上线。** [代理](engine/src/proxy.rs)按尚未完成握手的连接数安排下一批接入，空闲隧道仍占连接名额，但不再挤占握手预算。小批量接入后把监听任务重新排队，握手积压达到 16 条时交还调度权，等就绪事件处理后再接入。HTTP CONNECT 和 SOCKS5 共用这一计数，出错、取消和超时都会释放名额。分流规则和出口绑定保持原样。
+
+与 0.5.21 交替运行四组回环测试，每版每档 8,192 条连接，组间隔 32 秒。128 路首批按每组前 512 条合并，P99 从 22.178 降到 19.542 毫秒，吞吐从每秒 15,309 增到 16,337 条。旧版有一批 P99 达到 48.880 毫秒。另将两版按新、旧、新的顺序分别间隔 32 秒单独启动，首批 P99 依次为 22.760、21.039 和 45.871 毫秒。冷启动没有稳定改善。
+
+8 路合并 P99 从 1.396 变为 1.432 毫秒，最慢一批 P99 从 1.987 降到 1.855 毫秒，吞吐从每秒 16,027 降到 15,972 条。另连续跑两轮正反顺序对照，每轮先后测 128、8、8、128 路，每版每档再测 8,192 条。8 路吞吐从每秒 15,771 增到 16,579 条，合并 P99 从 0.708 降到 0.669 毫秒。旧版最慢一批 P99 达到 19.057 毫秒，候选版为 1.447 毫秒。连续测试的 128 路吞吐从每秒 16,152 降到 15,955 条，两种负载下均未证实吞吐稳定提高。
+
+[轻量构建](#轻量常驻程序)保留完整代理，其他三个常驻角色使用独立程序。用临时测试入口初始化四个进程，正反顺序各一次，平均合计 RSS 从 28.40 降到 16.29 MiB。另用回环测试代理保持 128 条隧道，收发合计 8 MiB 后空闲 60 秒，四进程合计 RSS 每秒采样一次，平均 17.52 MiB，最高 17.64 MiB，隧道未意外断开。同期主控、DNS 和观察进程仅保持初始化状态，采样初段另有编译任务运行。尚未在系统服务上验证内存、升级回退或断线恢复。
 
 **0.5.21 仅供离线验证。** [代理](engine/src/proxy.rs)把监听任务和已接入的连接放在同一个本地任务队列中。接满一批就重新排队，让已经就绪的握手和回传先执行。代理繁忙时每次从内核取最多 64 个事件，空闲时最多取 512 个。主控和观察进程首次执行异步操作时才创建运行时。连接上限、出口绑定、断线保护和分流规则保持不变。
 
@@ -14,7 +22,7 @@
 
 两版各保持 128 条隧道，收发合计 8 MiB 后空闲 60 秒，均未意外断开。代理平均 RSS 从 7.66 降到 7.48 MiB，平均物理内存占用从 5.42 升到 5.53 MiB。采样时另有编译任务运行，不能把 RSS 的变化全部归因于程序。
 
-**轻量构建限于隔离实验。** 默认仍构建完整程序。在 `engine/` 下用独立的临时构建目录执行 `cargo rustc --release --locked --bin network-domain-engine -- --cfg split_resident -C link-arg=-Wl,-dead_strip_dylibs`，只保留主控、DNS 和日志观察入口及版本查询。用 `otool -L` 核实轻量程序的动态库依赖，用 `version` 核实其标识为 `network-domain-resident`。轻量程序与完整程序的构建文件同名，必须分开设置 `CARGO_TARGET_DIR`。现有安装和回退流程使用一份完整程序，不能用轻量程序替换它。
+**0.5.21 的轻量构建限于隔离实验。** 当时默认仍构建完整程序。在 `engine/` 下用独立的临时构建目录执行 `cargo rustc --release --locked --bin network-domain-engine -- --cfg split_resident -C link-arg=-Wl,-dead_strip_dylibs`，只保留主控、DNS 和日志观察入口及版本查询。用 `otool -L` 核实轻量程序的动态库依赖，用 `version` 核实其标识为 `network-domain-resident`。轻量程序与完整程序的构建文件同名，必须分开设置 `CARGO_TARGET_DIR`。0.5.21 的安装和回退流程使用一份完整程序，不能用轻量程序替换它。
 
 用临时测试入口分别启动四个进程，初始化主控运行时、DNS 解析器、代理规则和日志观察器的域名索引后取一次 RSS，再按相反顺序复测。四个进程都用完整构建时，RSS 合计为 28.23 和 28.20 MiB。代理保留完整构建，其余三个进程改用轻量构建后，合计为 16.11 和 16.09 MiB。测试没有启动系统服务、接管 DNS 或更改路由，未覆盖持续负载、断线恢复和升级回退。尚不能据此认定线上总内存低于 20 MiB，暂缓上线。
 
@@ -526,6 +534,39 @@ sudo env MASTER_WIRED_PF_LIVE=1 MASTER_WIRED_PF_UID="$(id -u)" \
 ```
 
 准备命令从现有代理接口、网关、系统 DNS 和用户状态页任务生成私有配置。保留 600 权限，禁止提交。候选程序和上级目录需要允许 nobody 执行和遍历。预检直接核验已安装的三份规则种子，目录为 `/usr/local/etc/network-domain-rules-independent/`。
+
+### 轻量常驻程序
+
+0.5.22 可为已采用原生 DNS 的统一服务构建一对程序。完整程序在构建时记录同版轻量程序的 SHA-256。两次构建使用相同的 Cargo 输出文件名，先复制轻量程序，再构建完整程序。把签名放在计算摘要之前。以下命令在 `engine/` 下运行，`STAGE` 必须指向本次专用的空目录。
+
+```sh
+(
+  set -eu
+  : "${STAGE:?set STAGE to a private release directory}"
+  test -d "$STAGE" && test -z "$(ls -A "$STAGE")" || exit 1
+  CARGO_TARGET_DIR=$(mktemp -d "${TMPDIR:-/tmp}/split-pair.XXXXXXXX")
+  export CARGO_TARGET_DIR CARGO_INCREMENTAL=0
+  trap 'cargo clean --target-dir "$CARGO_TARGET_DIR"' EXIT
+  unset SPLIT_RESIDENT_SHA256
+  cargo rustc --locked --release --bin network-domain-engine -- --cfg split_resident -C link-arg=-Wl,-dead_strip_dylibs
+  cp "$CARGO_TARGET_DIR/release/network-domain-engine" "$STAGE/network-domain-resident"
+  codesign --verify --strict "$STAGE/network-domain-resident"
+  "$STAGE/network-domain-resident" version
+  SPLIT_RESIDENT_SHA256=$(shasum -a 256 "$STAGE/network-domain-resident" | cut -d' ' -f1)
+  export SPLIT_RESIDENT_SHA256
+  cargo build --locked --release --bin network-domain-engine
+  cp "$CARGO_TARGET_DIR/release/network-domain-engine" "$STAGE/"
+  codesign --verify --strict "$STAGE/network-domain-engine"
+  "$STAGE/network-domain-engine" version
+  "$STAGE/network-domain-engine" check-resident
+)
+```
+
+`check-resident` 离线核对同目录文件的字节和摘要。授权预检另在私有临时目录中检查签名和版本，按原有 DNS 启动参数运行完整程序，再核对轻量程序的 PID、执行路径、运行账户和回环 DNS 应答。首次迁移原生 DNS 和切换轻量构建分两次完成。
+
+launchd 的入口和任务参数保持原样。主控、DNS 和观察进程由完整程序核对轻量程序的所有者、权限和摘要后调用 `exec`，进程号不变。代理、健康检查、路由保护和管理命令继续使用完整程序。安装验收按四个 PID 检查实际程序路径，检查配置中记录的摘要和已安装文件。缺失、错配或已有未受管理的同名文件会阻止切换。
+
+升级回退清单同时覆盖两个程序、私有配置和任务定义。正常安装流程捕获到失败时，首次配对会移除本次新增且摘要匹配的轻量程序，更新配对会恢复原来的两个程序。要返回单程序模式，使用未设置 `SPLIT_RESIDENT_SHA256` 构建的 0.5.22 完整程序，按相同流程预检和升级。此前的旧程序不能直接读取配对模式的配置。`maintenance rollback` 只恢复系统代理设置，不用于退回程序版本。
 
 ## 授权上线
 

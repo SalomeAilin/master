@@ -36,8 +36,11 @@ pub(super) fn retired(c: &Service) -> Vec<String> {
 pub(super) fn user_plist(c: &Service) -> String {
     format!("{}/Library/LaunchAgents/{STATUS}.plist", c.status.home)
 }
-fn targets(c: &Service, legacy: bool, migration: bool) -> Vec<String> {
+fn targets(c: &Service, legacy: bool, migration: bool, paired: bool) -> Vec<String> {
     let mut files = [BIN, CFG, PLIST, NEWS].map(String::from).to_vec();
+    if paired {
+        files.push(RESIDENT.into());
+    }
     files.extend(c.jobs().iter().map(Job::path));
     if legacy {
         files.extend(
@@ -91,7 +94,7 @@ impl Rollback {
             Ok(f)
         }
     }
-    pub fn capture(c: &Service, legacy: bool, migration: bool) -> Result<Self> {
+    pub fn capture(c: &Service, prior: &Service, legacy: bool, migration: bool) -> Result<Self> {
         let tmp = tempfile::Builder::new()
             .prefix(UNIFIED)
             .rand_bytes(12)
@@ -104,7 +107,15 @@ impl Rollback {
             home: c.status.home.clone(),
             owner: service::account(Some(&c.status.user))?.0,
         };
-        for (index, target) in targets(c, legacy, migration).into_iter().enumerate() {
+        for (index, target) in targets(
+            c,
+            legacy,
+            migration,
+            c.resident_sha256.is_some() || prior.resident_sha256.is_some(),
+        )
+        .into_iter()
+        .enumerate()
+        {
             let from = optional(backup.source(&target))?;
             let mut rec = Record {
                 target,
@@ -137,6 +148,12 @@ impl Rollback {
                     "backup verification failed"
                 );
                 backup.hashes.insert(rec.target.clone(), d);
+            }
+            if rec.target == RESIDENT {
+                ensure!(
+                    backup.hashes.get(RESIDENT) == prior.resident_sha256.as_ref(),
+                    "unmanaged or changed resident executable"
+                );
             }
             backup.records.push(rec);
         }
@@ -188,8 +205,21 @@ impl Rollback {
         }
         Ok(())
     }
+    fn remove_new_resident(&self, path: &str, expected: Option<&str>) -> Result<()> {
+        let Some(file) = optional(self.source(path))? else {
+            return Ok(());
+        };
+        ensure!(
+            Some(hash(file, 32 << 20)?.0.as_str()) == expected,
+            "unexpected resident file during rollback"
+        );
+        self.unlink(path)
+    }
     fn restore_one(&self, r: &Record) -> Result<()> {
         if !r.present {
+            if r.target == RESIDENT {
+                return self.remove_new_resident(RESIDENT, resident::expected());
+            }
             return self.unlink(&r.target);
         }
         let src = self.dir.join(&r.copy);
@@ -241,6 +271,13 @@ impl Rollback {
         Ok(())
     }
     pub fn restore(&self) -> Result<()> {
+        for record in self.records.iter().filter(|r| r.present) {
+            ensure!(
+                self.hashes.get(&record.target) == Some(&digest(self.dir.join(&record.copy))?),
+                "rollback copy changed for {}",
+                record.target
+            );
+        }
         let mut errors = vec![];
         for r in &self.records {
             if let Err(e) = self.restore_one(r) {
@@ -317,9 +354,16 @@ fn manifests(unified: bool) -> Result<Vec<Vec<String>>> {
     }
     let mut c = Service::load(CFG, true)?;
     c.version = 1;
-    let mut out = vec![targets(&c, true, false), targets(&c, false, false)];
+    let mut out = vec![
+        targets(&c, true, false, false),
+        targets(&c, false, false, false),
+    ];
     c.version = 2;
-    out.extend([targets(&c, false, false), targets(&c, false, true)]);
+    out.extend([
+        targets(&c, false, false, false),
+        targets(&c, false, true, false),
+        targets(&c, false, false, true),
+    ]);
     Ok(out)
 }
 fn validate_records(records: &[Record], choices: &[Vec<String>]) -> Result<HashSet<String>> {
@@ -579,4 +623,103 @@ fn rollback_restores_bytes_and_mode_and_refuses_a_swapped_directory() -> Result<
     assert!(b.restore().is_err());
     assert_eq!(fs::read(moved.join("previous"))?, b"original");
     Ok(())
+}
+
+#[test]
+fn rollback_only_removes_the_newly_installed_image() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let backup = Rollback {
+        dir: dir.path().join("snapshot"),
+        records: vec![],
+        hashes: Map::new(),
+        home: dir.path().display().to_string(),
+        owner: uid(),
+    };
+    let path = dir.path().join("network-domain-resident");
+    let path = path.to_str().unwrap();
+    let sum = sha(b"new");
+    atomic(path, b"changed", 0o755, true)?;
+    assert!(backup.remove_new_resident(path, Some(&sum)).is_err());
+    assert_eq!(fs::read(path)?, b"changed");
+    atomic(path, b"new", 0o755, false)?;
+    assert!(backup.remove_new_resident(path, None).is_err());
+    assert_eq!(fs::read(path)?, b"new");
+    backup.remove_new_resident(path, Some(&sum))?;
+    assert!(!Path::new(path).try_exists()?);
+    backup.remove_new_resident(path, Some(&sum))
+}
+
+#[test]
+fn resident_rollbacks_restore_both_programs_and_configuration() -> Result<()> {
+    for (had, install) in [(false, true), (true, true), (true, false)] {
+        let d = tempfile::tempdir()?;
+        let saved = d.path().join("snapshot");
+        fs::create_dir(&saved)?;
+        let mut b = Rollback {
+            dir: saved,
+            home: d.path().display().to_string(),
+            owner: uid(),
+            hashes: Map::new(),
+            records: vec![],
+        };
+        let paths =
+            [BIN, RESIDENT, CFG, PLIST].map(|p| d.path().join(Path::new(p).file_name().unwrap()));
+        for (i, file) in paths.iter().enumerate() {
+            let present = i != 1 || had;
+            let target = file.display().to_string();
+            let copy = i.to_string();
+            let mode = if i < 2 { 0o755 } else { 0o600 };
+            if present {
+                let data = format!("old-{i}");
+                atomic(b.dir.join(&copy), data.as_bytes(), 0o600, true)?;
+                b.hashes.insert(target.clone(), sha(data.as_bytes()));
+                atomic(file, data.as_bytes(), mode, true)?;
+            }
+            b.records.push(Record {
+                target,
+                copy,
+                present,
+                mode,
+                uid: uid(),
+                gid: unsafe { libc::getegid() },
+            });
+        }
+        for (i, file) in paths.iter().enumerate() {
+            if i == 1 && !install {
+                b.retire(&b.records[i].target)?;
+            } else {
+                atomic(file, b"new", 0o600, false)?;
+            }
+        }
+        let last = b.dir.join("3");
+        let saved = fs::read(&last)?;
+        fs::write(&last, b"corrupt")?;
+        assert!(b.restore().is_err());
+        assert_eq!(fs::read(&paths[0])?, b"new");
+        fs::write(last, saved)?;
+        b.restore()?;
+        for (i, file) in paths.iter().enumerate() {
+            if i == 1 && !had {
+                assert!(!file.try_exists()?);
+            } else {
+                assert_eq!(fs::read_to_string(file)?, format!("old-{i}"));
+                assert_eq!(fs::metadata(file)?.mode() & 0o777, b.records[i].mode);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn paired_backups_only_add_the_resident_executable() {
+    let mut c = crate::control::tests::config();
+    let legacy = targets(&c, false, false, false);
+    assert!(!legacy.iter().any(|v| v == RESIDENT));
+    let jobs = c.jobs().into_iter().map(|j| j.0).collect::<Vec<_>>();
+    c.resident_sha256 = Some(sha(b"resident"));
+    let mut paired = targets(&c, false, false, true);
+    assert_eq!(paired.len(), legacy.len() + 1);
+    paired.retain(|v| v != RESIDENT);
+    assert_eq!(paired, legacy);
+    assert_eq!(jobs, c.jobs().into_iter().map(|j| j.0).collect::<Vec<_>>());
 }

@@ -27,28 +27,33 @@ pub(crate) struct ClientSlot {
 }
 
 impl ClientSlot {
-    fn burst(owner: &Rc<()>) -> usize {
-        match Rc::strong_count(owner) - 1 {
-            0..=15 => 8,
-            16..=63 => 16,
+    fn burst(pending: &Rc<()>) -> usize {
+        match Rc::strong_count(pending) - 1 {
+            0..=7 => 8,
+            8..=15 => 16,
+            16..=47 => 8,
             _ => 4,
         }
     }
 
     async fn next(
-        owner: &Rc<()>,
+        pending: &Rc<()>,
         listener: &tokio::net::TcpListener,
         remaining: &mut usize,
     ) -> std::io::Result<(TcpStream, SocketAddr)> {
+        if *remaining == 0 && Rc::strong_count(pending) > 16 {
+            tokio::task::yield_now().await;
+            *remaining = Self::burst(pending);
+        }
         std::future::poll_fn(|cx| {
             if *remaining == 0 {
-                *remaining = Self::burst(owner);
+                *remaining = Self::burst(pending);
                 cx.waker().wake_by_ref();
                 return std::task::Poll::Pending;
             }
             let next = listener.poll_accept(cx);
             if next.is_pending() {
-                *remaining = Self::burst(owner);
+                *remaining = Self::burst(pending);
             }
             next
         })
@@ -304,6 +309,7 @@ impl Engine {
         limit: usize,
     ) -> Result<()> {
         let capacity = Rc::new(());
+        let pending = Rc::new(());
         let inherit_nodelay = socket2::SockRef::from(&listener)
             .set_tcp_nodelay(true)
             .is_ok();
@@ -313,9 +319,9 @@ impl Engine {
             listener: listener.local_addr()?,
         });
         let mut failures = 0;
-        let mut remaining = ClientSlot::burst(&capacity);
+        let mut remaining = ClientSlot::burst(&pending);
         loop {
-            let accepted = ClientSlot::next(&capacity, &listener, &mut remaining).await;
+            let accepted = ClientSlot::next(&pending, &listener, &mut remaining).await;
             let (client, from) = match accepted {
                 Ok(pair) => pair,
                 Err(error) => {
@@ -327,7 +333,7 @@ impl Engine {
                         self.log.emit(Event::AcceptRetry { errno });
                     }
                     failures += 1;
-                    remaining = ClientSlot::burst(&capacity);
+                    remaining = ClientSlot::burst(&pending);
                     sleep(delay).await;
                     continue;
                 }
@@ -344,6 +350,7 @@ impl Engine {
                     let _ = client.set_nodelay(true);
                 }
             }
+            let handshake = pending.clone();
             spawn_local(async move {
                 let mut client = BufReader::with_capacity(262, client);
                 if let Ok(Ok(first)) = timeout(Duration::from_secs(10), client.fill_buf()).await {
@@ -353,10 +360,11 @@ impl Engine {
                             if let Ok(Some(upstream)) =
                                 Box::pin(engine.socks(&mut client, from)).await
                             {
+                                drop(handshake);
                                 let _ = tunnel(client, upstream).await;
                             }
                         }
-                        _ => crate::http::serve(engine, client, from, token).await,
+                        _ => crate::http::serve(engine, client, from, token, handshake).await,
                     }
                 }
             });
@@ -452,21 +460,29 @@ mod tests {
     }
 
     #[test]
-    fn accept_budget_tracks_live_slots_and_recovers_after_a_burst() {
-        let owner = Rc::new(());
-        let mut slots = Vec::new();
-        for (active, budget) in [
+    fn accept_budget_counts_pending_handshakes_independently_of_idle_tunnels() {
+        let capacity = Rc::new(());
+        let pending = Rc::new(());
+        let slots: Vec<_> = (0..128)
+            .map(|_| ClientSlot::acquire(&capacity, 128).unwrap())
+            .collect();
+        let mut waiting = Vec::new();
+        for (count, budget) in [
             (0, 8),
-            (15, 8),
-            (16, 16),
-            (63, 16),
-            (64, 4),
+            (7, 8),
+            (15, 16),
+            (16, 8),
+            (47, 8),
+            (48, 4),
             (128, 4),
-            (8, 8),
+            (8, 16),
         ] {
-            slots.resize_with(active, || ClientSlot::acquire(&owner, 128).unwrap());
-            assert_eq!(ClientSlot::burst(&owner), budget);
+            waiting.resize_with(count, || pending.clone());
+            assert_eq!(ClientSlot::burst(&pending), budget);
+            assert!(ClientSlot::acquire(&capacity, 128).is_none());
         }
+        drop(slots);
+        assert!(ClientSlot::acquire(&capacity, 128).is_some());
     }
 
     #[test]

@@ -40,6 +40,7 @@ use tokio::{
 pub const COMMANDS: &[&str] = &[
     "service",
     "worker",
+    "check-resident",
     "prepare-service",
     "check-service",
     "maintenance",
@@ -48,6 +49,8 @@ pub const COMMANDS: &[&str] = &[
     "status",
     "evidence",
 ];
+const RESIDENT: &str = "/usr/local/libexec/network-domain-resident";
+const CONTROL_BIN: &str = if cfg!(split_resident) { RESIDENT } else { BIN };
 const BIN: &str = "/usr/local/libexec/network-domain-engine";
 const CFG: &str = "/usr/local/etc/network-split-service.json";
 const PROXY: &str = "/usr/local/etc/network-domain-proxy.json";
@@ -531,13 +534,17 @@ fn installed_worker(rest: &[String]) -> Result<Service> {
     root()?;
     ensure!(
         (rest.is_empty() || rest == ["-service-config", CFG])
-            && std::env::current_exe()?.canonicalize()? == Path::new(BIN),
+            && std::env::current_exe()?.canonicalize()? == Path::new(CONTROL_BIN),
         "installed worker required"
     );
     unsafe {
         libc::umask(0o077);
     }
-    Service::load(CFG, true)
+    let c = Service::load(CFG, true)?;
+    if cfg!(split_resident) {
+        deploy::resident::installed(c.resident_sha256.as_deref().context("unpaired observer")?)?;
+    }
+    Ok(c)
 }
 
 fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
@@ -575,6 +582,13 @@ fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
     }
 }
 pub fn command(cmd: &str, args: Vec<String>) -> Result<()> {
+    if !cfg!(split_resident) {
+        if cmd == "check-resident" {
+            ensure!(args.is_empty(), "check-resident takes no arguments");
+            return deploy::resident::check_pair();
+        }
+        deploy::resident::dispatch(cmd, &args)?;
+    }
     if cmd == "worker" && args.first().is_some_and(|r| r == "dns") {
         return crate::dns_policy::worker::run(args.into_iter().skip(1));
     }

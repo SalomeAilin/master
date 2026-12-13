@@ -288,6 +288,16 @@ fn preflight_dns(h: &Mac, bin: &str, c: &Service) -> Result<()> {
         .permissions(Permissions::from_mode(0o755))
         .tempdir_in(DB)?;
     let dir = tmp.path().canonicalize()?;
+    let staged = c
+        .resident_sha256
+        .as_deref()
+        .map(|sum| resident::stage_dns(h, bin, sum, &dir))
+        .transpose()?;
+    let bin = staged
+        .as_deref()
+        .unwrap_or_else(|| Path::new(bin))
+        .to_str()
+        .context("invalid preflight DNS path")?;
     let addr = (0..10)
         .find_map(|_| {
             let tcp = TcpListener::bind("127.0.0.1:0").ok()?;
@@ -336,6 +346,13 @@ fn preflight_dns(h: &Mac, bin: &str, c: &Service) -> Result<()> {
                     == "nobody",
             "unexpected DNS worker identity"
         );
+        if c.resident_sha256.is_some() {
+            ensure!(
+                Path::new(&wired::executable_path(pid.try_into()?)?)
+                    == Path::new(bin).with_file_name("network-domain-resident"),
+                "preflight did not enter the resident DNS worker"
+            );
+        }
         println!("Native DNS preflight pid={pid} user=nobody listener={addr}");
         Ok(())
     })();
@@ -461,11 +478,34 @@ fn validated(h: &dyn Host, c: &Service, expected: &str) -> Result<RuntimeState> 
         Service::load(CFG, true)? == *c && state.files[BIN] == expected,
         "installed program or configuration changed"
     );
+    if let Some(sum) = &c.resident_sha256 {
+        ensure!(
+            state.files.get(RESIDENT) == Some(sum),
+            "resident executable digest mismatch"
+        );
+    }
+    if c.version == 2 {
+        for label in [PARENT, DNS_LABEL, OBSERVER, PROXY_LABEL] {
+            let expected = if c.resident_sha256.is_some() && label != PROXY_LABEL {
+                RESIDENT
+            } else {
+                BIN
+            };
+            let pid = state
+                .pids
+                .get(label)
+                .with_context(|| format!("missing PID for {label}"))?;
+            ensure!(
+                wired::executable_path((*pid).try_into()?)? == expected,
+                "wrong executable for {label}"
+            );
+        }
+    }
     for path in state.files.keys() {
         service::trusted(
             path,
             match path.as_str() {
-                BIN => 0o755,
+                BIN | RESIDENT => 0o755,
                 EXTERNAL => 0o555,
                 CFG => 0o600,
                 _ => 0o644,

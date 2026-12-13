@@ -25,6 +25,8 @@ pub(super) struct User {
 #[serde(deny_unknown_fields)]
 pub(super) struct Service {
     pub version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_sha256: Option<String>,
     pub engine_config: String,
     pub routes: Routes,
     pub status: User,
@@ -81,6 +83,16 @@ impl Service {
             matches!(self.version, 1 | 2) && self.engine_config == PROXY,
             "unsupported configuration"
         );
+        if let Some(sum) = &self.resident_sha256 {
+            ensure!(
+                self.version == 2
+                    && sum.len() == 64
+                    && sum
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "invalid resident binding"
+            );
+        }
         let r = &self.routes;
         for ip in [r.dns, r.wired_ip, r.wired_gateway, r.wifi_gateway] {
             ensure!(
@@ -141,6 +153,9 @@ impl Service {
         Ok(c)
     }
     pub fn installed(&self) -> Result<()> {
+        if let Some(sum) = &self.resident_sha256 {
+            deploy::resident::installed(sum)?;
+        }
         for path in [PROXY, DNS, CHINA, EXTRA, DOMAINS] {
             trusted(path, 0o644)?;
         }
@@ -227,6 +242,7 @@ impl Service {
         };
         let c = Self {
             version: 1,
+            resident_sha256: None,
             engine_config: PROXY.into(),
             routes,
             status,
@@ -519,11 +535,15 @@ pub(super) fn command(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
     }
     root()?;
     ensure!(
-        !live && path == CFG && std::env::current_exe()?.canonicalize()? == Path::new(BIN),
+        !live && path == CFG && std::env::current_exe()?.canonicalize()? == Path::new(CONTROL_BIN),
         "installed service required"
     );
     let c = Service::load(path, true)?;
     trusted(BIN, 0o755)?;
+    ensure!(
+        cfg!(split_resident) == c.resident_sha256.is_some(),
+        "supervisor executable does not match deployment"
+    );
     c.installed()?;
     let _lock =
         record_lock("/var/db/network-split-service.flock")?.context("service already running")?;

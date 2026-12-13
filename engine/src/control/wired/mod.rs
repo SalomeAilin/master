@@ -6,6 +6,7 @@ mod model;
 mod pf;
 mod process;
 use model::*;
+pub(super) use process::path as executable_path;
 use process::{Account, identity, inspect};
 
 fn archive(h: &Mac, s: &State) -> Result<PathBuf> {

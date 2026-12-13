@@ -97,6 +97,7 @@ pub(super) fn config() -> Service {
     let home = "/Users/test".to_owned();
     Service {
         version: 2,
+        resident_sha256: None,
         engine_config: PROXY.into(),
         status: service::User {
             user: "test".into(),

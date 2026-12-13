@@ -220,7 +220,7 @@ fn install(
         let loaded = job.inspect(h)?.is_some();
         old.push((job, loaded));
     }
-    let backup = backup::Rollback::capture(c, !unified, migration)?;
+    let backup = backup::Rollback::capture(c, prior, !unified, migration)?;
     let dir = &backup.dir;
     let mut fw = Map::new();
     if c.version == 2 {
@@ -263,6 +263,11 @@ fn install(
     )?;
     let exec = load(bin, 128 << 20, None)?;
     ensure!(sha(&exec) == expected, "candidate changed after preflight");
+    let companion = c
+        .resident_sha256
+        .as_deref()
+        .map(|sum| resident::image(bin, sum))
+        .transpose()?;
     let jobs = managed(c);
     running()?;
     let mut changed = false;
@@ -282,6 +287,16 @@ fn install(
         directory(Path::new(JOBS))?;
         running()?;
         changed = true;
+        if let Some(bytes) = &companion {
+            atomic(RESIDENT, bytes, 0o755, prior.resident_sha256.is_none())?;
+            resident::installed(
+                c.resident_sha256
+                    .as_deref()
+                    .context("missing resident hash")?,
+            )?;
+        } else if prior.resident_sha256.is_some() {
+            backup.retire(RESIDENT)?;
+        }
         atomic(BIN, &exec, 0o755, false)?;
         if c.version == 2 {
             set_firewall(h, BIN, "allowed")?;
@@ -329,7 +344,17 @@ fn install(
             if !changed {
                 fw.clear();
             }
-            restore_jobs(h, &old, &fw)
+            restore_jobs(h, &old, &fw)?;
+            if changed {
+                if unified {
+                    ensure!(
+                        Service::load(CFG, true)? == *prior,
+                        "restored configuration differs"
+                    );
+                }
+                prior.installed()?;
+            }
+            Ok(())
         })();
         if let Err(e) = rollback {
             bail!(
@@ -376,6 +401,20 @@ pub(in crate::control) fn upgrade(
     if native {
         ensure!(unified, "native DNS migration requires unified service");
         c.version = 2;
+    }
+    c.resident_sha256 = resident::expected().map(str::to_owned);
+    if c.resident_sha256.is_some() || prior.resident_sha256.is_some() {
+        ensure!(
+            unified && prior.version == 2 && !native,
+            "resident changes require an existing native deployment"
+        );
+        if prior.resident_sha256.is_none() {
+            ensure!(
+                optional(fs::symlink_metadata(RESIDENT).map_err(Into::into))?.is_none(),
+                "resident path occupied"
+            );
+        }
+        c.validate()?;
     }
     let bin = std::env::current_exe()?.canonicalize()?;
     let bin = bin.to_str().context("invalid executable path")?;

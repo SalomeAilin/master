@@ -166,7 +166,7 @@ fn current(pid: i32) -> Result<Option<Kernel>> {
     ensure!(word(&data, 40) == pid as u32, "PID mismatch");
     Kernel::parse(&data)
 }
-fn path(pid: i32) -> Result<String> {
+pub(in crate::control) fn path(pid: i32) -> Result<String> {
     let mut buf = [0u8; 4096];
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
     if n <= 0 {

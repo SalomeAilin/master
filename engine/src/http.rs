@@ -278,8 +278,11 @@ pub async fn serve(
     mut stream: BufReader<TcpStream>,
     from: SocketAddr,
     permit: ClientSlot,
+    handshake: Rc<()>,
 ) {
-    let failed = match Box::pin(immediate(&engine, &mut stream, from)).await {
+    let opened = Box::pin(immediate(&engine, &mut stream, from)).await;
+    drop(handshake);
+    let failed = match opened {
         Some(Ok(upstream)) => {
             if stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_ok() {
                 let _ = tunnel(stream, upstream).await;

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 mod backup;
 mod install;
 mod maintenance;
+pub(super) mod resident;
 mod verify;
 pub(super) use install::upgrade;
 pub(super) use maintenance::clean_residues;
@@ -98,7 +99,8 @@ struct RuntimeState {
 fn runtime(h: &dyn Host) -> Result<RuntimeState> {
     let mut state = RuntimeState::default();
     let unified = Path::new(PLIST).try_exists()?;
-    let native = unified && Service::load(CFG, true)?.version == 2;
+    let config = unified.then(|| Service::load(CFG, true)).transpose()?;
+    let native = config.as_ref().is_some_and(|c| c.version == 2);
     let dns = if native { DNS_LABEL } else { LEGACY_DNS };
     let mut services = vec![
         (PROXY_LABEL, BIN),
@@ -117,6 +119,9 @@ fn runtime(h: &dyn Host) -> Result<RuntimeState> {
         state.pids.insert(label.to_string(), p.pid);
     }
     let mut paths = [BIN, PROXY, DNS].map(String::from).to_vec();
+    if config.is_some_and(|c| c.resident_sha256.is_some()) {
+        paths.push(RESIDENT.into());
+    }
     let jobs = if unified { JOBS } else { DAEMONS };
     if unified {
         paths.extend([CFG, PLIST].map(String::from));
