@@ -8,6 +8,7 @@ mod status;
 #[cfg(test)]
 mod tests;
 mod update;
+mod wifi;
 mod wired;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -327,6 +328,9 @@ trait Host {
     }
     fn blocks(&self) -> Result<crate::rejects::Blocks>;
     fn up(&self, iface: &str, ip: Option<Ipv4Addr>) -> Result<bool>;
+    fn wifi_ready(&self, iface: &str) -> Result<bool> {
+        self.up(iface, None)
+    }
 }
 struct ChildSignal {
     was_blocked: bool,
@@ -475,6 +479,12 @@ impl Host for Mac {
     }
     fn blocks(&self) -> Result<crate::rejects::Blocks> {
         crate::rejects::blocks()
+    }
+    fn wifi_ready(&self, iface: &str) -> Result<bool> {
+        Ok(
+            crate::net::Interface::read(iface).is_ok_and(|dev| dev.usable_ipv4())
+                && wifi::link_active(iface)?,
+        )
     }
     fn up(&self, iface: &str, ip: Option<Ipv4Addr>) -> Result<bool> {
         let Ok(dev) = crate::net::Interface::read(iface) else {

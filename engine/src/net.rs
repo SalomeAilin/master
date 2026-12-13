@@ -174,6 +174,12 @@ impl Interface {
     pub(crate) fn has_address(&self, ip: std::net::Ipv4Addr) -> bool {
         self.addresses.iter().any(|(a, _)| *a == u32::from(ip))
     }
+    pub(crate) fn usable_ipv4(&self) -> bool {
+        self.addresses.iter().any(|(addr, _)| {
+            let ip = std::net::Ipv4Addr::from(*addr);
+            !ip.is_unspecified() && !ip.is_link_local() && !ip.is_loopback()
+        })
+    }
     pub async fn datagram(&self, iface: &str, to: SocketAddrV4) -> Result<UdpSocket> {
         let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).await?;
         let fd = SockRef::from(&socket);
@@ -282,6 +288,19 @@ pub(crate) fn verify_listener(fd: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_local_address_does_not_signal_dhcp_recovery() -> Result<()> {
+        let mut dev = Interface::read("lo0")?;
+        dev.addresses.clear();
+        for addr in [0, 0x7f000001, 0xa9fe0101] {
+            dev.addresses.push((addr, 0));
+            assert!(!dev.usable_ipv4());
+        }
+        dev.addresses.push((0xc0000202, 0));
+        assert!(dev.usable_ipv4());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn prepared_dial_rechecks_the_egress_and_rejects_stale_names() -> Result<()> {

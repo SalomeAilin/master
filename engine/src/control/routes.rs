@@ -7,7 +7,7 @@ const NETWORKS: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 const SAMPLES: [&str; 2] = ["8.8.8.8", "208.67.222.222"];
 pub(super) const MARKER: &str = "/var/db/china-route-force-rebuild";
 const ACTIVE: &str = "/var/db/china-route-force-rebuild.in-progress";
-const RECEIPT: &str = "/var/db/network-split-guard.flock.fallback";
+pub(super) const RECEIPT: &str = "/var/db/network-split-guard.flock.fallback";
 const CHINA_LOG: &str = "/var/log/china-route.log";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -320,7 +320,7 @@ impl<'a> Guard<'a> {
                     let Some(b) = entry else { continue };
                     withdrawing = true;
                     ensure!(
-                        self.h.up(&want.interface, None)?,
+                        self.h.wifi_ready(&want.interface)?,
                         "Wi-Fi disconnected during recovery"
                     );
                     self.default_is(&want)?;
@@ -358,7 +358,7 @@ impl<'a> Guard<'a> {
             }
             if any {
                 ensure!(
-                    self.h.up(&want.interface, None)?,
+                    self.h.wifi_ready(&want.interface)?,
                     "Wi-Fi disconnected during recovery"
                 );
             }
@@ -420,7 +420,7 @@ impl<'a> Guard<'a> {
     fn verify_rebound(&self, gw: Ipv4Addr) -> Result<Blocks> {
         let iface = &self.r.wifi_interface;
         ensure!(
-            self.h.up(iface, None)? && Self::dhcp_routers(&self.lease()?).any(|ip| ip == gw),
+            self.h.wifi_ready(iface)? && Self::dhcp_routers(&self.lease()?).any(|ip| ip == gw),
             "Wi-Fi lease changed"
         );
         let (direct, via) = parse(&self.h.run(&[ROUTE, "-n", "get", &gw.to_string()])?)?;
@@ -524,9 +524,19 @@ impl<'a> Guard<'a> {
         Ok(())
     }
     pub fn foreign(&mut self) -> Result<bool> {
-        let up = self.h.up(&self.r.wifi_interface, None)?;
+        let path = self.file.with_extension("wifi");
+        let _transaction = match lock(&path, false)? {
+            Some(file) => file,
+            None => {
+                self.h.wait(Duration::from_millis(50))?;
+                exclusive(path)?
+            }
+        };
+        let ready = self.h.wifi_ready(&self.r.wifi_interface);
+        let up = ready.as_ref().is_ok_and(|v| *v);
         if !up {
             self.block(None)?;
+            ready?;
         }
         let current = lookup(self.h, "default")?;
         let gw = if up {

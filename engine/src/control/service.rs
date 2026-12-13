@@ -430,7 +430,7 @@ impl Job {
         Ok(())
     }
 }
-pub(super) fn supervise(h: &dyn Host, jobs: &[Job]) -> Result<()> {
+pub(super) fn supervise(h: &dyn Host, jobs: &[Job], routes: &Routes) -> Result<()> {
     let existing = jobs
         .iter()
         .map(|j| j.inspect(h))
@@ -459,7 +459,8 @@ pub(super) fn supervise(h: &dyn Host, jobs: &[Job]) -> Result<()> {
         log_path,
         format!("unified service active workers={}", jobs.len()),
     );
-    while h.wait(Duration::from_secs(30)).is_ok() {
+    let mut watch = wifi::Watch::default();
+    while watch.wait(h, routes, Duration::from_secs(30)).is_ok() {
         for job in jobs {
             if let Err(err) = job.inspect(h).and_then(|found| {
                 if found {
@@ -535,7 +536,7 @@ pub(super) fn command(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
             j.label()
         );
     }
-    supervise(mac, &jobs)
+    supervise(mac, &jobs, &c.routes)
 }
 
 pub(super) fn dns_job(native: bool, ip: Ipv4Addr, wired: &str, wifi: &str) -> Value {

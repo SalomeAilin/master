@@ -152,6 +152,8 @@ struct Network {
     blocks: RefCell<Blocks>,
     default: RefCell<Option<Route>>,
     up: Cell<bool>,
+    link_lost: Cell<bool>,
+    media_error: Cell<bool>,
     fail: Cell<Option<(&'static str, usize)>>,
     mutations: RefCell<Vec<String>>,
     read_calls: Cell<usize>,
@@ -165,12 +167,19 @@ struct Network {
 }
 impl Host for Network {
     fn wait(&self, delay: Duration) -> Result<()> {
+        if delay == Duration::from_millis(50) {
+            return Ok(());
+        }
         assert_eq!(delay, Duration::from_secs(3));
         self.waits.set(self.waits.get() + 1);
         Ok(())
     }
     fn up(&self, name: &str, _: Option<Ipv4Addr>) -> Result<bool> {
         Ok(name == "en7" || self.up.get())
+    }
+    fn wifi_ready(&self, name: &str) -> Result<bool> {
+        ensure!(!self.media_error.get(), "media unavailable");
+        Ok(!self.link_lost.get() && self.up(name, None)?)
     }
     fn blocks(&self) -> Result<Blocks> {
         self.read_calls.set(self.read_calls.get() + 1);
@@ -383,6 +392,92 @@ fn legacy_recovery_requires_both_unchanged_routes_and_a_matching_failure() -> Re
     assert!(!file.exists());
     assert_eq!(h.mutations.borrow().len(), 2);
     assert_eq!(*h.default.borrow(), Some(wifi()));
+    Ok(())
+}
+
+#[test]
+fn link_loss_with_stale_ip_blocks_and_only_a_usable_address_restores_wifi() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let h = Network::default();
+    let r = config().routes;
+    h.default.replace(Some(wifi()));
+    h.up.set(true);
+    h.link_lost.set(true);
+    let mut guard = Guard::new(&h, &r, &file);
+    let other = exclusive(file.with_extension("wifi"))?;
+    assert!(guard.foreign().is_err());
+    assert!(h.mutations.borrow().is_empty());
+    drop(other);
+    h.media_error.set(true);
+    assert!(guard.foreign().is_err());
+    assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+    assert_eq!(*h.default.borrow(), Some(wifi()));
+    h.media_error.set(false);
+    assert!(!guard.foreign()?);
+    assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+    assert_eq!(*h.default.borrow(), Some(r.wired()));
+    h.up.set(false);
+    h.link_lost.set(false);
+    h.mutations.borrow_mut().clear();
+    assert!(!guard.foreign()?);
+    assert!(h.mutations.borrow().is_empty());
+    assert!(file.is_file());
+    h.up.set(true);
+    assert!(guard.foreign()?);
+    assert_eq!(*h.default.borrow(), Some(wifi()));
+    assert_eq!(h.blocks()?, [None, None]);
+    assert!(!file.exists());
+    Ok(())
+}
+
+#[test]
+fn wifi_events_drive_the_guard_through_disconnect_and_rebind() -> Result<()> {
+    let (send, recv) = std::os::unix::net::UnixDatagram::pair()?;
+    let mut watch = wifi::Watch::from_socket(recv)?;
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let h = Network::default();
+    let r = config().routes;
+    h.default.replace(Some(wifi()));
+    let mut guard = Guard::new(&h, &r, &file);
+    let mut packet = [0u8; 48];
+    packet[..16].copy_from_slice(&[48, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0]);
+    packet[20] = 12;
+    packet[28] = 8;
+    packet[32..34].copy_from_slice(b"en");
+    send.send(&packet)?;
+    let start = Instant::now();
+    let mut states = Vec::new();
+    watch.drive(
+        &h,
+        &r.wifi_interface,
+        start + Duration::from_millis(800),
+        || {
+            let up = guard.foreign()?;
+            if !up {
+                assert!(states.is_empty());
+                assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+                assert_eq!(*h.default.borrow(), Some(r.wired()));
+                assert!(file.is_file());
+                h.up.set(true);
+                h.blocks.replace([Some(rebound()), Some(rebound())]);
+                packet[12] = 1;
+                packet[20] = 1;
+                for _ in 0..8 {
+                    send.send(&packet)?;
+                }
+            }
+            states.push(up);
+            Ok(up)
+        },
+        |_| {},
+    )?;
+    assert_eq!(states, [false, true, true]);
+    assert_eq!(h.blocks()?, [None, None]);
+    assert_eq!(*h.default.borrow(), Some(wifi()));
+    assert!(!file.exists());
+    assert_eq!(h.mutations.borrow().len(), 8);
     Ok(())
 }
 
@@ -941,7 +1036,7 @@ fn service_preserves_adopted_jobs_and_refuses_unowned_jobs_before_bootstrap() ->
             retried: Cell::new(false),
             drift,
         };
-        assert!(service::supervise(&host, &host.definitions).is_err());
+        assert!(service::supervise(&host, &host.definitions, &config().routes).is_err());
         assert_eq!(*host.registered.borrow(), HashSet::from([2]));
         if drift {
             assert!(host.actions.borrow().is_empty())
