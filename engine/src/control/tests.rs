@@ -158,13 +158,26 @@ struct Network {
     replace: Cell<usize>,
     change_fails: Cell<bool>,
     shadow: Cell<bool>,
+    legacy_mask_error: Cell<bool>,
+    drop_after_delete: Cell<Option<usize>>,
+    snapshot_errors: Cell<usize>,
+    waits: Cell<usize>,
 }
 impl Host for Network {
+    fn wait(&self, delay: Duration) -> Result<()> {
+        assert_eq!(delay, Duration::from_secs(3));
+        self.waits.set(self.waits.get() + 1);
+        Ok(())
+    }
     fn up(&self, name: &str, _: Option<Ipv4Addr>) -> Result<bool> {
         Ok(name == "en7" || self.up.get())
     }
     fn blocks(&self) -> Result<Blocks> {
         self.read_calls.set(self.read_calls.get() + 1);
+        if let Some(left) = self.snapshot_errors.get().checked_sub(1) {
+            self.snapshot_errors.set(left);
+            bail!("injected snapshot error");
+        }
         if self.read_calls.get() == self.replace.get() {
             self.blocks.borrow_mut()[1] = Some(Block {
                 interface: "en4".into(),
@@ -175,6 +188,13 @@ impl Host for Network {
     }
     fn exec(&self, a: &[&str], _: u64) -> Result<Response> {
         match a {
+            [BIN, "version"] => ok("network-domain-engine 0.5.13\n"),
+            [BIN, "inspect-blocks"] if self.legacy_mask_error.get() => Ok(Response {
+                code: 1,
+                err: "invalid mask\n".into(),
+                ..Default::default()
+            }),
+            [BIN, "inspect-blocks"] => ok(""),
             ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"] => {
                 ok("12345678-1234-1234-1234-123456789ABC")
             }
@@ -230,6 +250,10 @@ impl Host for Network {
                     "delete" => {
                         assert_eq!(table[i].as_ref().unwrap().gateway.to_string(), *gw);
                         table[i] = None;
+                        if self.drop_after_delete.get() == Some(i) {
+                            self.up.set(false);
+                            self.drop_after_delete.set(None);
+                        }
                     }
                     "add" => {
                         ensure!(table[i].is_none(), "existing prefix");
@@ -246,6 +270,120 @@ impl Host for Network {
             _ => panic!("unexpected command {a:?}"),
         }
     }
+}
+
+#[test]
+fn ready_network_has_one_verified_pass_and_failure_keeps_its_cause() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let h = Network::default();
+    let r = config().routes;
+    h.up.set(true);
+    h.default.replace(Some(wifi()));
+    let mut guard = Guard::new(&h, &r, &file);
+    guard.wait_ready(|e| panic!("{e}"))?;
+    assert_eq!(h.read_calls.get(), 2);
+    h.snapshot_errors.set(1);
+    guard.wait_ready(|e| assert_eq!(e.to_string(), "injected snapshot error"))?;
+    assert_eq!(h.waits.get(), 0);
+    h.snapshot_errors.set(100);
+    let error = guard.wait_ready(|_| {}).unwrap_err();
+    assert_eq!(error.root_cause().to_string(), "injected snapshot error");
+    assert_eq!(h.waits.get(), 20);
+    assert!(h.mutations.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "read-only check for an installed 0.5.13 with both rebound routes"]
+fn verify_installed_0513_blocks() -> Result<()> {
+    service::trusted(BIN, 0o755)?;
+    let h = Mac::new()?;
+    let mut r = config().routes;
+    r.wifi_interface = crate::config::Config::load(Path::new(PROXY))?
+        .foreign
+        .interface;
+    let d = tmp()?;
+    Guard::new(&h, &r, &d.path().join("fallback")).verify_0513()?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_removal_rearms_until_a_new_worker_sees_wifi() -> Result<()> {
+    let r = config().routes;
+    for drop_after in [Some(0), Some(1), None] {
+        let d = tmp()?;
+        let file = d.path().join("fallback");
+        let h = Network::default();
+        h.up.set(true);
+        h.default.replace(Some(wifi()));
+        h.blocks.replace([Some(rebound()), Some(rebound())]);
+        h.legacy_mask_error.set(true);
+        h.drop_after_delete.set(drop_after);
+        if drop_after.is_none() {
+            h.fail.set(Some(("delete", 1)));
+        }
+        assert!(Guard::new(&h, &r, &file).recover_0513().is_err());
+        if drop_after == Some(0) {
+            assert!(
+                !h.mutations
+                    .borrow()
+                    .iter()
+                    .any(|s| s.contains("delete -net 128."))
+            );
+        }
+        assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+        let receipt: Value = state(&file)?;
+        assert_eq!(receipt["prefixes"], json!(["0.0.0.0/1", "128.0.0.0/1"]));
+        h.up.set(true);
+        h.blocks.replace([Some(rebound()), Some(rebound())]);
+        assert!(Guard::new(&h, &r, &file).foreign()?);
+        assert_eq!(h.blocks()?, [None, None]);
+        assert!(!file.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_recovery_requires_both_unchanged_routes_and_a_matching_failure() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let h = Network::default();
+    let r = config().routes;
+    let recover = || Guard::new(&h, &r, &file).recover_0513();
+    let pair = || [Some(rebound()), Some(rebound())];
+    h.up.set(true);
+    h.default.replace(Some(wifi()));
+    h.blocks.replace(pair());
+    assert!(recover().is_err());
+    h.legacy_mask_error.set(true);
+    h.up.set(false);
+    assert!(recover().is_err());
+    h.up.set(true);
+    h.default.replace(Some(r.wired()));
+    assert!(recover().is_err());
+    h.default.replace(Some(wifi()));
+    h.shadow.set(true);
+    assert!(recover().is_err());
+    h.shadow.set(false);
+    h.blocks.replace([Some(rebound()), None]);
+    assert!(recover().is_err());
+    h.blocks.replace(pair());
+    h.replace.set(h.read_calls.get() + 2);
+    assert!(recover().is_err());
+    assert!(!file.exists());
+    h.blocks.replace(pair());
+    fs::write(&file, "existing")?;
+    assert!(recover().is_err());
+    assert_eq!(fs::read_to_string(&file)?, "existing");
+    assert!(h.mutations.borrow().is_empty());
+    fs::remove_file(&file)?;
+    recover()?;
+    assert_eq!(h.blocks()?, [None, None]);
+    assert!(!file.exists());
+    assert_eq!(h.mutations.borrow().len(), 2);
+    assert_eq!(*h.default.borrow(), Some(wifi()));
+    Ok(())
 }
 
 #[test]
@@ -282,6 +420,7 @@ fn failed_or_partial_barrier_retains_only_proven_prefixes() -> Result<()> {
     let d = tmp()?;
     let file = d.path().join("fallback");
     let h = Network::default();
+    h.up.set(true);
     let r = config().routes;
     h.fail.set(Some(("add", 1)));
     assert!(Guard::new(&h, &r, &file).block(None).is_err());
@@ -307,6 +446,7 @@ fn unknown_or_replaced_routes_cannot_be_claimed() -> Result<()> {
     let d = tmp()?;
     let file = d.path().join("fallback");
     let h = Network::default();
+    h.up.set(true);
     let r = config().routes;
     h.default.replace(Some(wifi()));
     h.blocks.replace([Some(rebound()), Some(rebound())]);
@@ -338,6 +478,7 @@ fn corrupt_receipt_does_not_prevent_protection_or_allow_withdrawal() -> Result<(
     let d = tmp()?;
     let file = d.path().join("fallback");
     let h = Network::default();
+    h.up.set(true);
     let r = config().routes;
     h.default.replace(Some(wifi()));
     for v in [json!(["0.0.0.0/1", "0.0.0.0/1"]), json!(["0.0.0.0/0"])] {
@@ -831,6 +972,7 @@ fn service_and_maintenance_reject_invalid_flags_before_requesting_privileges() -
         ("check-service", "-c a -c b"),
         ("maintenance", "remove-backup"),
         ("maintenance", "residues extra"),
+        ("maintenance", "recover-0.5.13-blocks extra"),
         ("upgrade", "a b"),
         ("worker", "unknown"),
         ("worker", "status -output a -output b"),

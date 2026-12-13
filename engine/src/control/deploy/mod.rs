@@ -165,7 +165,7 @@ pub(super) fn command(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
     let first = args.first().map(String::as_str).unwrap_or_default();
     if args.len() == 1 && matches!(first, "-h" | "--help") {
         println!(
-            "maintenance: backups | inspect-backup <exact-path> | remove-backup <exact-path> | residues | cleanup-residues | enable | rollback"
+            "maintenance: backups | inspect-backup <exact-path> | remove-backup <exact-path> | residues | cleanup-residues | enable | rollback | recover-0.5.13-blocks"
         );
         return Ok(());
     }
@@ -173,7 +173,12 @@ pub(super) fn command(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
         matches!(
             (first, args.len()),
             (
-                "backups" | "residues" | "cleanup-residues" | "enable" | "rollback",
+                "backups"
+                    | "residues"
+                    | "cleanup-residues"
+                    | "enable"
+                    | "rollback"
+                    | "recover-0.5.13-blocks",
                 1
             ) | ("inspect-backup" | "remove-backup", 2)
         ),
@@ -181,6 +186,9 @@ pub(super) fn command(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
     );
     root()?;
     let _lock = exclusive(DEPLOY_LOCK)?;
+    if first == "recover-0.5.13-blocks" {
+        return routes::recover_0513(mac, &Service::load(CFG, true)?);
+    }
     if Path::new(PLIST).try_exists()? {
         Service::load(CFG, true)?;
     }

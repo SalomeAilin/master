@@ -150,12 +150,8 @@ impl<'a> Guard<'a> {
             claims: [Claim::None; 2],
         }
     }
-    fn save(&self, owned: [bool; 2]) -> Result<()> {
-        if !owned.contains(&true) {
-            optional(fs::remove_file(self.file).map_err(Into::into))?;
-            return Ok(());
-        }
-        let rec = Receipt {
+    fn receipt(&self, owned: [bool; 2]) -> Result<Receipt> {
+        Ok(Receipt {
             boot: boot(self.h)?,
             wired: self.r.wired_interface.clone(),
             wifi: self.r.wifi_interface.clone(),
@@ -165,8 +161,14 @@ impl<'a> Guard<'a> {
                 .filter(|p| p.1)
                 .map(|p| p.0.into())
                 .collect(),
-        };
-        save(self.file, &rec)
+        })
+    }
+    fn save(&self, owned: [bool; 2]) -> Result<()> {
+        if !owned.contains(&true) {
+            optional(fs::remove_file(self.file).map_err(Into::into))?;
+            return Ok(());
+        }
+        save(self.file, &self.receipt(owned)?)
     }
     fn read(&self) -> Result<[bool; 2]> {
         let Some(bytes) = optional(load(self.file, 1024, Some((0o600, uid()))))? else {
@@ -290,8 +292,10 @@ impl<'a> Guard<'a> {
         Ok(())
     }
     pub fn unblock(&mut self, gw: Ipv4Addr) -> Result<()> {
+        self.withdraw(gw, self.h.blocks()?)
+    }
+    fn withdraw(&mut self, gw: Ipv4Addr, before: Blocks) -> Result<()> {
         let want = self.r.wireless(gw);
-        let before = self.h.blocks()?;
         let any = before.iter().any(Option::is_some);
         let mut withdrawing = any && before.iter().any(Option::is_none);
         let result = (|| -> Result<()> {
@@ -315,9 +319,16 @@ impl<'a> Guard<'a> {
                 for (i, entry) in before.iter().enumerate() {
                     let Some(b) = entry else { continue };
                     withdrawing = true;
+                    ensure!(
+                        self.h.up(&want.interface, None)?,
+                        "Wi-Fi disconnected during recovery"
+                    );
                     self.default_is(&want)?;
-                    if self.h.blocks()?[i] != *entry {
-                        owned[i] = false;
+                    let current = self.h.blocks()?;
+                    if current[..i].iter().any(Option::is_some) || current[i..] != before[i..] {
+                        for j in 0..2 {
+                            owned[j] &= j >= i && current[j] == before[j];
+                        }
                         self.save(owned)?;
                         bail!("reject changed before removal");
                     }
@@ -345,6 +356,12 @@ impl<'a> Guard<'a> {
             for i in 0..2 {
                 ensure!(self.sample(i)? == want, "incorrect route after recovery");
             }
+            if any {
+                ensure!(
+                    self.h.up(&want.interface, None)?,
+                    "Wi-Fi disconnected during recovery"
+                );
+            }
             Ok(())
         })();
         if let Err(e) = result {
@@ -356,31 +373,27 @@ impl<'a> Guard<'a> {
         }
         Ok(())
     }
+    fn lease(&self) -> Result<String> {
+        self.h
+            .run(&["/usr/sbin/ipconfig", "getpacket", &self.r.wifi_interface])
+    }
+    fn dhcp_routers(packet: &str) -> impl Iterator<Item = Ipv4Addr> {
+        packet
+            .lines()
+            .filter(|s| s.trim_start().starts_with("router (ip_mult):"))
+            .filter_map(|s| s.split_once('{')?.1.split('}').next())
+            .flat_map(|s| s.split([',', ' ', '\t']))
+            .filter_map(|s| s.parse().ok())
+    }
     fn gateway(&self, current: Option<&Route>) -> Result<Option<Ipv4Addr>> {
         let iface = &self.r.wifi_interface;
-        let mut candidates = vec![];
-        if let Ok(packet) = self.h.run(&["/usr/sbin/ipconfig", "getpacket", iface]) {
-            for line in packet.lines().filter(|s| s.contains("router (ip_mult)")) {
-                if let Some((_, values)) = line.split_once('{') {
-                    candidates.extend(
-                        values
-                            .split('}')
-                            .next()
-                            .unwrap_or("")
-                            .split([',', ' ', '\t'])
-                            .filter_map(|s| s.parse::<Ipv4Addr>().ok()),
-                    );
-                }
-            }
-        }
-        if let Some(r) = current
-            && !r.reject
-            && r.interface == *iface
-            && let Ok(ip) = r.gateway.parse::<Ipv4Addr>()
-        {
-            candidates.push(ip);
-        }
-        candidates.push(self.r.wifi_gateway);
+        let packet = self.lease().unwrap_or_default();
+        let default = current
+            .filter(|r| !r.reject && r.interface == *iface)
+            .and_then(|r| r.gateway.parse::<Ipv4Addr>().ok());
+        let candidates = Self::dhcp_routers(&packet)
+            .chain(default)
+            .chain([self.r.wifi_gateway]);
         let mut error = None;
         for ip in candidates {
             let result = (|| -> Result<bool> {
@@ -403,6 +416,58 @@ impl<'a> Guard<'a> {
             return Err(e);
         }
         Ok(None)
+    }
+    fn verify_rebound(&self, gw: Ipv4Addr) -> Result<Blocks> {
+        let iface = &self.r.wifi_interface;
+        ensure!(
+            self.h.up(iface, None)? && Self::dhcp_routers(&self.lease()?).any(|ip| ip == gw),
+            "Wi-Fi lease changed"
+        );
+        let (direct, via) = parse(&self.h.run(&[ROUTE, "-n", "get", &gw.to_string()])?)?;
+        ensure!(
+            !via && !direct.reject && direct.interface == *iface,
+            "Wi-Fi router is not directly reachable"
+        );
+        let expected = Block {
+            gateway: gw,
+            interface: iface.clone(),
+        };
+        for i in 0..2 {
+            ensure!(
+                self.sample(i)? == Route::from(&expected),
+                "unexpected fallback sample"
+            );
+        }
+        self.default_is(&self.r.wireless(gw))?;
+        let table = self.h.blocks()?;
+        ensure!(
+            table.iter().all(|b| b.as_ref() == Some(&expected)),
+            "expected both Wi-Fi reject routes"
+        );
+        Ok(table)
+    }
+    pub(super) fn verify_0513(&self) -> Result<Ipv4Addr> {
+        ensure!(
+            self.h.run(&[BIN, "version"])?.trim() == "network-domain-engine 0.5.13",
+            "requires installed 0.5.13"
+        );
+        let current = lookup(self.h, "default")?.context("no default route")?;
+        let gw = current.gateway.parse()?;
+        self.verify_rebound(gw)?;
+        let old = self.h.exec(&[BIN, "inspect-blocks"], 8)?;
+        ensure!(
+            old.code == 1 && old.err.trim() == "invalid mask" && old.out.is_empty(),
+            "legacy mask failure not reproduced"
+        );
+        Ok(gw)
+    }
+    pub(super) fn recover_0513(&mut self) -> Result<()> {
+        let gw = self.verify_0513()?;
+        let record = serde_json::to_vec(&self.receipt([true; 2])?)?;
+        let before = self.verify_rebound(gw)?;
+        atomic(self.file, &record, 0o600, true)
+            .context("cannot create recovery receipt; existing files must be preserved")?;
+        self.withdraw(gw, before)
     }
     pub fn restore(&self, current: Option<&Route>, want: &Route) -> Result<()> {
         let read = || lookup(self.h, "default");
@@ -486,6 +551,26 @@ impl<'a> Guard<'a> {
             }
             Ok(false)
         }
+    }
+    fn ready(&mut self) -> Result<()> {
+        self.foreign()?;
+        ensure!(self.r.wired_ready(self.h)?, "wired network not ready");
+        Ok(())
+    }
+    pub(super) fn wait_ready(&mut self, report: impl FnOnce(&anyhow::Error)) -> Result<()> {
+        running()?;
+        let Err(first) = self.ready() else {
+            return Ok(());
+        };
+        report(&first);
+        for _ in 0..20 {
+            running()?;
+            if self.ready().is_ok() {
+                return Ok(());
+            }
+            self.h.wait(Duration::from_secs(3))?;
+        }
+        self.ready().context("network unavailable after 60 seconds")
     }
 }
 
@@ -761,6 +846,33 @@ pub(super) fn marker(paths: [&str; 2]) -> Result<bool> {
     }
     Ok(pending)
 }
+pub(super) fn recover_0513(h: &Mac, c: &Service) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(75);
+    let _guard = loop {
+        if let Some(lock) = record_lock(GUARD_LOCK)? {
+            break lock;
+        }
+        ensure!(Instant::now() < deadline, "network guard busy");
+        h.wait(Duration::from_secs(1))?;
+    };
+    ensure!(c.version == 2, "native service required");
+    c.installed()?;
+    let guard = c
+        .jobs()
+        .into_iter()
+        .find(|j| j.label() == GUARD)
+        .context("missing guard definition")?;
+    ensure!(
+        service::parent().inspect(h)? && guard.inspect(h)?,
+        "installed service and guard required"
+    );
+    Guard::new(h, &c.routes, Path::new(RECEIPT)).recover_0513()?;
+    log(
+        GUARD_LOG,
+        "administrator recovered 0.5.13 Wi-Fi reject routes",
+    );
+    Ok(())
+}
 pub(super) fn guard(h: &dyn Host, c: &Service) -> Result<()> {
     let Some(_guard) = record_lock(GUARD_LOCK)? else {
         return Ok(());
@@ -768,17 +880,7 @@ pub(super) fn guard(h: &dyn Host, c: &Service) -> Result<()> {
     let r = &c.routes;
     let mut g = Guard::new(h, r, Path::new(RECEIPT));
     ensure_dns(h, c)?;
-    if let Err(e) = g.foreign() {
-        log(GUARD_LOG, format!("foreign route repair failed: {e}"));
-    }
-    for attempt in 0..=20 {
-        running()?;
-        if g.foreign().is_ok() && r.wired_ready(h).unwrap_or(false) {
-            break;
-        }
-        ensure!(attempt < 20, "network unavailable after 60 seconds");
-        h.wait(Duration::from_secs(3))?;
-    }
+    g.wait_ready(|e| log(GUARD_LOG, format!("network readiness check failed: {e:#}")))?;
     dns_ready(h, c)?;
     let mut bad = !fixed(h, r)
         || !lookup(h, &addresses::GUARD.to_string()).is_ok_and(|x| x == Some(r.wired()));

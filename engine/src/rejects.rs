@@ -311,6 +311,7 @@ fn parse(mut table: &[u8], name: impl Fn(u16) -> Result<String>) -> Result<Block
         ensure!(
             fields & sys::RTA_NETMASK != 0
                 && (mask.is_empty()
+                    || mask == [5, 255, 255, 255, 128]
                     || (mask.len() >= 2
                         && matches!(mask[1] as i32, sys::AF_UNSPEC | sys::AF_INET))),
             "invalid mask"
@@ -490,6 +491,39 @@ mod tests {
         }
         raw[8] |= sys::RTF_REJECT as u8;
         assert!(!ok(&raw));
+    }
+    #[test]
+    fn darwin_compact_masks_with_trailing_interface_address() -> Result<()> {
+        for index in [1, 7] {
+            let mut table = Vec::new();
+            for upper in [false, true] {
+                let flags = STATIC | sys::RTF_PRCLONING | if upper { 0 } else { sys::RTF_GLOBAL };
+                let mut row = fixture(upper, index, flags, 402);
+                row[12] |= sys::RTA_IFA as u8;
+                let offset = row.len() - 8;
+                row[offset..].copy_from_slice(&[5, 255, 255, 255, 128, 0, 0, 0]);
+                row.extend_from_slice(&[16, 2, 0, 0, 198, 51, 100, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+                let len = row.len() as u16;
+                row[..2].copy_from_slice(&len.to_ne_bytes());
+                table.extend_from_slice(&row);
+                row[offset + 2] = 0;
+                assert!(parse(&row, name).is_err());
+            }
+            let expected = Block {
+                gateway: if index == 1 {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    Ipv4Addr::new(198, 51, 100, 1)
+                },
+                interface: name(index)?,
+            };
+            assert_eq!(
+                parse(&table, name)?,
+                [Some(expected.clone()), Some(expected)]
+            );
+            assert!(parse(&table[..table.len() - 1], name).is_err());
+        }
+        Ok(())
     }
     #[test]
     fn reconnected_route_and_usage_402_are_not_a_kernel_error() -> Result<()> {

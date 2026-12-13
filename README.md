@@ -2,9 +2,11 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-13，Rust 0.5.13。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
+**2026-12-13，Rust 0.5.14。** 在 macOS 上用 Cargo 构建一个 `network-domain-engine`。它包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。程序保留原有命令、配置路径和 launchd 任务名。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.14 修复 Wi-Fi 重连后拒绝路由仍然生效的问题。** macOS 有时用 `05 ff ff ff 80` 表示 `/1` 掩码，0.5.13 读到它就报 `invalid mask`，可能来不及记录刚加的阻断。新版能读出这种格式。撤除阻断前会复查无线接口、默认路由和两条前缀；中途掉线时会尝试补回保护。网络就绪时，守护程序省去一次重复检查。国内和境外分流规则不变。
 
 **0.5.13 减少了节点选择和转发时的临时内存。** 当 DNS 返回两个 IPv4 地址时，程序直接在主机记录中保存和查找这两个地址的测速记录，省去临时哈希表。重复地址共用一份记录，过期或移除的记录不再影响节点选择。每个转发方向先用 2 KiB 的栈缓冲，连续两次读满后才使用 32 KiB 缓冲。原先转发小包也要预留 32 KiB 栈空间。
 
@@ -468,6 +470,8 @@ sudo env MASTER_WIRED_PF_LIVE=1 MASTER_WIRED_PF_UID="$(id -u)" \
 ## 授权上线
 
 管理员凭据只能输入系统授权窗口或本机终端。用户明确同意时可用 AppleScript 唤起系统授权窗口。预检、安装和回退由同一程序完成。
+
+如果已安装的 0.5.13 执行 `inspect-blocks` 报 `invalid mask`，而 Wi-Fi 重新取得地址后两条 `/1` 仍拒绝转发，先核对当次守护日志和路由来源。只有确认要恢复这两条旧阻断且缺失归属记录时，才在用户授权后用候选程序执行 `sudo "$STAGE/network-domain-engine" maintenance recover-0.5.13-blocks`。命令会与守护互斥，核对已安装的服务和旧版错误，两次检查 DHCP 网关、直连路由、默认路由、两个代表地址及精确前缀，再新建本次恢复的归属记录并按正常流程撤除。已有记录不会被覆盖。条件不符或命令失败时先检查现场，不能继续升级。日常守护不会自动认领缺少归属记录的 Wi-Fi 拒绝路由。
 
 已运行统一服务的机器沿用已安装的私有配置。先单独预检，待用户确认允许短暂中断后再执行第二条命令。
 
