@@ -55,7 +55,7 @@ impl Worker {
         dir: &Path,
         listener: &TcpListener,
         limit: u64,
-        fd_limit: Option<libc::rlim_t>,
+        fd_limit: Option<(libc::rlim_t, usize)>,
     ) -> Result<Self> {
         let file = fs::File::open(dir.join("input.json"))?;
         let log = dir.join("service.log");
@@ -84,7 +84,12 @@ impl Worker {
                 if libc::dup2(config.as_raw_fd(), 3) < 0 || libc::dup2(socket.as_raw_fd(), 4) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if let Some(n) = fd_limit {
+                if let Some((n, inherited)) = fd_limit {
+                    for _ in 0..inherited {
+                        if libc::dup(libc::STDERR_FILENO) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
                     let bounds = libc::rlimit {
                         rlim_cur: n,
                         rlim_max: n,
@@ -118,24 +123,61 @@ impl Worker {
 }
 
 #[tokio::test]
+async fn a_low_hard_limit_caps_clients_before_outbound_files_run_out() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let listener = setup(root.path(), "127.0.0.1:1".parse()?)?;
+    let addr = listener.local_addr()?;
+    let worker = Worker::spawn(root.path(), &listener, 1 << 20, Some((32, 0))).await?;
+    drop(listener);
+    let log = root.path().join("service.log");
+    let events = fs::read_to_string(&log)?;
+    let start: Value = serde_json::from_str(events.lines().next().context("no startup")?)?;
+    assert_eq!(start["file_limit"], 32);
+    assert_eq!(start["client_limit"], 8);
+    assert_eq!(start["idle_limit"], 0);
+    timeout(WAIT, async {
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(greet(addr).await?);
+        }
+        let mut excess = TcpStream::connect(addr).await?;
+        ensure!(excess.read(&mut [0]).await? == 0, "excess client accepted");
+        let mut released = held.pop().unwrap();
+        released.write_all(&[5, 2, 0, 1]).await?;
+        assert_eq!(released.read_u16().await?, 0x0507);
+        assert_eq!(released.read_to_end(&mut Vec::new()).await?, 8);
+        drop(greet(addr).await?);
+        ensure!(
+            !fs::read_to_string(&log)?.contains("accept_retry"),
+            "exhausted file descriptors"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    worker.stop().await
+}
+
+async fn greet(addr: SocketAddr) -> Result<TcpStream> {
+    let mut client = TcpStream::connect(addr).await?;
+    client.write_all(&[5, 1, 0]).await?;
+    ensure!(
+        client.read_u16().await? == 0x0500,
+        "unexpected SOCKS5 method"
+    );
+    Ok(client)
+}
+
+#[tokio::test]
 async fn descriptor_pressure_preserves_existing_clients_and_resumes_accept() -> Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path();
     let listener = setup(dir, "127.0.0.1:1".parse()?)?;
     let addr = listener.local_addr()?;
     let log = dir.join("service.log");
-    let worker = Worker::spawn(dir, &listener, 1 << 20, Some(32)).await?;
+    let worker = Worker::spawn(dir, &listener, 1 << 20, Some((32, 18))).await?;
     drop(listener);
-    let greet = async || -> Result<TcpStream> {
-        let mut client = TcpStream::connect(addr).await?;
-        client.write_all(&[5, 1, 0]).await?;
-        let mut method = [0; 2];
-        client.read_exact(&mut method).await?;
-        ensure!(method == [5, 0], "unexpected SOCKS5 method");
-        Ok(client)
-    };
     timeout(WAIT, async {
-        let mut first = greet().await?;
+        let mut first = greet(addr).await?;
         let mut held = Vec::new();
         for _ in 0..32 {
             match TcpStream::connect(addr).await {
@@ -162,7 +204,7 @@ async fn descriptor_pressure_preserves_existing_clients_and_resumes_accept() -> 
         let mut response = [0; 10];
         first.read_exact(&mut response).await?;
         ensure!(response[0..2] == [5, 7], "old session did not survive");
-        drop(greet().await?);
+        drop(greet(addr).await?);
         Ok::<_, anyhow::Error>(())
     })
     .await??;

@@ -64,46 +64,51 @@ impl Entry {
 }
 
 #[derive(Default)]
-pub struct Pool(VecDeque<Entry>);
+pub struct Pool {
+    entries: VecDeque<Entry>,
+    pub(super) limit: usize,
+}
 impl Pool {
+    pub(super) const MAX_IDLE: usize = 128;
+
     fn take(&mut self, p: &Plan, engine: &Engine) -> Option<Entry> {
         let now = Instant::now();
-        self.0.retain(|e| {
+        self.entries.retain(|e| {
             now < e.until
                 && !e.tx.is_closed()
                 && (!e.matches(p.line, &p.host, p.port) || p.ips.contains(&e.ip))
         });
         let at = self
-            .0
+            .entries
             .iter()
             .rposition(|e| e.matches(p.line, &p.host, p.port) && e.tx.is_ready())?;
-        let entry = self.0.remove(at)?;
+        let entry = self.entries.remove(at)?;
         if engine.current_link(p.line, &entry.link) {
             return Some(entry);
         }
-        self.0.retain(|e| !Rc::ptr_eq(&e.link, &entry.link));
+        self.entries.retain(|e| !Rc::ptr_eq(&e.link, &entry.link));
         None
     }
     fn save(&mut self, mut entry: Entry, ttl: Duration) {
-        if ttl.is_zero() || entry.tx.is_closed() {
+        if self.limit == 0 || ttl.is_zero() || entry.tx.is_closed() {
             return;
         }
         let now = Instant::now();
-        self.0.retain(|e| now < e.until && !e.tx.is_closed());
+        self.entries.retain(|e| now < e.until && !e.tx.is_closed());
         if let Some((i, _)) = self
-            .0
+            .entries
             .iter()
             .enumerate()
             .rev()
             .filter(|(_, e)| e.matches(entry.line, &entry.host, entry.port))
             .nth(7)
         {
-            self.0.remove(i);
-        } else if self.0.len() >= 128 {
-            self.0.pop_front();
+            self.entries.remove(i);
+        } else if self.entries.len() >= self.limit {
+            self.entries.pop_front();
         }
         entry.until = now + ttl;
-        self.0.push_back(entry);
+        self.entries.push_back(entry);
     }
 }
 
@@ -463,8 +468,8 @@ mod tests {
                     peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
                     assert!(headers(&mut client).await?.starts_with("HTTP/1.1 204"));
                     let mut pool = engine.pool.borrow_mut();
-                    assert_eq!(pool.0.len(), 1);
-                    let entry = &mut pool.0[0];
+                    assert_eq!(pool.entries.len(), 1);
+                    let entry = &mut pool.entries[0];
                     let left = entry.until.saturating_duration_since(Instant::now());
                     if i == 1 {
                         assert!(left > Duration::from_secs(80));

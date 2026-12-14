@@ -23,6 +23,42 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+const SERVICE_FDS: usize = 64;
+
+fn file_limits() -> std::io::Result<libc::rlimit> {
+    let mut bounds = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut bounds) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(bounds)
+}
+
+fn proxy_file_limit(clients: usize) -> std::io::Result<usize> {
+    let mut bounds = file_limits()?;
+    let needed = (2 * clients + Pool::MAX_IDLE + SERVICE_FDS) as libc::rlim_t;
+    let target = needed.min(bounds.rlim_max);
+    if target > bounds.rlim_cur {
+        bounds.rlim_cur = target;
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &bounds) } != 0 {
+            eprintln!(
+                "cannot raise proxy file limit to {target}: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        bounds = file_limits()?;
+    }
+    Ok(bounds.rlim_cur as usize)
+}
+
+fn connection_limits(clients: usize, files: usize) -> (usize, usize) {
+    let available = files - SERVICE_FDS.min(files / 2);
+    let active = clients.min(available / 2);
+    (active, Pool::MAX_IDLE.min(available - 2 * active))
+}
+
 pub(crate) struct ClientSlot {
     _owner: Rc<()>,
 }
@@ -316,6 +352,10 @@ impl Engine {
         listener: tokio::net::TcpListener,
         limit: usize,
     ) -> Result<()> {
+        let file_limit = proxy_file_limit(limit)?;
+        let (limit, idle_limit) = connection_limits(limit, file_limit);
+        ensure!(limit > 0, "no file descriptors available for proxy clients");
+        self.pool.borrow_mut().limit = idle_limit;
         let capacity = Rc::new(());
         let pending = Rc::new(());
         let inherit_nodelay = socket2::SockRef::from(&listener)
@@ -325,6 +365,9 @@ impl Engine {
         self.log.emit(Event::Started {
             version: crate::VERSION,
             listener: listener.local_addr()?,
+            file_limit,
+            client_limit: limit,
+            idle_limit,
         });
         let mut failures = 0;
         let mut remaining = ClientSlot::burst(&pending);
@@ -443,6 +486,19 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserve_files_for_both_ends_before_allowing_idle_http_connections() {
+        assert_eq!(connection_limits(512, 1216), (512, 128));
+        assert_eq!(connection_limits(512, 1096), (512, 8));
+        assert_eq!(connection_limits(512, 256), (96, 0));
+        assert_eq!(connection_limits(512, 32), (8, 0));
+        assert_eq!(connection_limits(8, usize::MAX), (8, 128));
+        for files in 0..=1400 {
+            let (clients, idle) = connection_limits(512, files);
+            assert!(2 * clients + idle + SERVICE_FDS.min(files / 2) <= files);
+        }
+    }
 
     #[tokio::test]
     async fn idle_listener_waits_for_io_and_resizes_the_next_burst_on_wake() -> Result<()> {

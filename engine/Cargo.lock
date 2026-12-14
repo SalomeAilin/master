@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "network-domain-engine"
-version = "0.5.26"
+version = "0.5.27"
 dependencies = [
  "anyhow",
  "bytes",

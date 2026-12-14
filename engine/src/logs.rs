@@ -21,6 +21,9 @@ pub enum Event<'a> {
     Started {
         version: &'static str,
         listener: SocketAddr,
+        file_limit: usize,
+        client_limit: usize,
+        idle_limit: usize,
     },
     AcceptRetry {
         errno: i32,

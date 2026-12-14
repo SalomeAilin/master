@@ -122,10 +122,16 @@ impl Drop for Worker {
 }
 
 fn start(dir: &Path, listener: &TcpListener, echo: SocketAddr) -> Result<Worker> {
-    start_with(dir, listener, echo, "SPLIT_BENCH_PROGRAM")
+    start_with(dir, listener, echo, "SPLIT_BENCH_PROGRAM", None)
 }
 
-fn start_with(dir: &Path, listener: &TcpListener, echo: SocketAddr, var: &str) -> Result<Worker> {
+fn start_with(
+    dir: &Path,
+    listener: &TcpListener,
+    echo: SocketAddr,
+    var: &str,
+    soft: Option<libc::rlim_t>,
+) -> Result<Worker> {
     use std::os::unix::net::UnixStream;
     let (mut ready, notify) = UnixStream::pair()?;
     ready.set_read_timeout(Some(Duration::from_secs(6)))?;
@@ -149,6 +155,19 @@ fn start_with(dir: &Path, listener: &TcpListener, echo: SocketAddr, var: &str) -
         cmd.pre_exec(move || {
             if libc::dup2(socket.as_raw_fd(), 3) < 0 || libc::dup2(ack.as_raw_fd(), 4) < 0 {
                 return Err(std::io::Error::last_os_error());
+            }
+            if let Some(n) = soft {
+                let mut limits = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                limits.rlim_cur = n;
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limits) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -399,7 +418,7 @@ fn connections() -> Result<()> {
     let rss = worker.rss()?;
     worker.stop()?;
     let cpu = child_cpu_us()?;
-    let bytes = verified_log_size(dir.path())?;
+    let bytes = verified_log_size(dir.path(), 2048)?;
     println!(
         "batch_ns={} connections=512 batches=4 workers={clients} p95_us={} cpu_us={cpu} rss_bytes={rss} log_bytes={bytes}",
         batch.as_nanos(),
@@ -419,16 +438,16 @@ fn child_cpu_us() -> Result<i64> {
     Ok(micros(stats.ru_utime) + micros(stats.ru_stime))
 }
 
-fn verified_log_size(dir: &Path) -> Result<usize> {
+fn verified_log_size(dir: &Path, count: usize) -> Result<usize> {
     let log = fs::read_to_string(dir.join("service.log"))?;
-    let mut events = [0u8; 2048];
+    let mut events = vec![0u8; count];
     for line in log.lines() {
         let v: Value = serde_json::from_str(line)?;
         if v["event"] == "started" {
             continue;
         }
         let id = v["id"].as_u64().context("missing log id")?;
-        ensure!((1..=2048).contains(&id), "unexpected connection id");
+        ensure!((1..=count as u64).contains(&id), "unexpected connection id");
         let state = &mut events[id as usize - 1];
         let order = ["incoming", "route", "connected"];
         ensure!(
@@ -442,6 +461,57 @@ fn verified_log_size(dir: &Path) -> Result<usize> {
     Ok(log.len())
 }
 
+fn check_tunnel_capacity(soft: libc::rlim_t, count: usize) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let names = prepare(dir.path(), addr)?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    let mut worker = start_with(
+        dir.path(),
+        &listener,
+        server.local_addr()?,
+        "SPLIT_BENCH_PROGRAM",
+        Some(soft),
+    )?;
+    drop(listener);
+    with_echo(server, || {
+        for round in 0..4 {
+            let mut held = Vec::with_capacity(count);
+            for (i, name) in names.iter().take(count).enumerate() {
+                held.push(
+                    open(addr, name, i % 2 == 1)
+                        .with_context(|| format!("round {round}, tunnel {}", i + 1))?,
+                );
+            }
+            for mut stream in held {
+                stream.write_all(&PAYLOAD)?;
+                let mut reply = [0; 1024];
+                stream.read_exact(&mut reply)?;
+                ensure!(
+                    reply == PAYLOAD && stream.read(&mut reply[..1])? == 0,
+                    "held tunnel mismatch"
+                );
+            }
+        }
+        Ok(())
+    })?;
+    worker.stop()?;
+    verified_log_size(dir.path(), count * 4)?;
+    Ok(())
+}
+
+#[test]
+fn low_inherited_soft_limit_allows_both_ends_of_each_tunnel() -> Result<()> {
+    check_tunnel_capacity(64, 48)
+}
+
+#[test]
+#[ignore = "requires a hard limit sufficient for 512 simultaneous tunnels"]
+fn full_capacity_with_launchd_soft_limit() -> Result<()> {
+    check_tunnel_capacity(256, 512)
+}
+
 #[test]
 #[ignore = "interleaved comparison of two isolated loopback proxy workers"]
 fn paired_connections() -> Result<()> {
@@ -453,7 +523,7 @@ fn paired_connections() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let names = prepare(dir.path(), addr)?;
-        let worker = start_with(dir.path(), &listener, server.local_addr()?, var)?;
+        let worker = start_with(dir.path(), &listener, server.local_addr()?, var, None)?;
         sides.push((dir, addr, names, worker));
     }
     ensure!(sides[0].2 == sides[1].2, "different connection targets");
@@ -504,7 +574,7 @@ fn paired_connections() -> Result<()> {
             "side={side} workers={clients} p95_us={} cpu_us={} rss_bytes={rss} footprint={footprint} log_bytes={}",
             p95(times)?.as_micros(),
             next - cpu,
-            verified_log_size(dir.path())?
+            verified_log_size(dir.path(), 2048)?
         );
         cpu = next;
     }
