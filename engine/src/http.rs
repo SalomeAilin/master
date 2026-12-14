@@ -21,7 +21,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     collections::VecDeque,
     convert::Infallible,
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -49,8 +49,8 @@ struct Entry {
     host: String,
     port: u16,
     line: Line,
-    source: SocketAddr,
-    dest: SocketAddr,
+    source: SocketAddrV4,
+    dest: SocketAddrV4,
     ip: Ipv4Addr,
     link: Rc<Interface>,
     peer_limit: Duration,
@@ -242,8 +242,8 @@ async fn request(
     let mut conn = if let Some(entry) = cached {
         engine.log.emit(Event::Connected {
             id,
-            source: entry.source,
-            destination: entry.dest,
+            source: entry.source.into(),
+            destination: entry.dest.into(),
             outbound: p.line,
             reused: true,
             timing: None,

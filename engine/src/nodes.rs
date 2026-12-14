@@ -47,16 +47,24 @@ impl Sample {
             if self.tcp_us == 0 {
                 self.tcp_us = us;
             } else {
-                let cap = if self.slow_tcp {
-                    self.tcp_us.max(1000)
+                let prev = self.tcp_us;
+                let limit = self.limit();
+                let repeated = self.slow_tcp && us > prev;
+                if self.slow_tcp && us + limit < prev {
+                    self.tcp_us = us + (prev - us).min((us / 4).max(1000)) / 4;
+                    self.jitter_us /= 2;
                 } else {
-                    self.limit()
-                };
-                let step = us.min(self.tcp_us + cap);
-                let error = self.tcp_us.abs_diff(step).min(self.limit());
-                self.slow_tcp = us > self.tcp_us + self.limit();
-                self.jitter_us = (6 * self.jitter_us + error) / 8;
-                self.tcp_us = (3 * self.tcp_us + step) / 4;
+                    let cap = if repeated { prev.max(1000) } else { limit };
+                    let step = us.min(prev + cap);
+                    let error = prev.abs_diff(step).min(limit);
+                    self.jitter_us = (6 * self.jitter_us + error) / 8;
+                    self.tcp_us = if repeated {
+                        (prev + step) / 2
+                    } else {
+                        (3 * prev + step) / 4
+                    };
+                }
+                self.slow_tcp = repeated || us > prev + limit;
             }
             self.failures = 0;
         } else {
@@ -91,26 +99,38 @@ impl Feedback {
         {
             return;
         }
-        let excess = (elapsed.as_micros() as u32).saturating_sub(sample.tcp_us);
-        let cap = if sample.slow_reply {
+        let Some(connected) = sample.measured else {
+            return;
+        };
+        let dial = connected
+            .saturating_duration_since(self.start)
+            .min(BUDGET)
+            .as_micros() as u32;
+        let excess = (elapsed.as_micros() as u32).saturating_sub(dial.max(sample.tcp_us));
+        let limit = sample.limit();
+        let slow = excess > limit;
+        let repeated = slow && sample.slow_reply;
+        let cap = if repeated {
             sample.tcp_us.max(1000)
         } else {
-            sample.limit()
+            limit
         };
         let step = excess.min(sample.reply_us + cap);
-        sample.reply_us = if step < sample.reply_us {
+        sample.reply_us = if sample.slow_reply && !slow && step < sample.reply_us {
+            step + (sample.reply_us - step).min(limit) / 4
+        } else if repeated || step < sample.reply_us {
             (sample.reply_us + step) / 2
         } else {
             (3 * sample.reply_us + step) / 4
         };
-        sample.slow_reply = excess > sample.limit();
+        sample.slow_reply = slow;
     }
 }
 
 pub struct Connected {
     pub stream: TcpStream,
-    pub source: SocketAddr,
-    pub destination: SocketAddr,
+    pub source: SocketAddrV4,
+    pub destination: SocketAddrV4,
     pub ip: Ipv4Addr,
     pub link: Rc<Interface>,
     pub feedback: Option<Feedback>,
@@ -401,10 +421,15 @@ pub async fn connect(
         }
         match result {
             Ok(stream) => {
+                let (SocketAddr::V4(source), SocketAddr::V4(destination)) =
+                    (stream.local_addr()?, stream.peer_addr()?)
+                else {
+                    return Err(anyhow!("unexpected non-IPv4 connection"));
+                };
                 return Ok((
                     Connected {
-                        source: stream.local_addr()?,
-                        destination: stream.peer_addr()?,
+                        source,
+                        destination,
                         stream,
                         link,
                         ip,
@@ -490,6 +515,96 @@ mod tests {
         assert_eq!(sorted[0].ip, PAIR[1]);
         a.borrow_mut().observe(until, until, false);
         assert_eq!(select(&mut n, until).1[0].ip, PAIR[1]);
+    }
+
+    #[test]
+    fn two_slow_replies_shift_traffic_and_a_clean_retest_restores_the_leader() {
+        let mut nodes = Nodes::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let select = |n: &mut Nodes, at| n.select("quality.test", 443, &PAIR, t + ms(at));
+        let (_, candidates) = select(&mut nodes, 0);
+        let a = &candidates[0].sample;
+        let b = &candidates[1].sample;
+        let record = |at, reply| {
+            let start = t + ms(at);
+            a.borrow_mut().observe(start, start + ms(240), true);
+            Feedback {
+                ticket: a.clone(),
+                start,
+            }
+            .first_reply(ms(reply));
+        };
+        record(0, 240);
+        b.borrow_mut().observe(t, t + ms(285), true);
+        assert_eq!(select(&mut nodes, 1000).1[0].ip, PAIR[0]);
+        record(1000, 950);
+        assert_eq!(select(&mut nodes, 3000).1[0].ip, PAIR[0]);
+        record(3000, 950);
+        for _ in 4..8 {
+            assert_eq!(select(&mut nodes, 5000).1[0].ip, PAIR[1]);
+        }
+        let (why, attempt) = select(&mut nodes, 34000);
+        assert_eq!(why, "explore");
+        assert_eq!(attempt[0].ip, PAIR[0]);
+        record(34000, 240);
+        assert_eq!(select(&mut nodes, 35000).1[0].ip, PAIR[0]);
+    }
+
+    #[test]
+    fn sustained_tcp_delay_stays_deprioritized_until_a_faster_retest() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut n = Nodes::default();
+        let choose = |n: &mut Nodes, at| n.select("busy.test", 443, &PAIR, t + ms(at));
+        let (_, first) = choose(&mut n, 0);
+        let a = &first[0].sample;
+        first[1].sample.borrow_mut().observe(t, t + ms(285), true);
+        let record = |at, delay| {
+            let start = t + ms(at);
+            a.borrow_mut().observe(start, start + ms(delay), true);
+            Feedback {
+                ticket: a.clone(),
+                start,
+            }
+            .first_reply(ms(delay));
+        };
+        record(0, 240);
+        assert_eq!(choose(&mut n, 1000).1[0].ip, PAIR[0]);
+        record(1000, 440);
+        assert_eq!(choose(&mut n, 2000).1[0].ip, PAIR[0]);
+        record(2000, 440);
+        for i in 4..=88 {
+            let at = i * 2000;
+            let (why, order) = choose(&mut n, at);
+            if i % 16 == 8 && i >= 24 {
+                assert_eq!(why, "explore");
+                assert_eq!(order[0].ip, PAIR[0]);
+                record(at, if i < 88 { 440 } else { 240 });
+            } else {
+                assert_eq!(order[0].ip, PAIR[1]);
+            }
+        }
+        assert!(!a.borrow().slow_tcp);
+        assert_eq!(a.borrow().reply_us, 0);
+    }
+
+    #[test]
+    fn one_tcp_spike_is_not_charged_again_as_a_slow_reply() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let ticket = Ticket::default();
+        ticket.borrow_mut().observe(t, t + ms(240), true);
+        let start = t + ms(1000);
+        ticket.borrow_mut().observe(start, start + ms(920), true);
+        let tcp_score = ticket.borrow().score_us();
+        Feedback {
+            ticket: ticket.clone(),
+            start,
+        }
+        .first_reply(ms(920));
+        assert_eq!(ticket.borrow().score_us(), tcp_score);
+        assert!(!ticket.borrow().slow_reply);
     }
 
     #[test]

@@ -219,8 +219,7 @@ impl Engine {
         };
         #[cfg(not(test))]
         let iface = &out.iface;
-        out.nodes.borrow().current_link(link)
-            && net::Interface::read(iface).is_ok_and(|now| now == **link)
+        out.nodes.borrow().current_link(link) && link.is_current(iface)
     }
 
     pub async fn connect(&self, id: u64, p: Plan<'_>) -> Result<Connected> {
@@ -237,8 +236,8 @@ impl Engine {
         .await?;
         self.log.emit(Event::Connected {
             id,
-            source: socket.source,
-            destination: socket.destination,
+            source: socket.source.into(),
+            destination: socket.destination.into(),
             outbound: p.line,
             reused: false,
             timing: Some(metrics),
@@ -304,10 +303,7 @@ impl Engine {
                 return Ok(None);
             }
         };
-        let SocketAddr::V4(bound) = socket.source else {
-            reply(client, 1).await?;
-            return Ok(None);
-        };
+        let bound = socket.source;
         let mut response = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
         response[4..8].copy_from_slice(&bound.ip().octets());
         response[8..].copy_from_slice(&bound.port().to_be_bytes());

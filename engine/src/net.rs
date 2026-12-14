@@ -161,7 +161,7 @@ impl Interface {
         Self::refresh(iface, None)
     }
 
-    fn refresh(iface: &str, previous: Option<&Interface>) -> Result<Self> {
+    pub(crate) fn refresh(iface: &str, previous: Option<&Interface>) -> Result<Self> {
         if let Some(old) = previous
             && let Ok(snapshot) = Self::snapshot(iface, old.index, libc::AF_INET)
         {
@@ -169,6 +169,10 @@ impl Interface {
         }
         let name = CString::new(iface)?;
         Self::snapshot(iface, index(&name)?, libc::AF_INET)
+    }
+
+    pub(crate) fn is_current(&self, iface: &str) -> bool {
+        Self::snapshot(iface, self.index, libc::AF_INET).is_ok_and(|live| live == *self)
     }
 
     pub(crate) fn has_address(&self, ip: std::net::Ipv4Addr) -> bool {
@@ -325,6 +329,22 @@ mod tests {
             SockRef::from(&client).device_index_v4()?,
             Some(current.index)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reuse_rechecks_the_interface_name_flags_and_addresses() -> Result<()> {
+        let mut saved = Interface::read("lo0")?;
+        assert!(saved.is_current("lo0"));
+        assert!(!saved.is_current("missing-test"));
+        assert!(Interface::refresh("missing-test", Some(&saved)).is_err());
+        saved.flags ^= libc::IFF_UP as u32;
+        assert!(!saved.is_current("lo0"));
+        saved.flags ^= libc::IFF_UP as u32;
+        saved.addresses.clear();
+        assert!(!saved.is_current("lo0"));
+        let live = Interface::refresh("lo0", Some(&saved))?;
+        assert!(live.is_current("lo0") && !live.addresses.is_empty());
         Ok(())
     }
 

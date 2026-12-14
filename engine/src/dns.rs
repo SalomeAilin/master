@@ -193,7 +193,7 @@ impl Sessions {
         } else {
             None
         };
-        let link = Interface::read(iface)?;
+        let link = Interface::refresh(iface, self.idle.borrow().last().map(|s| &*s.link))?;
         if let Some(s) = self.take(&link) {
             return Ok((s, true));
         }
@@ -201,10 +201,7 @@ impl Sessions {
             guard = None;
         }
         let channel = open(&link, guard.is_some()).await?;
-        ensure!(
-            Interface::read(iface)? == link,
-            "DNS interface changed during setup"
-        );
+        ensure!(link.is_current(iface), "DNS interface changed during setup");
         let s = Session {
             link: Rc::new(link),
             channel,
@@ -442,7 +439,7 @@ impl Outbound {
                 }
             };
             ensure!(
-                Interface::read(&self.iface)? == *s.link,
+                s.link.is_current(&self.iface),
                 "DNS interface changed during query"
             );
             let answer = parse_answers(host, &data)?;
@@ -484,7 +481,7 @@ impl Outbound {
             if same
                 && current == Some(until)
                 && Instant::now() < until
-                && Interface::read(&resolver.iface).is_ok_and(|link| link == *s.link)
+                && s.link.is_current(&resolver.iface)
             {
                 let _ = resolver.lookup_miss(&name, Some(s)).await;
             }
