@@ -12,10 +12,15 @@ use hickory_proto::{
     serialize::binary::{BinDecodable, BinDecoder},
 };
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, Response, StatusCode, body::Incoming, client::conn::http1, header};
-use hyper_util::rt::TokioIo;
+use hyper::{
+    Request, Response, StatusCode,
+    body::Incoming,
+    client::conn::{http1, http2},
+    header,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
     net::{Ipv4Addr, SocketAddrV4},
     rc::Rc,
@@ -23,13 +28,182 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    sync::Mutex,
     task::spawn_local,
     time::timeout,
 };
-use tokio_native_tls::{TlsConnector, native_tls};
+use tokio_native_tls::TlsConnector;
 
 type Sender = http1::SendRequest<Full<Bytes>>;
 const DNS_TYPE: &str = "application/dns-message";
+
+const REUSE: Duration = Duration::from_secs(90);
+type H2Sender = http2::SendRequest<Full<Bytes>>;
+
+enum DnsChannel {
+    Single(Sender),
+    Shared(H2Sender),
+}
+
+async fn dns_channel<T>(stream: T, alpn: Option<&[u8]>) -> Result<DnsChannel>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match alpn {
+        Some(b"h2") => {
+            let (tx, conn) = http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(65535)
+                .initial_connection_window_size(256 * 1024)
+                .max_header_list_size(16 * 1024)
+                .max_send_buf_size(16 * 1024)
+                .handshake(TokioIo::new(stream))
+                .await?;
+            spawn_local(async move {
+                let _ = conn.await;
+            });
+            Ok(DnsChannel::Shared(tx))
+        }
+        None | Some(b"http/1.1") => Ok(DnsChannel::Single(channel(stream).await?)),
+        _ => bail!("unexpected DNS protocol"),
+    }
+}
+
+struct Session {
+    link: Rc<Interface>,
+    channel: DnsChannel,
+    used: Instant,
+}
+
+#[derive(Default)]
+struct Sessions {
+    idle: RefCell<Option<Session>>,
+    opening: Mutex<()>,
+    single_until: Cell<Option<Instant>>,
+}
+
+impl Session {
+    fn shared(&self) -> Option<Self> {
+        let DnsChannel::Shared(tx) = &self.channel else {
+            return None;
+        };
+        Some(Self {
+            link: self.link.clone(),
+            channel: DnsChannel::Shared(tx.clone()),
+            used: self.used,
+        })
+    }
+
+    fn closed(&self) -> bool {
+        match &self.channel {
+            DnsChannel::Single(tx) => tx.is_closed(),
+            DnsChannel::Shared(tx) => tx.is_closed(),
+        }
+    }
+
+    async fn send(&mut self, name: &str, bytes: Bytes) -> Result<Bytes> {
+        let builder = match self.channel {
+            DnsChannel::Single(_) => Request::post("/dns-query").header(header::HOST, name),
+            DnsChannel::Shared(_) => {
+                Request::post(format!("https://{name}/dns-query")).version(hyper::Version::HTTP_2)
+            }
+        };
+        let request = builder
+            .header(header::CONTENT_TYPE, DNS_TYPE)
+            .header(header::ACCEPT, DNS_TYPE)
+            .body(Full::new(bytes))?;
+        let response = match &mut self.channel {
+            DnsChannel::Single(tx) => tx.send_request(request).await,
+            DnsChannel::Shared(tx) => tx.send_request(request).await,
+        }?;
+        ensure!(
+            response.status() == StatusCode::OK
+                && response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .is_some_and(|v| v == DNS_TYPE),
+            "invalid DoH HTTP response"
+        );
+        body(response, 65535).await
+    }
+}
+
+impl Sessions {
+    fn take(&self, link: &Interface) -> Option<Session> {
+        let session = self.idle.take()?;
+        if session.used.elapsed() >= REUSE || *session.link != *link {
+            return None;
+        }
+        match &session.channel {
+            DnsChannel::Single(tx) if tx.is_ready() => Some(session),
+            DnsChannel::Shared(tx) if tx.is_ready() => {
+                self.idle.replace(session.shared());
+                Some(session)
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(&self, mut s: Session) {
+        let mut slot = self.idle.borrow_mut();
+        match &s.channel {
+            DnsChannel::Single(tx) if !tx.is_closed() && slot.is_none() => {
+                s.used = Instant::now();
+                *slot = Some(s);
+            }
+            DnsChannel::Shared(_) => {
+                if let Some(c) = slot.as_mut()
+                    && Rc::ptr_eq(&c.link, &s.link)
+                {
+                    c.used = Instant::now();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn discard(&self, s: &Session) {
+        self.idle
+            .borrow_mut()
+            .take_if(|v| Rc::ptr_eq(&s.link, &v.link));
+    }
+
+    async fn acquire(
+        &self,
+        iface: &str,
+        multiplex: bool,
+        open: impl AsyncFnOnce(&Interface, bool) -> Result<DnsChannel>,
+    ) -> Result<(Session, bool)> {
+        let negotiate = || multiplex && self.single_until.get().is_none_or(|t| Instant::now() >= t);
+        let mut guard = if negotiate() {
+            Some(self.opening.lock().await)
+        } else {
+            None
+        };
+        let link = Interface::read(iface)?;
+        if let Some(s) = self.take(&link) {
+            return Ok((s, true));
+        }
+        if !negotiate() {
+            guard = None;
+        }
+        let channel = open(&link, guard.is_some()).await?;
+        ensure!(
+            Interface::read(iface)? == link,
+            "DNS interface changed during setup"
+        );
+        let s = Session {
+            link: Rc::new(link),
+            channel,
+            used: Instant::now(),
+        };
+        if let Some(shared) = s.shared() {
+            self.idle.replace(Some(shared));
+        } else if guard.is_some() {
+            self.single_until.set(Some(Instant::now() + REUSE));
+        }
+        Ok((s, false))
+    }
+}
 
 async fn channel<T: AsyncRead + AsyncWrite + Unpin + 'static>(stream: T) -> Result<Sender> {
     let (tx, conn) = http1::handshake(TokioIo::new(stream)).await?;
@@ -49,26 +223,44 @@ async fn body(response: Response<Incoming>, limit: usize) -> Result<Bytes> {
 
 const MAX_ANSWERS: usize = 4096;
 
+struct Answer {
+    until: Instant,
+    ips: Box<[Ipv4Addr]>,
+    hits: u8,
+    renewable: bool,
+}
+
 #[derive(Default)]
 struct Answers {
-    entries: HashMap<Rc<str>, (Instant, Box<[Ipv4Addr]>)>,
+    entries: HashMap<Rc<str>, Answer>,
     expiry: BTreeSet<(Instant, Rc<str>)>,
 }
 
 pub(crate) type Ips = smallvec::SmallVec<[Ipv4Addr; 4]>;
 
 impl Answers {
-    fn get(&mut self, host: &str, now: Instant) -> Option<Ips> {
+    fn get(&mut self, host: &str, now: Instant) -> Option<(Ips, Option<Instant>)> {
         for _ in 0..8 {
             if self.expiry.first().is_none_or(|(until, _)| *until > now) {
                 break;
             }
             self.evict();
         }
-        self.entries
-            .get(host)
-            .filter(|(until, _)| *until > now)
-            .map(|(_, ips)| Ips::from_slice(ips))
+        let entry = self.entries.get_mut(host)?;
+        let left = entry.until.checked_duration_since(now)?;
+        if left.is_zero() {
+            return None;
+        }
+        entry.hits = entry.hits.saturating_add(1);
+        let refresh = (entry.renewable && entry.hits >= 2 && left <= Duration::from_secs(3))
+            .then_some(entry.until);
+        Some((Ips::from_slice(&entry.ips), refresh))
+    }
+
+    fn remove(&mut self, host: &str) -> Option<Rc<str>> {
+        let (key, answer) = self.entries.remove_entry(host)?;
+        self.expiry.remove(&(answer.until, key.clone()));
+        Some(key)
     }
 
     fn evict(&mut self) {
@@ -81,9 +273,9 @@ impl Answers {
         }
     }
 
-    fn insert(&mut self, host: &str, until: Instant, ips: Vec<Ipv4Addr>) {
-        let key = if let Some((key, (old, _))) = self.entries.remove_entry(host) {
-            self.expiry.remove(&(old, key.clone()));
+    fn insert(&mut self, host: &str, now: Instant, ttl: Duration, ips: Vec<Ipv4Addr>) {
+        let until = now + ttl;
+        let key = if let Some(key) = self.remove(host) {
             key
         } else {
             if self.entries.len() >= MAX_ANSWERS {
@@ -92,7 +284,15 @@ impl Answers {
             Rc::from(host)
         };
         self.expiry.insert((until, key.clone()));
-        self.entries.insert(key, (until, ips.into_boxed_slice()));
+        self.entries.insert(
+            key,
+            Answer {
+                until,
+                ips: ips.into_boxed_slice(),
+                hits: 0,
+                renewable: ttl >= Duration::from_secs(10),
+            },
+        );
     }
 }
 
@@ -103,7 +303,9 @@ pub struct Outbound {
     pub nodes: RefCell<Nodes>,
     dns: Dns,
     tls: TlsConnector,
-    idle: RefCell<Option<(Instant, Sender)>>,
+    dns_tls: Option<TlsConnector>,
+    sessions: Sessions,
+    last_refresh: Cell<Option<Instant>>,
     answers: RefCell<Answers>,
     flights: Flights,
 }
@@ -117,7 +319,11 @@ pub fn validate(ips: &[Ipv4Addr]) -> Result<()> {
 }
 
 impl Outbound {
-    pub fn new(e: Egress) -> Result<Self> {
+    pub fn new(e: Egress) -> Result<Rc<Self>> {
+        Ok(Rc::new(Self::base(e)?))
+    }
+
+    fn base(e: Egress) -> Result<Self> {
         let tls = native_tls::TlsConnector::builder()
             .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
             .build()?;
@@ -126,10 +332,24 @@ impl Outbound {
             dns: e.dns,
             nodes: RefCell::default(),
             tls: tls.into(),
-            idle: RefCell::default(),
+            dns_tls: None,
+            sessions: Sessions::default(),
+            last_refresh: Cell::new(None),
             answers: RefCell::default(),
             flights: Flights::default(),
         })
+    }
+
+    pub fn foreign(e: Egress) -> Result<Rc<Self>> {
+        let mut out = Self::base(e)?;
+        out.dns_tls = Some(
+            native_tls::TlsConnector::builder()
+                .min_protocol_version(Some(native_tls::Protocol::Tlsv12))
+                .request_alpns(&["h2", "http/1.1"])
+                .build()?
+                .into(),
+        );
+        Ok(Rc::new(out))
     }
 
     async fn https(&self, server: &str, to: SocketAddrV4) -> Result<Sender> {
@@ -139,42 +359,130 @@ impl Outbound {
         channel(self.tls.connect(server, stream).await?).await
     }
 
-    async fn query(&self, host: &str) -> Result<(Vec<Ipv4Addr>, Duration)> {
+    async fn open_dns(&self, link: &Interface, negotiate: bool) -> Result<DnsChannel> {
+        let to = SocketAddrV4::new(self.dns.address.parse()?, 443);
+        let stream = link.connect(&self.iface, to).await?;
+        let tls = if negotiate {
+            self.dns_tls.as_ref().context("missing DNS connector")?
+        } else {
+            &self.tls
+        };
+        let stream = tls.connect(&self.dns.server_name, stream).await?;
+        let alpn = if negotiate {
+            stream.get_ref().negotiated_alpn()?
+        } else {
+            None
+        };
+        dns_channel(stream, alpn.as_deref()).await
+    }
+
+    async fn query(
+        &self,
+        host: &str,
+        mut refresh: Option<Session>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(Vec<Ipv4Addr>, Duration)> {
         let mut b = Message::new();
         b.set_id(0)
             .set_recursion_desired(true)
             .add_query(Query::query(Name::from_ascii(host)?, RecordType::A));
-        let request = Request::post("/dns-query")
-            .header(header::HOST, &self.dns.server_name)
-            .header(header::CONTENT_TYPE, DNS_TYPE)
-            .header(header::ACCEPT, DNS_TYPE)
-            .body(Full::new(Bytes::from(b.to_vec()?)))?;
-        let cached = self.idle.take();
-        let mut tx = match cached {
-            Some((at, tx)) if at.elapsed() < Duration::from_secs(90) && tx.is_ready() => tx,
-            _ => {
-                self.https(
-                    &self.dns.server_name,
-                    SocketAddrV4::new(self.dns.address.parse()?, 443),
-                )
-                .await?
-            }
-        };
-        let response = tx.send_request(request).await?;
-        ensure!(
-            response.status() == StatusCode::OK
-                && response
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .is_some_and(|v| v == DNS_TYPE),
-            "invalid DoH HTTP response"
-        );
-        let data = body(response, 65535).await?;
-        self.idle.replace(Some((Instant::now(), tx)));
-        parse_answers(host, &data)
+        let bytes = Bytes::from(b.to_vec()?);
+        let mut retry = refresh.is_none();
+        loop {
+            let (mut s, reused) = match refresh.take() {
+                Some(s) => (s, true),
+                None => {
+                    self.sessions
+                        .acquire(
+                            &self.iface,
+                            self.dns_tls.is_some(),
+                            async |link, negotiate| self.open_dns(link, negotiate).await,
+                        )
+                        .await?
+                }
+            };
+            let data = match tokio::time::timeout_at(
+                deadline,
+                s.send(&self.dns.server_name, bytes.clone()),
+            )
+            .await
+            {
+                Ok(Ok(data)) => data,
+                Ok(Err(e)) => {
+                    let stale = e.downcast_ref::<hyper::Error>().is_some_and(|e| {
+                        e.is_closed() || e.is_canceled() || e.is_incomplete_message() || s.closed()
+                    });
+                    if stale {
+                        self.sessions.discard(&s);
+                    }
+                    if stale && retry && reused {
+                        retry = false;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.sessions.discard(&s);
+                    return Err(e.into());
+                }
+            };
+            ensure!(
+                Interface::read(&self.iface)? == *s.link,
+                "DNS interface changed during query"
+            );
+            let answer = parse_answers(host, &data)?;
+            self.sessions.finish(s);
+            return Ok(answer);
+        }
     }
 
-    pub async fn lookup(&self, host: &str) -> Result<Ips> {
+    fn refresh(self: &Rc<Self>, host: &str, until: Instant, now: Instant) {
+        if self
+            .last_refresh
+            .get()
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(30))
+        {
+            return;
+        }
+        let Some(s) = self
+            .sessions
+            .idle
+            .borrow()
+            .as_ref()
+            .and_then(Session::shared)
+        else {
+            return;
+        };
+        if s.closed() || s.used.elapsed() >= REUSE {
+            return;
+        }
+        self.last_refresh.set(Some(now));
+        let name = host.to_owned();
+        let resolver = self.clone();
+        spawn_local(async move {
+            let current = resolver
+                .answers
+                .borrow()
+                .entries
+                .get(name.as_str())
+                .map(|a| a.until);
+            let same = resolver
+                .sessions
+                .idle
+                .borrow()
+                .as_ref()
+                .is_some_and(|v| Rc::ptr_eq(&s.link, &v.link));
+            if same
+                && current == Some(until)
+                && Instant::now() < until
+                && Interface::read(&resolver.iface).is_ok_and(|link| link == *s.link)
+            {
+                let _ = resolver.lookup_miss(&name, Some(s)).await;
+            }
+        });
+    }
+
+    pub async fn lookup(self: &Rc<Self>, host: &str) -> Result<Ips> {
         if !self.dns.hosts.is_empty() {
             let ips = self
                 .dns
@@ -184,22 +492,30 @@ impl Outbound {
             validate(ips)?;
             return Ok(Ips::from_slice(ips));
         }
-        if let Some(ips) = self.answers.borrow_mut().get(host, Instant::now()) {
+        let now = Instant::now();
+        if let Some((ips, refresh)) = self.answers.borrow_mut().get(host, now) {
+            if let Some(until) = refresh
+                && self.dns_tls.is_some()
+            {
+                self.refresh(host, until, now);
+            }
             return Ok(ips);
         }
-        Box::pin(self.lookup_miss(host)).await
+        Box::pin(self.lookup_miss(host, None)).await
     }
 
-    async fn lookup_miss(&self, host: &str) -> Result<Ips> {
-        timeout(
-            Duration::from_secs(5),
+    async fn lookup_miss(&self, host: &str, refresh: Option<Session>) -> Result<Ips> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        tokio::time::timeout_at(
+            deadline,
             self.flights.lookup(host, async {
-                let (ips, ttl) = Box::pin(self.query(host)).await?;
+                let (ips, ttl) = Box::pin(self.query(host, refresh, deadline)).await?;
                 validate(&ips)?;
+                let mut answers = self.answers.borrow_mut();
                 if !ttl.is_zero() {
-                    self.answers
-                        .borrow_mut()
-                        .insert(host, Instant::now() + ttl, ips.clone());
+                    answers.insert(host, Instant::now(), ttl, ips.clone());
+                } else {
+                    answers.remove(host);
                 }
                 Ok(ips)
             }),
@@ -209,7 +525,7 @@ impl Outbound {
     }
 
     pub async fn fetch(
-        &self,
+        self: &Rc<Self>,
         source: &Source,
         etag: Option<&str>,
     ) -> Result<Option<(Bytes, Option<String>)>> {
@@ -217,7 +533,7 @@ impl Outbound {
     }
 
     pub(crate) async fn fetch_limited(
-        &self,
+        self: &Rc<Self>,
         source: &Source,
         etag: Option<&str>,
         limit: usize,
@@ -358,8 +674,12 @@ fn parse_answers(host: &str, data: &[u8]) -> Result<(Vec<Ipv4Addr>, Duration)> {
 }
 
 #[cfg(test)]
+mod transport_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn concurrent_misses_share_only_one_egress_and_reclaim_on_cancel() -> Result<()> {
         let a = Flights::default();
@@ -406,11 +726,11 @@ mod tests {
             let ips: Vec<_> = (0..count)
                 .map(|i| Ipv4Addr::new(8, 8, 8, 1 + i % 3))
                 .collect();
-            cache.insert("host", now + Duration::from_secs(1), ips.clone());
-            let mut answer = cache.get("host", now).unwrap();
+            cache.insert("host", now, Duration::from_secs(1), ips.clone());
+            let mut answer = cache.get("host", now).unwrap().0;
             assert_eq!(answer.spilled(), count > 4);
             answer.retain(|ip| *ip != ips[0]);
-            assert_eq!(cache.get("host", now).unwrap().as_slice(), ips);
+            assert_eq!(cache.get("host", now).unwrap().0.as_slice(), ips);
         }
     }
 
@@ -422,23 +742,24 @@ mod tests {
         for i in 0..MAX_ANSWERS {
             cache.insert(
                 &format!("name-{i}"),
-                now + Duration::from_secs(i as u64),
+                now,
+                Duration::from_secs(i as u64),
                 vec![ip],
             );
         }
-        cache.insert("name-0", now + Duration::from_secs(7200), vec![ip]);
-        cache.insert("new", now + Duration::from_secs(3600), vec![ip]);
+        cache.insert("name-0", now, Duration::from_secs(7200), vec![ip]);
+        cache.insert("new", now, Duration::from_secs(3600), vec![ip]);
         assert_eq!(cache.expiry.len(), MAX_ANSWERS);
         assert_eq!(cache.entries.len(), MAX_ANSWERS);
         assert_eq!(cache.get("name-1", now), None);
         let after = now + Duration::from_secs(5000);
         assert_eq!(cache.get("new", after), None);
         assert_eq!(cache.entries.len(), MAX_ANSWERS - 8);
-        assert_eq!(cache.get("name-0", after), Some(smallvec::smallvec![ip]));
+        assert_eq!(cache.get("name-0", after).unwrap().0.as_slice(), [ip]);
         assert_eq!(cache.entries.len(), cache.expiry.len());
         let peak = cache.entries.capacity();
         for _ in 0..MAX_ANSWERS / 8 {
-            assert_eq!(cache.get("name-0", after).unwrap().as_slice(), &[ip]);
+            assert_eq!(cache.get("name-0", after).unwrap().0.as_slice(), &[ip]);
         }
         assert_eq!(cache.expiry.len(), 1);
         assert_eq!(cache.entries.len(), 1);

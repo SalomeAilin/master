@@ -79,8 +79,8 @@ impl ClientSlot {
 pub struct Engine {
     rules: RefCell<Rules>,
     pub log: Rc<Log>,
-    domestic: Outbound,
-    foreign: Outbound,
+    domestic: Rc<Outbound>,
+    foreign: Rc<Outbound>,
     ids: Cell<u64>,
     pub pool: RefCell<Pool>,
     #[cfg(test)]
@@ -136,7 +136,7 @@ impl Engine {
             rules: RefCell::new(rules),
             log,
             domestic: Outbound::new(c.domestic)?,
-            foreign: Outbound::new(c.foreign)?,
+            foreign: Outbound::foreign(c.foreign)?,
             ids: Cell::new(0),
             pool: RefCell::default(),
             #[cfg(test)]
@@ -158,7 +158,7 @@ impl Engine {
         });
     }
 
-    fn outbound(&self, line: Line) -> &Outbound {
+    fn outbound(&self, line: Line) -> &Rc<Outbound> {
         match line {
             Line::Domestic => &self.domestic,
             Line::Foreign => &self.foreign,

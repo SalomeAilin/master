@@ -1,0 +1,323 @@
+use super::*;
+use hickory_proto::rr::{Record, rdata::A};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
+use tokio::{sync::Barrier, task::LocalSet};
+
+fn fixture() -> Result<Rc<Outbound>> {
+    Outbound::foreign(Egress {
+        interface: "lo0".into(),
+        dns: Dns {
+            address: String::new(),
+            server_name: "resolver.test".into(),
+            hosts: HashMap::new(),
+        },
+    })
+}
+
+async fn mock_dns(
+    h2: bool,
+    calls: Arc<AtomicUsize>,
+    gate: Option<Arc<Barrier>>,
+) -> Result<DnsChannel> {
+    let (client, server) = tokio::io::duplex(65536);
+    let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let gate = gate.clone();
+        let calls = calls.clone();
+        async move {
+            ensure!(
+                req.method() == hyper::Method::POST
+                    && req.uri().path() == "/dns-query"
+                    && req.headers()[header::CONTENT_TYPE] == DNS_TYPE,
+                "wrong DNS request"
+            );
+            if h2 {
+                ensure!(
+                    req.version() == hyper::Version::HTTP_2
+                        && req.uri().host() == Some("resolver.test")
+                        && req.uri().scheme_str() == Some("https"),
+                    "bad h2 authority"
+                );
+            } else {
+                ensure!(
+                    req.version() == hyper::Version::HTTP_11
+                        && req.headers()[header::HOST] == "resolver.test",
+                    "bad h1 host"
+                );
+            }
+            let mut msg = decode(&req.into_body().collect().await?.to_bytes())?;
+            let name = msg.queries()[0].name().clone();
+            let n = calls.fetch_add(1, SeqCst);
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            let (ip, ttl) = match name.to_ascii().as_str() {
+                "blocked.test." => (Ipv4Addr::LOCALHOST, 30),
+                "zero.test." => (Ipv4Addr::new(8, 8, 8, 8), 0),
+                "other.test." => (Ipv4Addr::new(1, 1, 1, 1), 30),
+                _ => (Ipv4Addr::new(8, 8, 4, 4 + (n % 128) as u8), 30),
+            };
+            msg.set_message_type(MessageType::Response)
+                .add_answer(Record::from_rdata(name, ttl, RData::A(A(ip))));
+            Ok::<_, anyhow::Error>(
+                Response::builder()
+                    .header(header::CONTENT_TYPE, DNS_TYPE)
+                    .body(Full::new(Bytes::from(msg.to_vec()?)))?,
+            )
+        }
+    });
+    spawn_local(async move {
+        let io = TokioIo::new(server);
+        if h2 {
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(io, service)
+                .await;
+        } else {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        }
+    });
+    dns_channel(client, if h2 { Some(b"h2") } else { None }).await
+}
+
+#[tokio::test]
+async fn cold_foreign_queries_share_setup_and_run_in_parallel() -> Result<()> {
+    LocalSet::new()
+        .run_until(async {
+            let r = fixture()?;
+            let opens = Cell::new(0);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(Barrier::new(2));
+            let start = || {
+                r.sessions.acquire("lo0", true, async |_, negotiate| {
+                    assert!(negotiate);
+                    opens.set(opens.get() + 1);
+                    tokio::task::yield_now().await;
+                    mock_dns(true, calls.clone(), Some(gate.clone())).await
+                })
+            };
+            let (a, b) = tokio::try_join!(start(), start())?;
+            assert_ne!(a.1, b.1);
+            assert!(Rc::ptr_eq(&a.0.link, &b.0.link));
+            assert_eq!(opens.get(), 1);
+            let (x, y, z) = timeout(Duration::from_secs(2), async {
+                tokio::try_join!(
+                    r.lookup("one.test"),
+                    r.lookup("other.test"),
+                    r.lookup("one.test")
+                )
+            })
+            .await??;
+            assert_eq!(x, z);
+            assert_ne!(x, y);
+            assert_eq!(y.as_slice(), [Ipv4Addr::new(1, 1, 1, 1)]);
+            assert_eq!(calls.load(SeqCst), 2);
+            assert!(r.flights.is_empty());
+            assert_eq!(r.lookup("one.test").await?, x);
+            assert_eq!(calls.load(SeqCst), 2);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn http1_fallback_is_exclusive_and_never_uses_a_closed_stream() -> Result<()> {
+    LocalSet::new()
+        .run_until(async {
+            let r = fixture()?;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (s, cached) = r
+                .sessions
+                .acquire("lo0", true, async |_, negotiate| {
+                    assert!(negotiate);
+                    mock_dns(false, calls.clone(), None).await
+                })
+                .await?;
+            assert!(!cached && r.sessions.idle.borrow().is_none());
+            r.sessions.finish(s);
+            r.lookup("first.test").await?;
+            r.lookup("other.test").await?;
+            assert_eq!(calls.load(SeqCst), 2);
+            let d = &r.sessions;
+            d.idle.borrow_mut().as_mut().unwrap().used = Instant::now() - REUSE;
+            let (s, reused) = d
+                .acquire("lo0", true, async |_, negotiate| {
+                    assert!(!negotiate);
+                    mock_dns(false, calls.clone(), None).await
+                })
+                .await?;
+            assert!(!reused && d.idle.borrow().is_none());
+            drop(s);
+            let (client, server) = tokio::io::duplex(512);
+            let closed = dns_channel(client, Some(b"http/1.1")).await?;
+            drop(server);
+            tokio::task::yield_now().await;
+            d.idle.replace(Some(Session {
+                link: Rc::new(Interface::read("lo0")?),
+                used: Instant::now(),
+                channel: closed,
+            }));
+            assert!(d.take(&Interface::read("lo0")?).is_none());
+            assert!(
+                dns_channel(tokio::io::duplex(128).0, Some(b"unknown"))
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        })
+        .await
+}
+
+async fn prime(r: &Outbound, gate: Option<Arc<Barrier>>) -> Result<Arc<AtomicUsize>> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (_, reused) = r
+        .sessions
+        .acquire("lo0", true, async |_, _| {
+            mock_dns(true, count.clone(), gate).await
+        })
+        .await?;
+    assert!(!reused);
+    Ok(count)
+}
+
+#[tokio::test]
+async fn refresh_only_on_hot_hits_and_never_extend_invalid_answers() -> Result<()> {
+    LocalSet::new()
+        .run_until(async {
+            let old = Ipv4Addr::new(9, 9, 9, 9);
+            for name in ["hot.test", "blocked.test", "zero.test"] {
+                let r = fixture()?;
+                let count = prime(&r, None).await?;
+                let now = Instant::now();
+                let ttl = Duration::from_secs(30);
+                let until = now + Duration::from_secs(2);
+                for h in [name, "second.test"] {
+                    r.answers
+                        .borrow_mut()
+                        .insert(h, until - ttl, ttl, vec![old]);
+                }
+                assert_eq!(r.lookup(name).await?.as_slice(), [old]);
+                assert!(r.last_refresh.get().is_none());
+                for h in [name, name, "second.test", "second.test"] {
+                    assert_eq!(r.lookup(h).await?.as_slice(), [old]);
+                }
+                timeout(Duration::from_secs(1), async {
+                    while count.load(SeqCst) == 0 || !r.flights.is_empty() {
+                        tokio::task::yield_now().await
+                    }
+                })
+                .await?;
+                assert_eq!(count.load(SeqCst), 1);
+                let mut cache = r.answers.borrow_mut();
+                assert_eq!(cache.get("second.test", now).unwrap().0.as_slice(), [old]);
+                match name {
+                    "blocked.test" => {
+                        assert_eq!(cache.get(name, now).unwrap().0.as_slice(), [old]);
+                        assert!(cache.get(name, until).is_none());
+                    }
+                    "zero.test" => assert!(cache.get(name, now).is_none()),
+                    _ => assert_eq!(
+                        cache.get(name, until).unwrap().0.as_slice(),
+                        [Ipv4Addr::new(8, 8, 4, 4)]
+                    ),
+                }
+                assert_eq!(cache.entries.len(), cache.expiry.len());
+            }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn expired_entries_short_ttls_and_absent_sessions_never_start_a_refresh() -> Result<()> {
+    let r = fixture()?;
+    let now = Instant::now();
+    let ip = Ipv4Addr::new(9, 9, 9, 9);
+    {
+        let mut cache = r.answers.borrow_mut();
+        cache.insert("short.test", now, Duration::from_secs(2), vec![ip]);
+        for _ in 0..3 {
+            assert!(cache.get("short.test", now).unwrap().1.is_none());
+        }
+        assert!(
+            cache
+                .get("short.test", now + Duration::from_secs(2))
+                .is_none()
+        );
+        cache.insert(
+            "hot.test",
+            now - Duration::from_secs(28),
+            Duration::from_secs(30),
+            vec![ip],
+        );
+    }
+    for _ in 0..3 {
+        assert_eq!(r.lookup("hot.test").await?.as_slice(), [ip]);
+    }
+    assert!(r.last_refresh.get().is_none() && r.flights.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_session_cannot_discard_its_replacement() -> Result<()> {
+    LocalSet::new()
+        .run_until(async {
+            let r = fixture()?;
+            let gate = Arc::new(Barrier::new(2));
+            let _ = prime(&r, Some(gate)).await?;
+            let old = r.sessions.idle.borrow().as_ref().unwrap().shared().unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+            let e = r.query("timeout.test", None, deadline).await.unwrap_err();
+            assert!(e.is::<tokio::time::error::Elapsed>());
+            assert!(r.sessions.idle.borrow().is_none());
+            let count = prime(&r, None).await?;
+            r.sessions.discard(&old);
+            assert!(r.lookup("other.test").await.is_ok());
+            assert_eq!(count.load(SeqCst), 1);
+            assert!(r.sessions.take(&Interface::read("lo0")?).is_some());
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn cancelled_handshake_releases_the_gate_and_expired_hits_join_refresh() -> Result<()> {
+    LocalSet::new()
+        .run_until(async {
+            let r = fixture()?;
+            let pending = r
+                .sessions
+                .acquire("lo0", true, async |_, _| std::future::pending().await);
+            assert!(timeout(Duration::from_millis(30), pending).await.is_err());
+            assert!(r.sessions.opening.try_lock().is_ok());
+            let gate = Arc::new(Barrier::new(2));
+            let count = prime(&r, Some(gate.clone())).await?;
+            let ip = Ipv4Addr::new(9, 9, 9, 9);
+            let name = "warm.test";
+            r.answers.borrow_mut().insert(
+                name,
+                Instant::now() - Duration::from_secs(28),
+                Duration::from_secs(30),
+                vec![ip],
+            );
+            for _ in 0..2 {
+                assert_eq!(r.lookup(name).await?.as_slice(), [ip]);
+            }
+            timeout(Duration::from_secs(2), async {
+                while count.load(SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                r.answers.borrow_mut().remove(name);
+                let (reply, _) = tokio::join!(biased;r.lookup(name),gate.wait());
+                assert_eq!(reply?.as_slice(), [Ipv4Addr::new(8, 8, 4, 4)]);
+                assert_eq!(count.load(SeqCst), 1);
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            Ok(())
+        })
+        .await
+}
