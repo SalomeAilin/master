@@ -76,7 +76,7 @@ impl Pool {
         self.entries.retain(|e| {
             now < e.until
                 && !e.tx.is_closed()
-                && (!e.matches(p.line, &p.host, p.port) || p.ips.contains(&e.ip))
+                && (!e.matches(p.line, &p.host, p.port) || p.ips.as_slice().contains(&e.ip))
         });
         let at = self
             .entries

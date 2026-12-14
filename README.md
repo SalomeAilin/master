@@ -6,6 +6,14 @@
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
 
+**0.5.28 仅供离线验证。** [代理 DNS](engine/src/dns.rs)在解析时检查全部 IPv4 地址。单个地址和地址对直接保存在结果中，三个及以上地址由同一出口的查询和缓存共享。按首个地址选路时，只有遇到不同线路的地址才另外生成列表。直接填写 IP 和使用固定地址仍要检查，未命中域名规则且首个地址属于境外时仍通过境外 DNS 重新解析。缓存期限、刷新条件和双线分流规则不变。
+
+与 0.5.27 交替测试 12 轮，每轮每档查询 20 万次。返回 8 个地址时，[缓存命中](engine/src/dns/transport_tests.rs)每轮单次平均耗时的中位数由 46.57 降至 26.69 纳秒，64 个地址时由 50.82 降至 26.82 纳秒。另用两份临时测试程序预填两个出口的缓存，等量测试国内域名、境外域名、混合地址和境外二次解析，每组检查选路和地址顺序。36 轮中，[代理选路](engine/src/proxy.rs)每轮平均耗时的中位数在 1、2、8、64 个地址时分别下降 1.4%、1.8%、3.9% 和 11.4%。选路计时包括向空设备写日志，未包含外网查询、建连和 TLS 握手。
+
+两种回环压测每版每档各 4,096 条连接。使用两个固定地址时，8 路吞吐由每秒 14,818 条降至 14,472 条，P99 由 1.45 升至 1.69 毫秒。128 路吞吐由每秒 14,615 条降至 14,454 条，P99 由 24.08 降至 21.08 毫秒。每个域名预填 8 个缓存地址时，8 路吞吐由每秒 14,471 条升至 15,152 条，P99 由 1.65 降至 1.58 毫秒。128 路吞吐由每秒 14,939 条升至 15,306 条，P99 由 23.23 降至 18.03 毫秒。两种压测交换启动顺序后，吞吐领先的一方都随之变化，尚不能确认长期提速。
+
+代理初始文件描述符软上限为 256 时，每轮同时保持 512 条隧道，4 轮均通过。一次并行回归中日志回收断言失败，之后新旧版单独运行该测试各 12 次，完整回归也重跑通过。失败原因仍未确认。
+
 **0.5.27 轻量版通过隔离预检和首轮上线验收。** [代理](engine/src/proxy.rs)按每条隧道两个描述符计算，同时为 [HTTP 连接池](engine/src/http.rs)预留最多 128 个，为监听、DNS、日志等预留 64 个。配置允许 512 个客户端时，代理在启动时申请 1,216 个描述符。只提高本进程的软上限，原值更高时保留。若实际额度不足，就先缩小空闲池，再按能支撑的隧道数接入。系统默认值、硬上限和分流规则未变。
 
 [回环压测](engine/src/batch.rs)把代理子进程的初始软上限设为 256。0.5.26 在第 123 条隧道失败，0.5.27 每轮同时保留 512 条隧道，16 轮共 8,192 条。HTTP CONNECT 和 SOCKS5 各半，逐条核对选路、回传内容和日志，未出现描述符耗尽。另在 128 条空闲 HTTP 连接和 512 条活跃隧道并存时，测试进程的描述符从 12 个升至 1,164 个，关闭连接后回到 12 个。硬上限同为 256 时，待安装程序按 96 个客户端接入，超额连接被拒绝，释放名额后可继续接入。
@@ -530,6 +538,7 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
   cargo clean --profile dev
   cargo test --offline --locked --release
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact dns_policy::worker::tests::cached_packets --nocapture
+  cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact dns::transport_tests::cached_lookup --nocapture
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact nodes::select_batch --nocapture
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture dns_policy::worker::tests::cached_lookups nodes::rotating_hosts nodes::rotating_answers
   cargo test --offline --locked --release --bin network-domain-engine -- --ignored --exact --test-threads=1 --nocapture rules::tests::group_answers logs::tests::connection_records

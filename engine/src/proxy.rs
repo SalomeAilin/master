@@ -1,6 +1,6 @@
 use crate::{
     config::{self, Config, Line, Source},
-    dns::{Ips, Outbound, validate},
+    dns::{Ips, Outbound},
     http::Pool,
     logs::{Event, Log},
     net,
@@ -215,13 +215,12 @@ impl Engine {
             None
         };
         let mut ips = if let Some(ip) = ip {
-            smallvec::smallvec![ip]
+            Ips::checked(&[ip])?
         } else {
             self.outbound(line.unwrap_or(Line::Domestic))
                 .lookup(&host)
                 .await?
         };
-        validate(&ips)?;
         let line = if let Some(line) = line {
             line
         } else {
@@ -267,7 +266,7 @@ impl Engine {
             p.port,
             #[cfg(test)]
             self.check_dial.as_ref().map(|check| check(&p)),
-            &p.ips,
+            p.ips.as_slice(),
         )
         .await?;
         self.log.emit(Event::Connected {

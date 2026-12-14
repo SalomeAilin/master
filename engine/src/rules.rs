@@ -127,7 +127,7 @@ impl Ranges {
     }
 
     fn filter(&self, first: Ipv4Addr, ips: &mut Ips) -> Line {
-        if ips.len() == 1 {
+        if ips.as_slice().len() == 1 {
             return if self.contains(first) {
                 Line::Domestic
             } else {
@@ -136,7 +136,7 @@ impl Ranges {
         }
         let mut span = self.span(first.into());
         let chosen = span.2;
-        ips.retain(|&mut ip| {
+        ips.retain_after_first(|ip| {
             let x = u32::from(ip);
             if x < span.0 || x > span.1 {
                 span = self.span(x);
@@ -399,7 +399,7 @@ impl Rules {
         kind == Kind::China && self.managed().is_some()
     }
     pub fn group(&mut self, ips: &mut Ips) -> Result<Line> {
-        let first = *ips.first().context("no IPv4 answers")?;
+        let first = *ips.as_slice().first().context("no IPv4 answers")?;
         let table = match self.managed() {
             Some(active) => active,
             None => &self.china,
@@ -466,7 +466,7 @@ mod tests {
             let table = Ranges(ranges);
             let edges = [0, 1, 4, 5, 10, 11, 12, 13, 14, u32::MAX - 1, u32::MAX];
             for i in 0..1024 {
-                let mut ips: Ips = (0..=i % 64)
+                let ips: Vec<_> = (0..=i % 64)
                     .map(|j| {
                         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
                         let x = if j % 3 == 0 {
@@ -477,10 +477,14 @@ mod tests {
                         Ipv4Addr::from(x)
                     })
                     .collect();
-                let mut reference = ips.to_vec();
+                let mut reference = ips.clone();
+                let mut ips = Ips::Many(ips.into());
                 let first = table.contains(reference[0]);
                 reference.retain(|&ip| table.contains(ip) == first);
-                assert_eq!(table.filter(ips[0], &mut ips) == Line::Domestic, first);
+                assert_eq!(
+                    table.filter(ips.as_slice()[0], &mut ips) == Line::Domestic,
+                    first
+                );
                 assert_eq!(ips.as_slice(), reference);
             }
         }
@@ -569,7 +573,7 @@ mod tests {
         let overlap = Ipv4Addr::new(223, 5, 5, 160);
         let new = Ipv4Addr::new(8, 8, 8, 8);
         let check = |r: &mut Rules, expected: &[Ipv4Addr]| -> Result<()> {
-            let mut ips = smallvec::smallvec![fixed, old, overlap, new, fixed];
+            let mut ips = Ips::checked(&[fixed, old, overlap, new, fixed])?;
             assert_eq!(r.group(&mut ips)?, Line::Domestic);
             assert_eq!(ips.as_slice(), expected);
             Ok(())
@@ -590,10 +594,10 @@ mod tests {
             active: None,
             primed: false,
         });
-        let mut ips = smallvec::smallvec![fixed, old, overlap, new];
+        let mut ips = Ips::checked(&[fixed, old, overlap, new])?;
         assert_eq!(rules.group(&mut ips)?, Line::Foreign);
         assert_eq!(ips.as_slice(), [fixed, overlap, new]);
-        assert!(rules.group(&mut Ips::new()).is_err());
+        assert!(rules.group(&mut Ips::Many([].into())).is_err());
         Ok(())
     }
 
@@ -611,14 +615,15 @@ mod tests {
             })
             .collect();
         for (count, step) in [(1, 1), (2, 1), (8, 1), (64, 1), (64, 769)] {
-            let mut ips = Ips::with_capacity(count);
+            let mut ips = Vec::with_capacity(count);
             let start = Instant::now();
             for i in 0..16384u32 {
                 let base = 0x0100_0000 + (i * 7919 % 16384) * 256;
                 ips.clear();
                 ips.extend((0..count).map(|j| Ipv4Addr::from(base + j as u32 * step)));
-                black_box(rules.group(black_box(&mut ips))?);
-                black_box(&ips);
+                let mut answers = Ips::checked(&ips)?;
+                black_box(rules.group(black_box(&mut answers))?);
+                black_box(&answers);
             }
             println!(
                 "group_{count}_{step} ns={:.2}",

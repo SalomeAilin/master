@@ -17,6 +17,32 @@ fn fixture() -> Result<Rc<Outbound>> {
     })
 }
 
+#[tokio::test]
+#[ignore = "explicit proxy DNS cache hit benchmark"]
+async fn cached_lookup() -> Result<()> {
+    use std::hint::black_box;
+    let resolver = fixture()?;
+    for count in [1, 2, 4, 8, 64] {
+        let ips: Vec<_> = (1..=count).map(|i| Ipv4Addr::new(1, 1, 1, i)).collect();
+        resolver.answers.borrow_mut().insert(
+            "cached.test",
+            Instant::now(),
+            Duration::from_secs(300),
+            Ips::checked(&ips)?,
+        );
+        assert_eq!(resolver.lookup("cached.test").await?.as_slice(), ips);
+        let start = Instant::now();
+        for _ in 0..200_000 {
+            black_box(resolver.lookup(black_box("cached.test")).await?);
+        }
+        println!(
+            "addresses={count} elapsed_ns={}",
+            start.elapsed().as_nanos()
+        );
+    }
+    Ok(())
+}
+
 async fn mock_dns(
     h2: bool,
     calls: Arc<AtomicUsize>,
@@ -270,7 +296,7 @@ async fn refresh_only_on_hot_hits_and_never_extend_invalid_answers() -> Result<(
                 for h in [name, "second.test"] {
                     r.answers
                         .borrow_mut()
-                        .insert(h, until - ttl, ttl, vec![old]);
+                        .insert(h, until - ttl, ttl, Ips::One(old));
                 }
                 assert_eq!(r.lookup(name).await?.as_slice(), [old]);
                 assert!(r.last_refresh.get().is_none());
@@ -311,7 +337,7 @@ async fn expired_entries_short_ttls_and_absent_sessions_never_start_a_refresh() 
     let ip = Ipv4Addr::new(9, 9, 9, 9);
     {
         let mut cache = r.answers.borrow_mut();
-        cache.insert("short.test", now, Duration::from_secs(2), vec![ip]);
+        cache.insert("short.test", now, Duration::from_secs(2), Ips::One(ip));
         for _ in 0..3 {
             assert!(cache.get("short.test", now).unwrap().1.is_none());
         }
@@ -324,7 +350,7 @@ async fn expired_entries_short_ttls_and_absent_sessions_never_start_a_refresh() 
             "hot.test",
             now - Duration::from_secs(28),
             Duration::from_secs(30),
-            vec![ip],
+            Ips::One(ip),
         );
     }
     for _ in 0..3 {
@@ -374,7 +400,7 @@ async fn cancelled_handshake_releases_the_gate_and_expired_hits_join_refresh() -
                 name,
                 Instant::now() - Duration::from_secs(28),
                 Duration::from_secs(30),
-                vec![ip],
+                Ips::One(ip),
             );
             for _ in 0..2 {
                 assert_eq!(r.lookup(name).await?.as_slice(), [ip]);

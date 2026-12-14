@@ -237,8 +237,8 @@ const MAX_ANSWERS: usize = 4096;
 
 struct Answer {
     until: Instant,
-    ips: Box<[Ipv4Addr]>,
-    hits: u8,
+    ips: Ips,
+    seen: bool,
     renewable: bool,
 }
 
@@ -248,10 +248,57 @@ struct Answers {
     expiry: BTreeSet<(Instant, Rc<str>)>,
 }
 
-pub(crate) type Ips = smallvec::SmallVec<[Ipv4Addr; 4]>;
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Ips {
+    One(Ipv4Addr),
+    Pair([Ipv4Addr; 2]),
+    Many(Rc<[Ipv4Addr]>),
+}
+
+impl Ips {
+    pub(crate) fn checked(ips: &[Ipv4Addr]) -> Result<Self> {
+        ensure!(
+            !ips.is_empty() && ips.iter().copied().all(public),
+            "private or unsupported DNS destination rejected"
+        );
+        Ok(Self::from_slice(ips))
+    }
+
+    fn from_slice(ips: &[Ipv4Addr]) -> Self {
+        match *ips {
+            [ip] => Self::One(ip),
+            [a, b] => Self::Pair([a, b]),
+            _ => Self::Many(Rc::from(ips)),
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[Ipv4Addr] {
+        match self {
+            Self::One(ip) => std::slice::from_ref(ip),
+            Self::Pair(ips) => ips,
+            Self::Many(ips) => ips,
+        }
+    }
+
+    pub(crate) fn retain_after_first(&mut self, mut keep: impl FnMut(Ipv4Addr) -> bool) {
+        let ips = self.as_slice();
+        let Some(i) = (1..ips.len()).find(|&i| !keep(ips[i])) else {
+            return;
+        };
+        let mut kept = smallvec::SmallVec::<[Ipv4Addr; 64]>::with_capacity(ips.len() - 1);
+        kept.extend_from_slice(&ips[..i]);
+        for &ip in &ips[i + 1..] {
+            if keep(ip) {
+                kept.push(ip);
+            }
+        }
+        *self = Self::from_slice(&kept);
+    }
+}
 
 impl Answers {
-    fn get(&mut self, host: &str, now: Instant) -> Option<(Ips, Option<Instant>)> {
+    #[inline]
+    fn get(&mut self, host: &str, now: Instant) -> Option<(&Ips, Option<&Instant>)> {
         for _ in 0..8 {
             if self.expiry.first().is_none_or(|(until, _)| *until > now) {
                 break;
@@ -263,10 +310,10 @@ impl Answers {
         if left.is_zero() {
             return None;
         }
-        entry.hits = entry.hits.saturating_add(1);
-        let refresh = (entry.renewable && entry.hits >= 2 && left <= Duration::from_secs(3))
-            .then_some(entry.until);
-        Some((Ips::from_slice(&entry.ips), refresh))
+        let refresh = (entry.renewable && entry.seen && left <= Duration::from_secs(3))
+            .then_some(&entry.until);
+        entry.seen = true;
+        Some((&entry.ips, refresh))
     }
 
     fn remove(&mut self, host: &str) -> Option<Rc<str>> {
@@ -275,6 +322,7 @@ impl Answers {
         Some(key)
     }
 
+    #[cold]
     fn evict(&mut self) {
         if let Some((_, key)) = self.expiry.pop_first() {
             self.entries.remove(&key);
@@ -285,7 +333,7 @@ impl Answers {
         }
     }
 
-    fn insert(&mut self, host: &str, now: Instant, ttl: Duration, ips: Vec<Ipv4Addr>) {
+    fn insert(&mut self, host: &str, now: Instant, ttl: Duration, ips: Ips) {
         let until = now + ttl;
         let key = if let Some(key) = self.remove(host) {
             key
@@ -300,15 +348,15 @@ impl Answers {
             key,
             Answer {
                 until,
-                ips: ips.into_boxed_slice(),
-                hits: 0,
+                ips,
+                seen: false,
                 renewable: ttl >= Duration::from_secs(10),
             },
         );
     }
 }
 
-type Flights = crate::flights::Flights<Vec<Ipv4Addr>>;
+type Flights = crate::flights::Flights<Ips>;
 
 pub struct Outbound {
     pub iface: String,
@@ -320,14 +368,6 @@ pub struct Outbound {
     last_refresh: Cell<Option<Instant>>,
     answers: RefCell<Answers>,
     flights: Flights,
-}
-
-pub fn validate(ips: &[Ipv4Addr]) -> Result<()> {
-    ensure!(
-        !ips.is_empty() && ips.iter().copied().all(public),
-        "private or unsupported DNS destination rejected"
-    );
-    Ok(())
 }
 
 impl Outbound {
@@ -393,7 +433,7 @@ impl Outbound {
         host: &str,
         mut refresh: Option<Session>,
         deadline: tokio::time::Instant,
-    ) -> Result<(Vec<Ipv4Addr>, Duration)> {
+    ) -> Result<(Ips, Duration)> {
         let mut b = Message::new();
         b.set_id(0)
             .set_recursion_desired(true)
@@ -495,17 +535,16 @@ impl Outbound {
                 .hosts
                 .get(host)
                 .context("host missing from fixture DNS")?;
-            validate(ips)?;
-            return Ok(Ips::from_slice(ips));
+            return Ips::checked(ips);
         }
         let now = Instant::now();
         if let Some((ips, refresh)) = self.answers.borrow_mut().get(host, now) {
-            if let Some(until) = refresh
+            if let Some(&until) = refresh
                 && self.dns_tls.is_some()
             {
                 self.refresh(host, until, now);
             }
-            return Ok(ips);
+            return Ok(ips.clone());
         }
         Box::pin(self.lookup_miss(host, None)).await
     }
@@ -516,7 +555,6 @@ impl Outbound {
             deadline,
             self.flights.lookup(host, async {
                 let (ips, ttl) = Box::pin(self.query(host, refresh, deadline)).await?;
-                validate(&ips)?;
                 let mut answers = self.answers.borrow_mut();
                 if !ttl.is_zero() {
                     answers.insert(host, Instant::now(), ttl, ips.clone());
@@ -527,7 +565,6 @@ impl Outbound {
             }),
         )
         .await?
-        .map(Ips::from_vec)
     }
 
     pub async fn fetch(
@@ -548,7 +585,8 @@ impl Outbound {
         let host = uri.host().context("missing server")?;
         let secure = uri.scheme_str() == Some("https");
         let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-        let mut tx = if let Ok(ip) = host.parse::<Ipv4Addr>()
+        let address = host.parse::<Ipv4Addr>();
+        let mut tx = if let Ok(ip) = address
             && ip.is_loopback()
         {
             let stream = Interface::read("lo0")?
@@ -561,13 +599,12 @@ impl Outbound {
             }
         } else {
             ensure!(secure, "insecure rules endpoint");
-            let ips = match host.parse::<Ipv4Addr>() {
-                Ok(ip) => smallvec::smallvec![ip],
+            let ips = match address {
+                Ok(ip) => Ips::checked(&[ip])?,
                 Err(_) => self.lookup(host).await?,
             };
-            validate(&ips)?;
             let mut sender = None;
-            for ip in ips {
+            for &ip in ips.as_slice() {
                 if let Ok(Ok(tx)) = timeout(
                     Duration::from_secs(8),
                     self.https(host, SocketAddrV4::new(ip, port)),
@@ -621,7 +658,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Message> {
     Ok(msg)
 }
 
-fn parse_answers(host: &str, data: &[u8]) -> Result<(Vec<Ipv4Addr>, Duration)> {
+fn parse_answers(host: &str, data: &[u8]) -> Result<(Ips, Duration)> {
     let packet = decode(data)?;
     ensure!(
         packet.message_type() == MessageType::Response
@@ -653,7 +690,7 @@ fn parse_answers(host: &str, data: &[u8]) -> Result<(Vec<Ipv4Addr>, Duration)> {
         .unwrap_or(0)
         .min(300);
     for _ in 0..16 {
-        let mut ips = vec![];
+        let mut ips = smallvec::SmallVec::<[Ipv4Addr; 4]>::new();
         let mut alias = None;
         for a in packet.answers() {
             if a.dns_class() != DNSClass::IN || a.name() != &name {
@@ -673,8 +710,7 @@ fn parse_answers(host: &str, data: &[u8]) -> Result<(Vec<Ipv4Addr>, Duration)> {
             name = next;
             continue;
         }
-        validate(&ips)?;
-        return Ok((ips, Duration::from_secs(ttl.into())));
+        return Ok((Ips::checked(&ips)?, Duration::from_secs(ttl.into())));
     }
     bail!("CNAME chain too long")
 }
@@ -696,7 +732,7 @@ mod tests {
             async move {
                 queries.set(queries.get() + 1);
                 tokio::task::yield_now().await;
-                Ok(vec![ip])
+                Ips::checked(&[ip])
             }
         };
         let local = Ipv4Addr::new(223, 5, 5, 5);
@@ -706,7 +742,10 @@ mod tests {
             a.lookup("h", work(local)),
             b.lookup("h", work(remote))
         );
-        assert_eq!((x?, y?, z?), (vec![local], vec![local], vec![remote]));
+        assert_eq!(
+            (x?, y?, z?),
+            (Ips::One(local), Ips::One(local), Ips::One(remote))
+        );
         assert_eq!(queries.get(), 2);
         assert!(a.is_empty() && b.is_empty());
         assert!(
@@ -720,7 +759,7 @@ mod tests {
         assert!(a.is_empty());
         assert!(a.lookup("h", async { bail!("closed") }).await.is_err());
         assert!(a.is_empty());
-        assert_eq!(a.lookup("h", work(local)).await?, vec![local]);
+        assert_eq!(a.lookup("h", work(local)).await?, Ips::One(local));
         Ok(())
     }
 
@@ -728,16 +767,60 @@ mod tests {
     fn cached_addresses_keep_their_order_after_a_caller_filters_them() {
         let now = Instant::now();
         let mut cache = Answers::default();
-        for count in [1, 2, 4, 5, 64] {
+        for count in [1, 2, 3, 4, 5, 64, 65, 66, 128] {
             let ips: Vec<_> = (0..count)
                 .map(|i| Ipv4Addr::new(8, 8, 8, 1 + i % 3))
                 .collect();
-            cache.insert("host", now, Duration::from_secs(1), ips.clone());
-            let mut answer = cache.get("host", now).unwrap().0;
-            assert_eq!(answer.spilled(), count > 4);
-            answer.retain(|ip| *ip != ips[0]);
+            cache.insert(
+                "host",
+                now,
+                Duration::from_secs(1),
+                Ips::checked(&ips).unwrap(),
+            );
+            let mut answer = cache.get("host", now).unwrap().0.clone();
+            let original = cache.get("host", now).unwrap().0.clone();
+            answer.retain_after_first(|_| true);
+            if count > 2 {
+                assert_eq!(answer.as_slice().as_ptr(), original.as_slice().as_ptr());
+            }
+            let excluded = Ipv4Addr::new(8, 8, 8, 2);
+            answer.retain_after_first(|ip| ip != excluded);
+            assert_eq!(
+                answer.as_slice(),
+                ips.iter()
+                    .copied()
+                    .filter(|&ip| ip != excluded)
+                    .collect::<Vec<_>>()
+            );
             assert_eq!(cache.get("host", now).unwrap().0.as_slice(), ips);
+            cache.remove("host");
+            assert_eq!(original.as_slice(), ips);
         }
+    }
+
+    #[test]
+    fn refresh_needs_a_second_hit_and_stops_at_the_original_deadline() {
+        let now = Instant::now();
+        let mut cache = Answers::default();
+        let ttl = Duration::from_secs(10);
+        let until = now + ttl;
+        let early = until - Duration::from_secs(3);
+        let ips = Ips::One(Ipv4Addr::new(1, 1, 1, 1));
+        cache.insert("one", now, ttl, ips.clone());
+        assert!(cache.get("one", early).unwrap().1.is_none());
+        assert_eq!(cache.get("one", early).unwrap().1, Some(&until));
+        assert!(cache.get("one", until).is_none());
+        cache.insert("two", now, ttl, ips);
+        for _ in 0..2 {
+            assert!(
+                cache
+                    .get("two", early - Duration::from_nanos(1))
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+        }
+        assert_eq!(cache.get("two", early).unwrap().1, Some(&until));
     }
 
     #[test]
@@ -750,11 +833,11 @@ mod tests {
                 &format!("name-{i}"),
                 now,
                 Duration::from_secs(i as u64),
-                vec![ip],
+                Ips::One(ip),
             );
         }
-        cache.insert("name-0", now, Duration::from_secs(7200), vec![ip]);
-        cache.insert("new", now, Duration::from_secs(3600), vec![ip]);
+        cache.insert("name-0", now, Duration::from_secs(7200), Ips::One(ip));
+        cache.insert("new", now, Duration::from_secs(3600), Ips::One(ip));
         assert_eq!(cache.expiry.len(), MAX_ANSWERS);
         assert_eq!(cache.entries.len(), MAX_ANSWERS);
         assert_eq!(cache.get("name-1", now), None);
@@ -778,7 +861,10 @@ mod tests {
         msg.extend_from_slice(b"\x01b\xc0\x0e\0\x01\0\x01\0\0\x03\xe8\0\x04\x01\x01\x01\x01");
         msg.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\x02\x58\0\x04\x08\x08\x08\x08");
         let (ips, ttl) = parse_answers("a.test", &msg)?;
-        assert_eq!(ips, [Ipv4Addr::new(8, 8, 8, 8)]);
+        assert_eq!(ips.as_slice(), [Ipv4Addr::new(8, 8, 8, 8)]);
+        let mut private = msg.clone();
+        private[msg.len() - 4] = 127;
+        assert!(parse_answers("a.test", &private).is_err());
         assert_eq!(ttl, Duration::from_secs(300));
         assert!(parse_answers("b.test", &msg).is_err());
         msg[2] |= 2;
