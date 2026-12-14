@@ -1,5 +1,6 @@
 use super::*;
 use crate::lru::Lru;
+use crate::names::{NameList, Names};
 use routes::{Policy, Signature};
 use std::io::{Seek, SeekFrom};
 use std::{borrow::Cow, rc::Rc};
@@ -10,7 +11,7 @@ const HIGH: u64 = 48 << 20;
 
 #[derive(Default)]
 pub(super) struct Correlator {
-    suffixes: HashSet<String>,
+    suffixes: Names,
     entries: Lru<str, (Instant, Box<str>)>,
 }
 impl Correlator {
@@ -18,15 +19,16 @@ impl Correlator {
         self.entries = Lru::default();
     }
     pub fn reload(&mut self, policy: &str) -> Result<()> {
-        let mut names = HashSet::from(["cn".to_string()]);
+        let mut names = NameList::default();
+        names.push("cn")?;
         for line in policy.lines() {
             if let Some(s) = line.trim().strip_prefix("server=/") {
                 let (name, _) = s.split_once('/').context("invalid suffix")?;
-                names.insert(crate::config::checked(name)?.to_ascii_lowercase());
+                names.push(name)?;
             }
         }
+        self.suffixes = Names::build(names)?;
         self.clear();
-        self.suffixes = names;
         Ok(())
     }
     fn domestic(&self, mut domain: &str) -> bool {
@@ -280,6 +282,20 @@ pub(super) fn run(h: &dyn Host, c: &Service) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn suffix_reload_deduplicates_and_keeps_the_last_valid_table() -> Result<()> {
+        let mut c = Correlator::default();
+        c.reload("server=/Example.Test./1.1.1.1\nserver=/example.test/8.8.8.8\n")?;
+        assert_eq!(c.suffixes.len(), 2);
+        assert!(c.domestic("video.example.test") && c.domestic("a.cn"));
+        assert!(!c.domestic("notexample.test"));
+        assert!(c.reload("server=/bad..test/8.8.8.8").is_err());
+        assert!(c.domestic("example.test"));
+        c.reload("server=/new.test/1.1.1.1")?;
+        assert!(!c.domestic("example.test") && c.domestic("new.test"));
+        Ok(())
+    }
+
     #[test]
     fn no_truncate_on_concurrent_append_lock_or_replacement() -> Result<()> {
         let dir = tempfile::tempdir()?;

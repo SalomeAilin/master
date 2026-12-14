@@ -202,20 +202,20 @@ impl Interface {
         Ok(socket)
     }
 
-    fn bind_tcp<'a>(&self, iface: &'a str, family: i32) -> Result<(Self, BoundTcp<'a>)> {
+    fn bind_tcp(index: NonZeroU32, iface: &str, family: i32) -> Result<(Self, BoundTcp<'_>)> {
         let socket = TcpSocket::new_v4()?;
         let fd = SockRef::from(&socket);
-        fd.bind_device_by_index_v4(Some(self.index))?;
+        fd.bind_device_by_index_v4(Some(index))?;
         ensure!(
-            fd.device_index_v4()? == Some(self.index),
+            fd.device_index_v4()? == Some(index),
             "interface binding failed"
         );
-        let current = Self::snapshot(iface, self.index, family)?;
+        let current = Self::snapshot(iface, index, family)?;
         Ok((
             current,
             BoundTcp {
                 socket,
-                index: self.index,
+                index,
                 iface,
             },
         ))
@@ -225,16 +225,21 @@ impl Interface {
         iface: &'a str,
         previous: Option<&Self>,
     ) -> Result<(Self, Option<BoundTcp<'a>>)> {
-        if let Some(old) = previous
-            && let Ok((current, socket)) = old.bind_tcp(iface, libc::AF_INET)
-        {
+        let idx = match previous {
+            Some(old) => old.index,
+            None => index(&CString::new(iface)?)?,
+        };
+        if let Ok((current, socket)) = Self::bind_tcp(idx, iface, libc::AF_INET) {
             return Ok((current, Some(socket)));
         }
         Ok((Self::refresh(iface, previous)?, None))
     }
 
     pub async fn connect(&self, iface: &str, to: SocketAddrV4) -> Result<TcpStream> {
-        self.bind_tcp(iface, libc::AF_LINK)?.1.connect(to).await
+        Self::bind_tcp(self.index, iface, libc::AF_LINK)?
+            .1
+            .connect(to)
+            .await
     }
 }
 
@@ -309,7 +314,12 @@ mod tests {
     #[tokio::test]
     async fn prepared_dial_rechecks_the_egress_and_rejects_stale_names() -> Result<()> {
         let (old, first) = Interface::prepare("lo0", None)?;
-        assert!(first.is_none());
+        let first = first.context("first dial was not prepared")?;
+        assert_eq!(
+            SockRef::from(&first.socket).device_index_v4()?,
+            Some(old.index)
+        );
+        drop(first);
         assert!(Interface::prepare("missing-test", Some(&old)).is_err());
         let (current, next) = Interface::prepare("lo0", Some(&old))?;
         assert!(current == old);

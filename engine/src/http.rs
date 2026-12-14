@@ -71,18 +71,31 @@ pub struct Pool {
 impl Pool {
     pub(super) const MAX_IDLE: usize = 128;
 
-    fn take(&mut self, p: &Plan, engine: &Engine) -> Option<Entry> {
-        let now = Instant::now();
+    fn retain_live(&mut self, now: Instant, mut keep: impl FnMut(usize, &Entry) -> bool) {
+        let mut kept = 0;
         self.entries.retain(|e| {
-            now < e.until
-                && !e.tx.is_closed()
-                && (!e.matches(p.line, &p.host, p.port) || p.ips.as_slice().contains(&e.ip))
+            if now >= e.until || e.tx.is_closed() || !keep(kept, e) {
+                return false;
+            }
+            kept += 1;
+            true
         });
-        let at = self
-            .entries
-            .iter()
-            .rposition(|e| e.matches(p.line, &p.host, p.port) && e.tx.is_ready())?;
-        let entry = self.entries.remove(at)?;
+    }
+
+    fn take(&mut self, p: &Plan, engine: &Engine) -> Option<Entry> {
+        let mut ready = None;
+        self.retain_live(Instant::now(), |index, e| {
+            if e.matches(p.line, &p.host, p.port) {
+                if !p.ips.as_slice().contains(&e.ip) {
+                    return false;
+                }
+                if e.tx.is_ready() {
+                    ready = Some(index);
+                }
+            }
+            true
+        });
+        let entry = self.entries.remove(ready?)?;
         if engine.current_link(p.line, &entry.link) {
             return Some(entry);
         }
@@ -94,16 +107,19 @@ impl Pool {
             return;
         }
         let now = Instant::now();
-        self.entries.retain(|e| now < e.until && !e.tx.is_closed());
-        if let Some((i, _)) = self
-            .entries
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, e)| e.matches(entry.line, &entry.host, entry.port))
-            .nth(7)
-        {
-            self.entries.remove(i);
+        let mut oldest = 0;
+        let mut matching = 0;
+        self.retain_live(now, |index, e| {
+            if e.matches(entry.line, &entry.host, entry.port) {
+                if matching == 0 {
+                    oldest = index;
+                }
+                matching += 1;
+            }
+            true
+        });
+        if matching >= 8 {
+            self.entries.remove(oldest);
         } else if self.entries.len() >= self.limit {
             self.entries.pop_front();
         }
@@ -433,6 +449,51 @@ mod tests {
         h.clear();
         h.insert(header::CONNECTION, "keep-alive, Close".parse().unwrap());
         assert!(peer_limit(&h, max).is_zero());
+    }
+
+    #[tokio::test]
+    async fn eviction_counts_only_live_connections_for_the_same_destination() -> Result<()> {
+        let mut pool = Pool {
+            limit: 12,
+            ..Default::default()
+        };
+        let link = Rc::new(Interface::read("lo0")?);
+        let mut peers = vec![];
+        let ttl = Duration::from_secs(60);
+        for port in 1..=11 {
+            let (a, b) = tokio::io::duplex(128);
+            let (tx, conn) = http1::handshake(TokioIo::new(a)).await?;
+            peers.push((b, conn));
+            let source = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            let entry = Entry {
+                tx,
+                host: "cache.test".into(),
+                port: 80,
+                line: if port == 2 {
+                    Line::Foreign
+                } else {
+                    Line::Domestic
+                },
+                source,
+                dest: source,
+                ip: Ipv4Addr::LOCALHOST,
+                link: link.clone(),
+                peer_limit: ttl,
+                until: Instant::now(),
+            };
+            pool.save(entry, ttl);
+            if port == 1 {
+                pool.entries[0].until = Instant::now();
+            }
+        }
+        assert_eq!(
+            pool.entries
+                .iter()
+                .map(|e| e.source.port())
+                .collect::<Vec<_>>(),
+            [2, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
+        Ok(())
     }
 
     #[tokio::test]

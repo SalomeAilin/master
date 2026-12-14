@@ -137,6 +137,13 @@ fn validate(entries: impl Iterator<Item = impl AsRef<str>>, allow_v6: bool) -> R
 
 pub(crate) fn prefixes(data: &[u8]) -> Result<Vec<Prefix>> {
     let mut list = Vec::new();
+    append_prefixes(data, &mut list)?;
+    list.sort_unstable();
+    list.dedup();
+    Ok(list)
+}
+
+pub(crate) fn append_prefixes(data: &[u8], list: &mut Vec<Prefix>) -> Result<()> {
     for line in std::str::from_utf8(data)?.lines() {
         let text = line.split('#').next().unwrap_or("").trim();
         if !text.is_empty() {
@@ -144,9 +151,7 @@ pub(crate) fn prefixes(data: &[u8]) -> Result<Vec<Prefix>> {
             list.push(prefix(ip.octets(), bits));
         }
     }
-    list.sort_unstable();
-    list.dedup();
-    Ok(list)
+    Ok(())
 }
 
 fn gaps(out: &mut Vec<Prefix>, mut start: u64, end: u64) {

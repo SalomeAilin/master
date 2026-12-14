@@ -1,7 +1,8 @@
 use crate::config::{Line, ParseText, checked};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, de};
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::LazyLock;
 
 #[derive(Default)]
 pub(crate) struct NameList {
@@ -10,7 +11,7 @@ pub(crate) struct NameList {
 }
 
 impl NameList {
-    fn push(&mut self, value: &str) -> Result<()> {
+    pub(crate) fn push(&mut self, value: &str) -> Result<()> {
         let name = checked(value)?;
         self.bytes.push(name.len() as u8);
         let start = self.bytes.len();
@@ -66,33 +67,63 @@ impl<'de> Deserialize<'de> for NameList {
     }
 }
 
+static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+
+#[inline]
+fn digest(state: &RandomState, bytes: &[u8]) -> usize {
+    let mut hasher = state.build_hasher();
+    hasher.write(bytes);
+    hasher.finish() as usize
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NameKey<'a> {
+    bytes: &'a [u8],
+    hash: usize,
+}
+
+impl<'a> NameKey<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            hash: digest(&HASH, bytes),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Names {
-    hash: RandomState,
-    slots: Box<[u32]>,
+    slots: Box<[[u8; 3]]>,
     bytes: Vec<u8>,
+    lengths: u64,
 }
 
 impl Names {
+    fn length_bit(len: usize) -> u64 {
+        1u64.wrapping_shl(len as u32)
+    }
+
     pub fn build(NameList { count, bytes }: NameList) -> Result<Self> {
         if count == 0 {
             return Ok(Self::default());
         }
-        ensure!(u32::try_from(bytes.len()).is_ok(), "name table too large");
+        ensure!(bytes.len() <= 1 << 24, "name table too large");
         let mut table = Self {
-            hash: RandomState::new(),
-            slots: vec![0; count + count.div_ceil(3)].into_boxed_slice(),
+            slots: vec![[0; 3]; count + count.div_ceil(3)].into_boxed_slice(),
             bytes,
+            lengths: 0,
         };
         let (mut read, mut write) = (0, 0);
         while read < table.bytes.len() {
-            let end = read + 1 + usize::from(table.bytes[read]);
-            let slot = table.slot(&table.bytes[read + 1..end]);
-            if table.slots[slot] == 0 {
+            let len = usize::from(table.bytes[read]);
+            let end = read + 1 + len;
+            table.lengths |= Self::length_bit(len);
+            let slot = table.slot(NameKey::new(&table.bytes[read + 1..end]));
+            if table.slots[slot] == [0; 3] {
                 if read != write {
                     table.bytes.copy_within(read..end, write);
                 }
-                table.slots[slot] = (write + 1) as u32;
+                table.slots[slot].copy_from_slice(&(write + 1).to_le_bytes()[..3]);
                 write += end - read;
             }
             read = end;
@@ -107,15 +138,26 @@ impl Names {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        !self.is_empty() && self.slots[self.slot(name.as_bytes())] != 0
+        self.lengths & Self::length_bit(name.len()) != 0
+            && self.slots[self.slot(NameKey::new(name.as_bytes()))] != [0; 3]
     }
 
-    fn slot(&self, name: &[u8]) -> usize {
-        let mut i = self.hash.hash_one(name) as usize % self.slots.len();
-        while self.slots[i] != 0 {
-            let start = self.slots[i] as usize;
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|&&s| s != [0; 3]).count()
+    }
+
+    pub fn has(&self, key: NameKey<'_>) -> bool {
+        self.lengths & Self::length_bit(key.bytes.len()) != 0
+            && self.slots[self.slot(key)] != [0; 3]
+    }
+
+    fn slot(&self, key: NameKey<'_>) -> usize {
+        let mut i = key.hash % self.slots.len();
+        while self.slots[i] != [0; 3] {
+            let [a, b, c] = self.slots[i];
+            let start = u32::from_le_bytes([a, b, c, 0]) as usize;
             let len = self.bytes[start - 1] as usize;
-            if self.bytes[start..start + len] == *name {
+            if self.bytes[start..start + len] == *key.bytes {
                 break;
             }
             i += 1;
@@ -137,7 +179,7 @@ pub(super) struct Decisions {
 impl Default for Decisions {
     fn default() -> Self {
         Self {
-            hash: RandomState::new(),
+            hash: HASH.clone(),
             buckets: vec![[None, None]; 256].into_boxed_slice(),
         }
     }
@@ -147,9 +189,14 @@ impl Decisions {
     pub fn clear(&mut self) {
         self.buckets.fill([None, None]);
     }
-    pub fn resolve(&mut self, name: &str, lookup: impl FnOnce() -> Option<Line>) -> Option<Line> {
-        let i = self.hash.hash_one(name) as u8 as usize;
-        let pair = &mut self.buckets[i];
+    pub fn resolve(
+        &mut self,
+        name: &str,
+        lookup: impl FnOnce(NameKey<'_>) -> Option<Line>,
+    ) -> Option<Line> {
+        let bytes = name.as_bytes();
+        let hash = digest(&self.hash, bytes);
+        let pair = &mut self.buckets[hash & 255];
         if let Some((key, line)) = &pair[0]
             && key.as_ref() == name
         {
@@ -162,7 +209,7 @@ impl Decisions {
             pair.swap(0, 1);
             return hit;
         }
-        let decision = lookup();
+        let decision = lookup(NameKey { bytes, hash });
         pair[1] = pair[0].replace((name.into(), decision));
         decision
     }
@@ -171,6 +218,26 @@ impl Decisions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_length_bits_still_require_the_whole_domain() -> Result<()> {
+        let long = format!("{}.x", "a".repeat(63));
+        let mut input = NameList::default();
+        input.push("x")?;
+        input.push(&long)?;
+        let table = Names::build(input)?;
+        assert_eq!(table.lengths.count_ones(), 1);
+        for (name, expected) in [
+            ("x", true),
+            ("a", false),
+            (&long, true),
+            (&long[2..], false),
+        ] {
+            assert_eq!(table.contains(name), expected);
+            assert_eq!(table.has(NameKey::new(name.as_bytes())), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn compacted_entries_survive_overlapping_moves_and_adjacent_lists() -> Result<()> {
@@ -222,18 +289,18 @@ mod tests {
         let mut cache = Decisions::default();
         let keys: Vec<_> = (0..)
             .map(|i| format!("key{i}"))
-            .filter(|k| cache.hash.hash_one(k) as u8 == 0)
+            .filter(|k| NameKey::new(k.as_bytes()).hash as u8 == 0)
             .take(3)
             .collect();
         let f = Some(Line::Foreign);
         let d = Some(Line::Domestic);
-        assert_eq!(cache.resolve(&keys[0], || f), f);
-        assert_eq!(cache.resolve(&keys[1], || d), d);
-        assert_eq!(cache.resolve(&keys[0], || panic!()), f);
-        assert_eq!(cache.resolve(&keys[2], || None), None);
-        assert_eq!(cache.resolve(&keys[0], || panic!()), f);
-        assert_eq!(cache.resolve(&keys[2], || panic!()), None);
+        assert_eq!(cache.resolve(&keys[0], |_| f), f);
+        assert_eq!(cache.resolve(&keys[1], |_| d), d);
+        assert_eq!(cache.resolve(&keys[0], |_| panic!()), f);
+        assert_eq!(cache.resolve(&keys[2], |_| None), None);
+        assert_eq!(cache.resolve(&keys[0], |_| panic!()), f);
+        assert_eq!(cache.resolve(&keys[2], |_| panic!()), None);
         cache.clear();
-        assert_eq!(cache.resolve(&keys[2], || d), d);
+        assert_eq!(cache.resolve(&keys[2], |_| d), d);
     }
 }

@@ -666,10 +666,12 @@ impl Policy {
         if self.signature != Some(current) {
             self.signature = None;
             let mut ranges = crate::rules::Ranges::default();
+            let mut buf = crate::config::InputBuffer::new(4 << 20)?;
             for file in paths {
-                let data = load(file, 4 << 20, None)?;
+                let (input, _) = open_input(Path::new(file), 4 << 20, None)?;
+                let data = buf.read(input, "file exceeds limit")?;
                 ensure!(data.is_ascii(), "non-ASCII policy");
-                ranges.0.extend(addresses::prefixes(&data)?);
+                addresses::append_prefixes(data, &mut ranges.0)?;
             }
             ensure!(sig()? == current, "policy changed during read");
             ranges.merge();

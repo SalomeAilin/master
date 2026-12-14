@@ -22,12 +22,14 @@ const REQUIRED: [&str; 8] = [
     "local-service",
 ];
 
+type Servers = smallvec::SmallVec<[Ipv4Addr; 2]>;
+
 #[derive(Debug)]
 struct Policy {
     port: u16,
     listen: Vec<Ipv4Addr>,
-    servers: Vec<Ipv4Addr>,
-    domains: HashMap<String, Vec<Ipv4Addr>>,
+    servers: Servers,
+    domains: HashMap<Box<str>, Servers>,
     cache_entries: u32,
     max_ttl: u32,
     cache_ttl: u32,
@@ -78,7 +80,7 @@ impl Policy {
         let mut c = Self {
             port: 53,
             listen: vec![],
-            servers: vec![],
+            servers: Servers::new(),
             domains: HashMap::new(),
             cache_entries: 150,
             max_ttl: 3600,
@@ -132,7 +134,7 @@ impl Policy {
                         let (name, addr) = pair.split_once('/').context("missing DNS upstream")?;
                         (
                             c.domains
-                                .entry(domain(name)?.to_ascii_lowercase())
+                                .entry(domain(name)?.to_ascii_lowercase().into_boxed_str())
                                 .or_default(),
                             addr,
                         )
@@ -234,13 +236,13 @@ pub fn check(mut args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn installed(path: &Path, dns: Ipv4Addr) -> Result<()> {
+pub(crate) fn installed(path: &Path, dns: Ipv4Addr) -> Result<PathBuf> {
     let c = Policy::load(path)?;
     ensure!(
         c.port == 53 && c.listen == [Ipv4Addr::LOCALHOST, dns],
         "native DNS listener mismatch"
     );
-    Ok(())
+    Ok(c.query_log)
 }
 
 #[cfg(test)]
@@ -300,6 +302,21 @@ max-cache-ttl=60
                 assert!(config.select(name)?.1, "{name}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_servers_preserve_lookup_order_when_a_third_upstream_is_added() -> Result<()> {
+        let p = Policy::parse(&format!(
+            "{FIXTURE}server=/CN/1.1.1.1\nserver=/cn/223.5.5.5\nserver=/cn/8.8.8.8\n"
+        ))?;
+        let (servers, domestic) = p.select("host.cn")?;
+        assert!(domestic);
+        assert_eq!(
+            servers,
+            ["223.5.5.5", "1.1.1.1", "8.8.8.8"].map(|v| v.parse::<Ipv4Addr>().unwrap())
+        );
+        assert_eq!(p.select("example.cn")?.0.len(), 1);
         Ok(())
     }
 

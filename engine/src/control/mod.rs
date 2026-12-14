@@ -140,8 +140,7 @@ fn directory(path: &Path) -> Result<()> {
     );
     Ok(())
 }
-fn load(path: impl AsRef<Path>, limit: u64, trusted: Option<(u32, u32)>) -> Result<Vec<u8>> {
-    let path = path.as_ref();
+fn open_input(path: &Path, limit: u64, trusted: Option<(u32, u32)>) -> Result<(File, usize)> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(PRIVATE)
@@ -156,7 +155,11 @@ fn load(path: impl AsRef<Path>, limit: u64, trusted: Option<(u32, u32)>) -> Resu
     if let Some((mode, owner)) = trusted {
         regular(&m, mode, owner)?;
     }
-    let mut buf = Vec::with_capacity(m.len() as usize);
+    Ok((f, m.len() as usize))
+}
+fn load(path: impl AsRef<Path>, limit: u64, trusted: Option<(u32, u32)>) -> Result<Vec<u8>> {
+    let (f, len) = open_input(path.as_ref(), limit, trusted)?;
+    let mut buf = Vec::with_capacity(len);
     f.take(limit + 1).read_to_end(&mut buf)?;
     ensure!(buf.len() as u64 <= limit, "file exceeds limit");
     Ok(buf)

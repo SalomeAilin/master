@@ -1,7 +1,7 @@
 use crate::{
     config::{Config, Domains, InputBuffer, Kind, Line, ParseText},
     dns::Ips,
-    names::{Decisions, NameList, Names},
+    names::{Decisions, NameKey, NameList, Names},
 };
 use anyhow::{Context, Result, ensure};
 use regex::bytes::{RegexSet, RegexSetBuilder};
@@ -221,18 +221,45 @@ impl Set {
     fn load(kind: Kind, path: &Path, buf: &mut InputBuffer) -> Result<Self> {
         Self::parse(kind, buf.read(open_rules(path)?.0, "oversized rule file")?)
     }
+    fn select<'a>(name: &'a str, mut key: NameKey<'a>, sets: &[(&Self, Line)]) -> Option<Line> {
+        let mut best = sets.len();
+        let mut rest = name;
+        loop {
+            if let Some(i) = sets[..best].iter().position(|(set, _)| {
+                set.suffix.has(key) || rest.len() == name.len() && set.exact.has(key)
+            }) {
+                best = i;
+                if best == 0 {
+                    return Some(sets[0].1);
+                }
+            }
+            let Some((_, suffix)) = rest.split_once('.') else {
+                break;
+            };
+            rest = suffix;
+            key = NameKey::new(rest.as_bytes());
+        }
+        sets[..best]
+            .iter()
+            .find(|(set, _)| {
+                set.keywords.iter().any(|w| name.contains(w))
+                    || set
+                        .regex
+                        .as_ref()
+                        .is_some_and(|r| r.is_match(name.as_bytes()))
+            })
+            .or_else(|| sets.get(best))
+            .map(|(_, line)| *line)
+    }
+
+    #[cfg(test)]
     fn matches(&self, name: &str) -> bool {
-        self.exact.contains(name)
-            || self.suffix.contains(name)
-            || !self.suffix.is_empty()
-                && name
-                    .match_indices('.')
-                    .any(|(i, _)| self.suffix.contains(&name[i + 1..]))
-            || self.keywords.iter().any(|w| name.contains(w))
-            || self
-                .regex
-                .as_ref()
-                .is_some_and(|r| r.is_match(name.as_bytes()))
+        Self::select(
+            name,
+            NameKey::new(name.as_bytes()),
+            &[(self, Line::Domestic)],
+        )
+        .is_some()
     }
 }
 
@@ -376,15 +403,17 @@ impl Rules {
         Ok(())
     }
     pub fn domain(&mut self, name: &str) -> Option<Line> {
-        self.names.resolve(name, || {
-            [
-                (&self.protected, Line::Foreign),
-                (&self.local, Line::Domestic),
-                (&self.foreign, Line::Foreign),
-                (&self.domestic, Line::Domestic),
-            ]
-            .into_iter()
-            .find_map(|(s, l)| s.matches(name).then_some(l))
+        self.names.resolve(name, |key| {
+            Set::select(
+                name,
+                key,
+                &[
+                    (&self.protected, Line::Foreign),
+                    (&self.local, Line::Domestic),
+                    (&self.foreign, Line::Foreign),
+                    (&self.domestic, Line::Domestic),
+                ],
+            )
         })
     }
     pub fn prime_policy(&mut self) {
@@ -431,6 +460,48 @@ impl Rules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorter_suffix_and_pattern_priority_survive_single_pass_lookup() -> Result<()> {
+        let protected = Set::parse(
+            Kind::Foreign,
+            br#"{"version":2,"rules":[{
+            "domain_suffix":["safe.test"],"domain_keyword":["guarded"],
+            "domain_regex":["^lock[0-9]+\\."]}]}"#,
+        )?;
+        let local = Set::parse(
+            Kind::Domestic,
+            br#"{"version":2,"rules":[{
+            "domain":["x.safe.test","exact.test"],"domain_suffix":["local.test"]}]}"#,
+        )?;
+        let foreign = Set::parse(
+            Kind::Foreign,
+            br#"{"version":2,"rules":[{
+            "domain_suffix":["x.local.test","exact.test"]}]}"#,
+        )?;
+        let sets = [
+            (&protected, Line::Foreign),
+            (&local, Line::Domestic),
+            (&foreign, Line::Foreign),
+        ];
+        for (name, expected) in [
+            ("x.safe.test", Some(Line::Foreign)),
+            ("not-safe.test", None),
+            ("guarded.local.test", Some(Line::Foreign)),
+            ("lock7.local.test", Some(Line::Foreign)),
+            ("x.local.test", Some(Line::Domestic)),
+            ("sub.x.local.test", Some(Line::Domestic)),
+            ("exact.test", Some(Line::Domestic)),
+            ("sub.exact.test", Some(Line::Foreign)),
+        ] {
+            assert_eq!(
+                Set::select(name, NameKey::new(name.as_bytes()), &sets),
+                expected,
+                "{name}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn replacing_one_set_preserves_precedence_and_invalidates_prior_decisions() -> Result<()> {

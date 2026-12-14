@@ -161,10 +161,14 @@ impl Service {
         }
         if self.version == 2 {
             trusted(BIN, 0o755)?;
-            crate::dns_policy::installed(Path::new(DNS), self.routes.dns)?;
-        } else {
-            trusted(EXTERNAL, 0o555)?;
+            let log = crate::dns_policy::installed(Path::new(DNS), self.routes.dns)?;
+            ensure!(
+                self.routes.wired_ip == self.routes.dns && log.as_os_str() == QUERY,
+                "DNS observer settings differ from service"
+            );
+            return Ok(());
         }
+        trusted(EXTERNAL, 0o555)?;
         let raw = fs::read_to_string(DNS)?;
         let mut options = raw
             .lines()

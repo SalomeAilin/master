@@ -197,7 +197,6 @@ impl Engine {
     }
 
     pub async fn resolve<'a>(&self, id: u64, name: &'a str, port: u16) -> Result<Plan<'a>> {
-        ensure!(port != 0, "invalid destination port");
         self.resolve_host(id, Host::parse(name)?, port).await
     }
 
@@ -208,7 +207,11 @@ impl Engine {
         port: u16,
     ) -> Result<Plan<'a>> {
         ensure!(port != 0, "invalid destination port");
-        let ip = host.parse::<Ipv4Addr>().ok();
+        let ip = if host.as_bytes()[0].is_ascii_digit() {
+            host.parse::<Ipv4Addr>().ok()
+        } else {
+            None
+        };
         let line = if ip.is_none() {
             self.rules.borrow_mut().domain(&host)
         } else {

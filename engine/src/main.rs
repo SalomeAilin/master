@@ -95,8 +95,9 @@ fn parse(cmd: &str, mut args: impl Iterator<Item = String>) -> Result<Options> {
 
 fn proxy_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     Builder::new_current_thread()
+        .event_interval(8)
         .max_io_events_per_tick(512)
-        .max_io_events_per_busy_tick(64)
+        .max_io_events_per_busy_tick(128)
         .enable_all()
         .build()
 }
