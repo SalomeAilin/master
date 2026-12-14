@@ -76,7 +76,7 @@ struct Session {
 
 #[derive(Default)]
 struct Sessions {
-    idle: RefCell<Option<Session>>,
+    idle: RefCell<smallvec::SmallVec<[Session; 1]>>,
     opening: Mutex<()>,
     single_until: Cell<Option<Instant>>,
 }
@@ -129,29 +129,43 @@ impl Session {
 
 impl Sessions {
     fn take(&self, link: &Interface) -> Option<Session> {
-        let session = self.idle.take()?;
-        if session.used.elapsed() >= REUSE || *session.link != *link {
-            return None;
-        }
-        match &session.channel {
-            DnsChannel::Single(tx) if tx.is_ready() => Some(session),
-            DnsChannel::Shared(tx) if tx.is_ready() => {
-                self.idle.replace(session.shared());
-                Some(session)
+        let mut idle = self.idle.borrow_mut();
+        let now = Instant::now();
+        idle.retain(|s| *s.link == *link && now.duration_since(s.used) < REUSE && !s.closed());
+        while let Some(s) = idle.last() {
+            match &s.channel {
+                DnsChannel::Shared(tx) if tx.is_ready() => return s.shared(),
+                DnsChannel::Single(tx) if tx.is_ready() => return idle.pop(),
+                _ => {
+                    idle.pop();
+                }
             }
-            _ => None,
         }
+        None
     }
 
     fn finish(&self, mut s: Session) {
-        let mut slot = self.idle.borrow_mut();
+        let mut idle = self.idle.borrow_mut();
         match &s.channel {
-            DnsChannel::Single(tx) if !tx.is_closed() && slot.is_none() => {
+            DnsChannel::Single(tx) if !tx.is_closed() => {
+                if let Some(other) = idle.last()
+                    && (*other.link != *s.link || matches!(other.channel, DnsChannel::Shared(_)))
+                {
+                    return;
+                }
+                let limit = if self.single_until.get().is_some() {
+                    8
+                } else {
+                    1
+                };
+                if idle.len() >= limit {
+                    idle.remove(0);
+                }
                 s.used = Instant::now();
-                *slot = Some(s);
+                idle.push(s);
             }
             DnsChannel::Shared(_) => {
-                if let Some(c) = slot.as_mut()
+                if let Some(c) = idle.last_mut()
                     && Rc::ptr_eq(&c.link, &s.link)
                 {
                     c.used = Instant::now();
@@ -164,7 +178,7 @@ impl Sessions {
     fn discard(&self, s: &Session) {
         self.idle
             .borrow_mut()
-            .take_if(|v| Rc::ptr_eq(&s.link, &v.link));
+            .retain(|v| !Rc::ptr_eq(&s.link, &v.link) || (v.used > s.used && !v.closed()));
     }
 
     async fn acquire(
@@ -197,7 +211,8 @@ impl Sessions {
             used: Instant::now(),
         };
         if let Some(shared) = s.shared() {
-            self.idle.replace(Some(shared));
+            self.single_until.set(None);
+            self.idle.replace(smallvec::smallvec![shared]);
         } else if guard.is_some() {
             self.single_until.set(Some(Instant::now() + REUSE));
         }
@@ -444,13 +459,7 @@ impl Outbound {
         {
             return;
         }
-        let Some(s) = self
-            .sessions
-            .idle
-            .borrow()
-            .as_ref()
-            .and_then(Session::shared)
-        else {
+        let Some(s) = self.sessions.idle.borrow().last().and_then(Session::shared) else {
             return;
         };
         if s.closed() || s.used.elapsed() >= REUSE {
@@ -470,7 +479,7 @@ impl Outbound {
                 .sessions
                 .idle
                 .borrow()
-                .as_ref()
+                .last()
                 .is_some_and(|v| Rc::ptr_eq(&s.link, &v.link));
             if same
                 && current == Some(until)

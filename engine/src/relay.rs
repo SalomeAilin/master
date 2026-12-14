@@ -1,3 +1,4 @@
+use crate::nodes::Feedback;
 use std::{
     future::poll_fn,
     io,
@@ -105,17 +106,30 @@ impl Direction {
 const IDLE: Duration = Duration::from_secs(300);
 const LINGER: Duration = Duration::from_secs(30);
 
-pub async fn tunnel(client: BufReader<TcpStream>, mut upstream: TcpStream) -> io::Result<()> {
+pub async fn tunnel(
+    client: BufReader<TcpStream>,
+    mut upstream: TcpStream,
+    feedback: Option<Feedback>,
+) -> io::Result<()> {
     let first = client.buffer().to_vec();
     let mut stream = client.into_inner();
-    transfer(stream.split(), upstream.split(), first, IDLE, LINGER).await
+    transfer(
+        stream.split(),
+        upstream.split(),
+        first,
+        IDLE,
+        LINGER,
+        feedback,
+    )
+    .await
 }
 
 pub async fn relay(
     client: (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
     upstream: (impl AsyncRead + Unpin, impl AsyncWrite + Unpin),
+    feedback: Option<Feedback>,
 ) -> io::Result<()> {
-    transfer(client, upstream, Vec::new(), IDLE, LINGER).await
+    transfer(client, upstream, Vec::new(), IDLE, LINGER, feedback).await
 }
 
 async fn transfer(
@@ -124,6 +138,7 @@ async fn transfer(
     first: Vec<u8>,
     idle: Duration,
     linger: Duration,
+    mut feedback: Option<Feedback>,
 ) -> io::Result<()> {
     let mut upload = Direction {
         pending: first,
@@ -134,10 +149,24 @@ async fn transfer(
     let timer = sleep_until(moved + idle);
     tokio::pin!(timer);
     let mut half = None;
+    let mut uploaded = false;
     poll_fn(|cx| {
+        let before = moved;
         let sent = upload.poll(cx, &mut ar, &mut bw, &mut moved)?.is_ready();
         let upload_end = (sent && half.is_none()).then(Instant::now);
+        let last_write = moved;
         let received = download.poll(cx, &mut br, &mut aw, &mut moved)?.is_ready();
+        if feedback.is_some() {
+            uploaded |= last_write > before;
+            if sent || received || !upload.pending.is_empty() || !download.pending.is_empty() {
+                feedback = None;
+            } else if moved > last_write
+                && let Some(sample) = feedback.take()
+                && uploaded
+            {
+                sample.first_reply(moved - last_write);
+            }
+        }
         if sent && received {
             return Poll::Ready(Ok(()));
         }
@@ -218,22 +247,26 @@ mod tests {
         let (mut client, a) = duplex(32);
         let (b, mut peer) = duplex(32);
         let limit = Duration::from_millis(80);
-        let task = tokio::spawn(transfer(
+        let task = transfer(
             tokio::io::split(a),
             tokio::io::split(b),
             Vec::new(),
             limit,
             limit,
-        ));
-        client.write_all(b"a").await.unwrap();
-        assert_eq!(peer.read_u8().await.unwrap(), b'a');
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        peer.write_all(b"b").await.unwrap();
-        assert_eq!(client.read_u8().await.unwrap(), b'b');
-        let end = tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap();
+            None,
+        );
+        let run = async {
+            client.write_all(b"a").await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), b'a');
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            peer.write_all(b"b").await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), b'b');
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (end, _) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(task, run) })
+                .await
+                .unwrap();
         assert_eq!(end.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
@@ -289,7 +322,7 @@ mod tests {
                 assert!(received.iter().eq(body.iter().rev()));
             };
             let (r, _, _) = tokio::join!(
-                relay(tokio::io::split(a), tokio::io::split(b)),
+                relay(tokio::io::split(a), tokio::io::split(b), None),
                 remote,
                 local
             );
@@ -321,6 +354,7 @@ mod tests {
                     Vec::new(),
                     idle,
                     limit,
+                    None,
                 ),
             )
             .await

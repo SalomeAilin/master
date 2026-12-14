@@ -50,6 +50,9 @@ async fn mock_dns(
             let mut msg = decode(&req.into_body().collect().await?.to_bytes())?;
             let name = msg.queries()[0].name().clone();
             let n = calls.fetch_add(1, SeqCst);
+            if name.to_ascii() == "stalled.test." {
+                std::future::pending::<()>().await;
+            }
             if let Some(gate) = gate {
                 gate.wait().await;
             }
@@ -136,30 +139,30 @@ async fn http1_fallback_is_exclusive_and_never_uses_a_closed_stream() -> Result<
                     mock_dns(false, calls.clone(), None).await
                 })
                 .await?;
-            assert!(!cached && r.sessions.idle.borrow().is_none());
+            assert!(!cached && r.sessions.idle.borrow().is_empty());
             r.sessions.finish(s);
             r.lookup("first.test").await?;
             r.lookup("other.test").await?;
             assert_eq!(calls.load(SeqCst), 2);
             let d = &r.sessions;
-            d.idle.borrow_mut().as_mut().unwrap().used = Instant::now() - REUSE;
+            d.idle.borrow_mut().last_mut().unwrap().used = Instant::now() - REUSE;
             let (s, reused) = d
                 .acquire("lo0", true, async |_, negotiate| {
                     assert!(!negotiate);
                     mock_dns(false, calls.clone(), None).await
                 })
                 .await?;
-            assert!(!reused && d.idle.borrow().is_none());
+            assert!(!reused && d.idle.borrow().is_empty());
             drop(s);
             let (client, server) = tokio::io::duplex(512);
             let closed = dns_channel(client, Some(b"http/1.1")).await?;
             drop(server);
             tokio::task::yield_now().await;
-            d.idle.replace(Some(Session {
+            d.idle.borrow_mut().push(Session {
                 link: Rc::new(Interface::read("lo0")?),
                 used: Instant::now(),
                 channel: closed,
-            }));
+            });
             assert!(d.take(&Interface::read("lo0")?).is_none());
             assert!(
                 dns_channel(tokio::io::duplex(128).0, Some(b"unknown"))
@@ -181,6 +184,76 @@ async fn prime(r: &Outbound, gate: Option<Arc<Barrier>>) -> Result<Arc<AtomicUsi
         .await?;
     assert!(!reused);
     Ok(count)
+}
+
+#[tokio::test]
+async fn h1_bursts_reuse_exclusive_slots_but_h2_takes_precedence() -> Result<()> {
+    LocalSet::new()
+        .run_until(async {
+            let sessions = Sessions::default();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let opens = Cell::new(0);
+            let mut batch = Vec::new();
+            for size in [10, 8] {
+                for _ in 0..size {
+                    let (s, reused) = sessions
+                        .acquire("lo0", true, async |_, _| {
+                            opens.set(opens.get() + 1);
+                            mock_dns(false, calls.clone(), None).await
+                        })
+                        .await?;
+                    assert_eq!(reused, size == 8);
+                    batch.push(s);
+                }
+                for s in batch.drain(..) {
+                    sessions.finish(s)
+                }
+                assert_eq!(sessions.idle.borrow().len(), 8);
+            }
+            assert_eq!(opens.get(), 10);
+            let late = sessions.take(&Interface::read("lo0")?).unwrap();
+            sessions.idle.borrow_mut().clear();
+            sessions.single_until.set(None);
+            let (fresh, _) = sessions
+                .acquire("lo0", true, async |_, _| {
+                    mock_dns(true, calls.clone(), None).await
+                })
+                .await?;
+            sessions.finish(late);
+            let id = sessions.take(&Interface::read("lo0")?).unwrap();
+            assert!(Rc::ptr_eq(&id.link, &fresh.link));
+            assert!(id.shared().is_some());
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn one_timed_out_query_keeps_a_shared_connection_that_made_progress() -> Result<()> {
+    LocalSet::new()
+        .run_until(async {
+            let r = fixture()?;
+            let calls = prime(&r, None).await?;
+            let before = r.sessions.take(&Interface::read("lo0")?).unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            let (slow, live) = tokio::join!(
+                r.query("stalled.test", None, deadline),
+                timeout(Duration::from_secs(1), async {
+                    while calls.load(SeqCst) == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                    r.lookup("alive.test").await
+                })
+            );
+            assert!(slow.unwrap_err().is::<tokio::time::error::Elapsed>());
+            live??;
+            let new = r.sessions.take(&Interface::read("lo0")?).unwrap();
+            assert!(Rc::ptr_eq(&new.link, &before.link));
+            r.lookup("next.test").await?;
+            assert_eq!(calls.load(SeqCst), 3);
+            Ok(())
+        })
+        .await
 }
 
 #[tokio::test]
@@ -268,11 +341,11 @@ async fn failed_session_cannot_discard_its_replacement() -> Result<()> {
             let r = fixture()?;
             let gate = Arc::new(Barrier::new(2));
             let _ = prime(&r, Some(gate)).await?;
-            let old = r.sessions.idle.borrow().as_ref().unwrap().shared().unwrap();
+            let old = r.sessions.idle.borrow().last().unwrap().shared().unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
             let e = r.query("timeout.test", None, deadline).await.unwrap_err();
             assert!(e.is::<tokio::time::error::Elapsed>());
-            assert!(r.sessions.idle.borrow().is_none());
+            assert!(r.sessions.idle.borrow().is_empty());
             let count = prime(&r, None).await?;
             r.sessions.discard(&old);
             assert!(r.lookup("other.test").await.is_ok());

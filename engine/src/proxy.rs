@@ -3,7 +3,8 @@ use crate::{
     dns::{Ips, Outbound, validate},
     http::Pool,
     logs::{Event, Log},
-    net, nodes,
+    net,
+    nodes::{self, Connected},
     relay::tunnel,
     rules::Rules,
 };
@@ -110,12 +111,6 @@ pub struct Plan<'a> {
     pub ips: Ips,
 }
 
-pub struct Connected {
-    pub stream: TcpStream,
-    pub source: SocketAddr,
-    pub destination: SocketAddr,
-}
-
 fn accept_backoff(errno: Option<i32>, failures: usize) -> Option<(i32, Duration)> {
     let errno = errno?;
     let delays = match errno {
@@ -214,9 +209,23 @@ impl Engine {
         })
     }
 
+    pub fn current_link(&self, line: Line, link: &Rc<net::Interface>) -> bool {
+        let out = self.outbound(line);
+        #[cfg(test)]
+        let iface = if self.check_dial.is_some() {
+            "lo0"
+        } else {
+            &out.iface
+        };
+        #[cfg(not(test))]
+        let iface = &out.iface;
+        out.nodes.borrow().current_link(link)
+            && net::Interface::read(iface).is_ok_and(|now| now == **link)
+    }
+
     pub async fn connect(&self, id: u64, p: Plan<'_>) -> Result<Connected> {
         let line = self.outbound(p.line);
-        let (stream, metrics) = nodes::connect(
+        let (socket, metrics) = nodes::connect(
             &line.nodes,
             &line.iface,
             &p.host,
@@ -226,11 +235,6 @@ impl Engine {
             &p.ips,
         )
         .await?;
-        let socket = Connected {
-            source: stream.local_addr()?,
-            destination: stream.peer_addr()?,
-            stream,
-        };
         self.log.emit(Event::Connected {
             id,
             source: socket.source,
@@ -280,7 +284,7 @@ impl Engine {
         &self,
         client: &mut BufReader<TcpStream>,
         from: SocketAddr,
-    ) -> Result<Option<TcpStream>> {
+    ) -> Result<Option<Connected>> {
         let id = self.incoming(from, "socks5");
         let mut data = [0; 255];
         let (name, port) = timeout(Duration::from_secs(10), negotiate(client, &mut data)).await??;
@@ -308,7 +312,7 @@ impl Engine {
         response[4..8].copy_from_slice(&bound.ip().octets());
         response[8..].copy_from_slice(&bound.port().to_be_bytes());
         client.write_all(&response).await?;
-        Ok(Some(socket.stream))
+        Ok(Some(socket))
     }
 
     pub async fn accept(
@@ -369,7 +373,7 @@ impl Engine {
                                 Box::pin(engine.socks(&mut client, from)).await
                             {
                                 drop(handshake);
-                                let _ = tunnel(client, upstream).await;
+                                let _ = tunnel(client, upstream.stream, upstream.feedback).await;
                             }
                         }
                         _ => crate::http::serve(engine, client, from, token, handshake).await,

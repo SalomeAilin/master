@@ -3,7 +3,7 @@ use anyhow::{Result, anyhow};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -17,13 +17,25 @@ const ATTEMPT: Duration = Duration::from_secs(3);
 struct Sample {
     measured: Option<Instant>,
     started: Option<Instant>,
-    rtt: Option<Duration>,
+    tcp_us: u32,
+    jitter_us: u32,
+    reply_us: u32,
+    slow_tcp: bool,
+    slow_reply: bool,
     failures: u8,
 }
 type Ticket = Rc<RefCell<Sample>>;
 type Ranking = smallvec::SmallVec<[Candidate; 2]>;
 
 impl Sample {
+    fn score_us(&self) -> Option<u32> {
+        (self.tcp_us != 0).then_some(self.tcp_us + self.jitter_us + self.reply_us)
+    }
+
+    fn limit(&self) -> u32 {
+        (self.tcp_us / 4).max(1000)
+    }
+
     fn observe(&mut self, start: Instant, end: Instant, ok: bool) {
         if self.started.is_some_and(|prev| start < prev) {
             return;
@@ -31,17 +43,28 @@ impl Sample {
         self.measured = Some(end);
         self.started = Some(start);
         if ok {
-            let t = (end - start).max(Duration::from_nanos(1));
-            self.rtt = Some(self.rtt.map_or(t, |last| {
-                if last < t {
-                    last + (t - last) / 4
+            let us = (end - start).min(BUDGET).as_micros().max(1) as u32;
+            if self.tcp_us == 0 {
+                self.tcp_us = us;
+            } else {
+                let cap = if self.slow_tcp {
+                    self.tcp_us.max(1000)
                 } else {
-                    last - (last - t) / 4
-                }
-            }));
+                    self.limit()
+                };
+                let step = us.min(self.tcp_us + cap);
+                let error = self.tcp_us.abs_diff(step).min(self.limit());
+                self.slow_tcp = us > self.tcp_us + self.limit();
+                self.jitter_us = (6 * self.jitter_us + error) / 8;
+                self.tcp_us = (3 * self.tcp_us + step) / 4;
+            }
             self.failures = 0;
         } else {
-            self.rtt = None;
+            self.tcp_us = 0;
+            self.jitter_us = 0;
+            self.reply_us = 0;
+            self.slow_tcp = false;
+            self.slow_reply = false;
             self.failures = (self.failures + 1).min(3);
         }
     }
@@ -51,6 +74,46 @@ impl Sample {
                 now.saturating_duration_since(at) < Duration::from_secs(30 << (self.failures - 1))
             })
     }
+}
+
+pub struct Feedback {
+    ticket: Ticket,
+    start: Instant,
+}
+
+impl Feedback {
+    pub fn first_reply(self, elapsed: Duration) {
+        let mut sample = self.ticket.borrow_mut();
+        if sample.started != Some(self.start)
+            || sample.failures != 0
+            || self.start.elapsed() >= BUDGET
+            || elapsed >= BUDGET
+        {
+            return;
+        }
+        let excess = (elapsed.as_micros() as u32).saturating_sub(sample.tcp_us);
+        let cap = if sample.slow_reply {
+            sample.tcp_us.max(1000)
+        } else {
+            sample.limit()
+        };
+        let step = excess.min(sample.reply_us + cap);
+        sample.reply_us = if step < sample.reply_us {
+            (sample.reply_us + step) / 2
+        } else {
+            (3 * sample.reply_us + step) / 4
+        };
+        sample.slow_reply = excess > sample.limit();
+    }
+}
+
+pub struct Connected {
+    pub stream: TcpStream,
+    pub source: SocketAddr,
+    pub destination: SocketAddr,
+    pub ip: Ipv4Addr,
+    pub link: Rc<Interface>,
+    pub feedback: Option<Feedback>,
 }
 
 struct History {
@@ -63,7 +126,7 @@ struct History {
 struct Candidate {
     ip: Ipv4Addr,
     sample: Ticket,
-    rank: (bool, Duration),
+    rank: (bool, u32),
 }
 
 impl History {
@@ -123,7 +186,7 @@ impl History {
         self.used = now;
         self.requests += 1;
         self.reconcile(ips, now);
-        let mut best_rank = (true, Duration::MAX);
+        let mut best_rank = (true, u32::MAX);
         let mut best = 0;
         let mut preferred = None;
         let mut saw_delay = false;
@@ -135,7 +198,7 @@ impl History {
                 reason = "failure_backoff";
             }
             saw_delay |= delayed;
-            let rank = (delayed, sample.rtt.unwrap_or(Duration::MAX));
+            let rank = (delayed, sample.score_us().unwrap_or(u32::MAX));
             if rank < best_rank {
                 best = i;
                 best_rank = rank;
@@ -159,14 +222,11 @@ impl History {
             ),
         };
         let (delayed, fastest) = best_rank;
-        if !delayed && fastest != Duration::MAX {
+        if !delayed && fastest != u32::MAX {
             reason = "latency";
             if let Some(i) = preferred {
                 let (delayed, prev) = ranked[i].rank;
-                if !delayed
-                    && prev != Duration::MAX
-                    && prev - fastest <= (prev / 10).max(Duration::from_millis(1))
-                {
+                if !delayed && prev != u32::MAX && prev - fastest <= (prev / 10).max(1000) {
                     best = i;
                 }
             }
@@ -178,7 +238,15 @@ impl History {
                 .iter()
                 .enumerate()
                 .skip(1)
-                .filter(|(_, c)| !c.rank.0)
+                .filter(|(_, c)| {
+                    let s = c.sample.borrow();
+                    !c.rank.0
+                        && (!(s.slow_tcp || s.slow_reply)
+                            || c.rank.1.saturating_sub(fastest) <= (fastest / 10).max(1000)
+                            || s.measured.is_none_or(|at| {
+                                now.saturating_duration_since(at) >= Duration::from_secs(30)
+                            }))
+                })
                 .min_by_key(|(_, c)| (c.sample.borrow().measured, c.rank))
         {
             ranked[..=i].rotate_right(1);
@@ -195,6 +263,12 @@ pub struct Nodes {
 }
 
 impl Nodes {
+    pub fn current_link(&self, link: &Rc<Interface>) -> bool {
+        self.link
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, link))
+    }
+
     fn select(
         &mut self,
         host: &str,
@@ -261,7 +335,7 @@ pub async fn connect(
     port: u16,
     #[cfg(test)] echo: Option<SocketAddrV4>,
     ips: &[Ipv4Addr],
-) -> Result<(TcpStream, Metrics)> {
+) -> Result<(Connected, Metrics)> {
     #[cfg(test)]
     let iface = if let Some(addr) = echo {
         anyhow::ensure!(addr.ip().is_loopback(), "expected loopback");
@@ -328,7 +402,17 @@ pub async fn connect(
         match result {
             Ok(stream) => {
                 return Ok((
-                    stream,
+                    Connected {
+                        source: stream.local_addr()?,
+                        destination: stream.peer_addr()?,
+                        stream,
+                        link,
+                        ip,
+                        feedback: (port == 443 && i < samples.len()).then(|| Feedback {
+                            ticket: samples.swap_remove(i).sample,
+                            start,
+                        }),
+                    },
                     Metrics {
                         tcp_connect_ms: (end - start).as_secs_f64() * 1000.,
                         dial_total_ms: (end - begin).as_secs_f64() * 1000.,
@@ -351,6 +435,153 @@ pub async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PAIR: [Ipv4Addr; 2] = [Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(1, 1, 1, 1)];
+
+    #[test]
+    fn transient_tcp_spike_is_bounded_and_sustained_jitter_changes_the_leader() {
+        let mut n = Nodes::default();
+        let t = Instant::now();
+        let choose = |n: &mut Nodes, i| {
+            n.select("speed.test", 443, &PAIR, t + Duration::from_secs(i))
+                .1
+        };
+        let list = choose(&mut n, 0);
+        let fast = &list[0].sample;
+        let stable = &list[1].sample;
+        let ms = Duration::from_millis;
+        fast.borrow_mut().observe(t, t + ms(260), true);
+        stable.borrow_mut().observe(t, t + ms(270), true);
+        assert_eq!(choose(&mut n, 1)[0].ip, PAIR[0]);
+        let start = t + ms(1000);
+        fast.borrow_mut().observe(start, start + ms(1300), true);
+        assert_eq!(choose(&mut n, 3)[0].ip, PAIR[0]);
+        let next = t + ms(3000);
+        fast.borrow_mut().observe(next, next + ms(980), true);
+        assert_eq!(choose(&mut n, 4)[0].ip, PAIR[1]);
+        for i in 5..21 {
+            let start = t + Duration::from_secs(i);
+            fast.borrow_mut().observe(start, start + ms(210), true);
+        }
+        assert_eq!(choose(&mut n, 22)[0].ip, PAIR[0]);
+    }
+
+    #[test]
+    fn slow_alternative_can_still_fail_over_and_is_retested_after_thirty_seconds() {
+        let mut n = Nodes::default();
+        let start = Instant::now();
+        let select = |n: &mut Nodes, at| n.select("retry.test", 443, &PAIR, at);
+        let (_, first) = select(&mut n, start);
+        let a = &first[0].sample;
+        let b = &first[1].sample;
+        let ms = Duration::from_millis;
+        a.borrow_mut().observe(start, start + ms(200), true);
+        b.borrow_mut().observe(start, start + ms(250), true);
+        let later = start + ms(1000);
+        b.borrow_mut().observe(later, later + ms(510), true);
+        let until = later + ms(510) + Duration::from_secs(30);
+        for _ in 2..16 {
+            let (why, sorted) = select(&mut n, until - Duration::from_nanos(1));
+            assert_eq!(why, "latency");
+            assert_eq!(sorted[0].ip, PAIR[0]);
+            assert_eq!(sorted[1].ip, PAIR[1]);
+        }
+        let (why, sorted) = select(&mut n, until);
+        assert_eq!(why, "explore");
+        assert_eq!(sorted[0].ip, PAIR[1]);
+        a.borrow_mut().observe(until, until, false);
+        assert_eq!(select(&mut n, until).1[0].ip, PAIR[1]);
+    }
+
+    #[test]
+    fn first_reply_changes_rank_without_overwriting_later_samples() {
+        let mut n = Nodes::default();
+        let t = Instant::now();
+        let choose = |n: &mut Nodes, i| {
+            n.select("tls.test", 443, &PAIR, t + Duration::from_secs(i))
+                .1
+        };
+        let list = choose(&mut n, 0);
+        let a = list[0].sample.clone();
+        let b = &list[1].sample;
+        let ms = Duration::from_millis;
+        b.borrow_mut().observe(t, t + ms(275), true);
+        let record = |start| {
+            a.borrow_mut().observe(start, start + ms(260), true);
+            Feedback {
+                ticket: a.clone(),
+                start,
+            }
+        };
+        record(t).first_reply(ms(260));
+        assert_eq!(choose(&mut n, 1)[0].ip, PAIR[0]);
+        record(t + ms(1000)).first_reply(ms(1100));
+        assert_eq!(choose(&mut n, 3)[0].ip, PAIR[0]);
+        for i in [3, 5, 7] {
+            record(t + Duration::from_secs(i)).first_reply(ms(900));
+        }
+        assert_eq!(choose(&mut n, 8)[0].ip, PAIR[1]);
+        let old = record(t + ms(8000));
+        let fresh = record(t + ms(8400));
+        let score = a.borrow().score_us();
+        old.first_reply(ms(5000));
+        assert_eq!(a.borrow().score_us(), score);
+        fresh.first_reply(ms(200));
+        assert!(a.borrow().score_us() < score);
+        let late = record(t + ms(9000));
+        a.borrow_mut().observe(t + ms(9500), t + ms(9600), false);
+        late.first_reply(ms(1));
+        assert!(a.borrow().score_us().is_none());
+        assert_eq!(a.borrow().reply_us, 0);
+        assert!(a.borrow().delayed(t + ms(9999)));
+    }
+
+    #[tokio::test]
+    async fn one_reply_per_live_multi_address_tunnel() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let accept = TcpListener::bind("127.0.0.1:0").await?;
+            let SocketAddr::V4(addr) = accept.local_addr()? else {
+                unreachable!()
+            };
+            let n = RefCell::new(Nodes::default());
+            let (conn, _) = connect(&n, "lo0", "tls.test", 443, Some(addr), &PAIR).await?;
+            let ticket = conn.feedback.as_ref().unwrap().ticket.clone();
+            let (mut server, _) = accept.accept().await?;
+            let mut client = TcpStream::connect(addr).await?;
+            let (proxy, _) = accept.accept().await?;
+            let run = async {
+                client.write_all(b"abc").await?;
+                let mut buf = [0; 3];
+                server.read_exact(&mut buf).await?;
+                assert_eq!(&buf, b"abc");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                server.write_all(b"s").await?;
+                assert_eq!(client.read_u8().await?, b's');
+                let update = ticket.borrow().reply_us;
+                assert!(update > 0);
+                client.write_all(b"z").await?;
+                assert_eq!(server.read_u8().await?, b'z');
+                server.write_all(b"b").await?;
+                assert_eq!(client.read_u8().await?, b'b');
+                assert_eq!(ticket.borrow().reply_us, update);
+                client.shutdown().await?;
+                server.shutdown().await?;
+                Ok::<_, std::io::Error>(())
+            };
+            tokio::try_join!(
+                crate::relay::tunnel(BufReader::new(proxy), conn.stream, conn.feedback),
+                run
+            )?;
+            for (port, ips) in [(80, &PAIR[..]), (443, &PAIR[..1])] {
+                let (conn, _) = connect(&n, "lo0", "tls.test", port, Some(addr), ips).await?;
+                assert!(conn.feedback.is_none());
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
+
     #[test]
     fn backoff_ends_at_the_original_deadline_and_resets_on_success() {
         let mut sample = Sample::default();
@@ -498,20 +729,20 @@ mod tests {
                     let ticket = &initial[ip.octets()[3] as usize - 1].sample;
                     let mut sample = ticket.borrow_mut();
                     let latency = ((round * 5 + i * 3) % 11) as u64;
-                    sample.rtt = (latency != 0).then_some(Duration::from_millis(20 + latency));
-                    sample.measured = sample
-                        .rtt
-                        .map(|_| start + Duration::from_millis((i % 4) as u64));
                     let delayed = (round + i) % 5 == 0;
+                    let score =
+                        (latency != 0 && !delayed).then_some(Duration::from_millis(20 + latency));
+                    sample.tcp_us = score.map_or(0, |t| t.as_micros() as u32);
                     sample.failures = u8::from(delayed);
-                    if delayed {
-                        sample.rtt = None;
-                        sample.measured = Some(now);
-                    }
+                    sample.measured = if delayed {
+                        Some(now)
+                    } else {
+                        score.map(|_| start + Duration::from_millis((i % 4) as u64))
+                    };
                     records.push((
                         *ip,
                         delayed,
-                        sample.rtt.unwrap_or(Duration::MAX),
+                        score.unwrap_or(Duration::MAX),
                         sample.measured,
                     ));
                 }
@@ -541,7 +772,7 @@ mod tests {
                 let (reason, mut chosen) = nodes.select(&name, 443, &ips, now);
                 assert_eq!(records[0].0, chosen[0].ip);
                 for c in &chosen {
-                    c.sample.borrow_mut().rtt = None;
+                    c.sample.borrow_mut().tcp_us = 0;
                 }
                 order_retries(reason, &mut chosen);
                 assert!(
@@ -575,7 +806,7 @@ mod tests {
         assert!(Rc::ptr_eq(&first[0].sample, &kept[0].sample));
         assert!(!Rc::ptr_eq(&other_port[0].sample, &replaced[0].sample));
         other_port[0].sample.borrow_mut().observe(now, now, true);
-        assert!(replaced[0].sample.borrow().rtt.is_none());
+        assert!(replaced[0].sample.borrow().score_us().is_none());
         assert_eq!((nodes.hosts.len(), nodes.hosts.indexed()), (1024, 1024));
         nodes.select(&host, 443, &ips[..1], now);
         assert_eq!((nodes.hosts.len(), nodes.hosts.indexed()), (1023, 1023));
@@ -593,7 +824,7 @@ mod tests {
         let (why, new) = nodes.select("late", 443, &ips, now + TTL);
         assert_eq!(why, "dns_order");
         old[0].sample.borrow_mut().observe(now, now + TTL, true);
-        assert!(new[0].sample.borrow().rtt.is_none());
+        assert!(new[0].sample.borrow().score_us().is_none());
         assert_eq!(nodes.hosts.indexed(), 1);
         let larger = [ips[1], ips[0], Ipv4Addr::new(8, 8, 8, 8)];
         let (_, expanded) = nodes.select("late", 443, &larger, now + TTL);
@@ -614,7 +845,7 @@ mod tests {
             .sample
             .borrow_mut()
             .observe(start + TTL, start + TTL, true);
-        assert!(fresh[0].sample.borrow().rtt.is_none());
+        assert!(fresh[0].sample.borrow().score_us().is_none());
         assert!(!Rc::ptr_eq(&old[0].sample, &fresh[0].sample));
         assert!(Rc::ptr_eq(&old[1].sample, &fresh[1].sample));
     }

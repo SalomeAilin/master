@@ -137,7 +137,7 @@ fn cache_rejects_symlinks_and_bad_replacements() -> Result<()> {
     Ok(())
 }
 
-async fn headers(s: &mut TcpStream) -> Result<String> {
+pub(super) async fn headers(s: &mut TcpStream) -> Result<String> {
     let mut data = Vec::new();
     while !data.ends_with(b"\r\n\r\n") {
         ensure!(data.len() < 65536, "unbounded header");
