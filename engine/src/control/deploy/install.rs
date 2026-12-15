@@ -368,6 +368,9 @@ fn install(
         "Unified application accepted. Rollback directory {}",
         dir.display()
     );
+    if let Err(e) = backup.prune(h) {
+        eprintln!("Upgrade accepted, rollback cleanup incomplete: {e:#}");
+    }
     Ok(())
 }
 pub(in crate::control) fn upgrade(

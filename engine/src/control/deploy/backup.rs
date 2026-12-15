@@ -287,6 +287,64 @@ impl Rollback {
         ensure!(errors.is_empty(), "incomplete rollback {errors:?}");
         Ok(())
     }
+    pub(super) fn prune(&self, h: &Mac) -> Result<()> {
+        self.retain_two(&manifests(true)?, |name, b| remove(h, name, b))
+    }
+    fn retain_two(
+        &self,
+        choices: &[Vec<String>],
+        mut delete: impl FnMut(&str, &Backup) -> Result<()>,
+    ) -> Result<()> {
+        let root = self.dir.parent().context("missing rollback parent")?;
+        let current = self
+            .dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid rollback name")?;
+        ensure!(kind(current) == Some("unified"), "unexpected rollback kind");
+        let read = |name: &str| inspect_dir(&root.join(name), "unified", choices);
+        let latest = read(current)?;
+        ensure!(
+            latest.files_sha256.get("manifest.json")
+                == Some(&sha(&serde_json::to_vec(&self.records)?))
+                && self
+                    .records
+                    .iter()
+                    .filter(|r| r.present)
+                    .all(|r| { latest.files_sha256.get(&r.copy) == self.hashes.get(&r.target) }),
+            "current rollback changed"
+        );
+        let created = latest.created.context("missing rollback creation time")?;
+        let mut older = vec![];
+        for name in names(root)? {
+            if name == current || kind(&name) != Some("unified") {
+                continue;
+            }
+            let b = match read(&name) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Skipping unverified rollback {name}: {e:#}");
+                    continue;
+                }
+            };
+            let time = b.created.context("missing rollback creation time")?;
+            ensure!(time <= created, "unexpected newer rollback {name}");
+            older.push((time, name, b));
+        }
+        older.sort_unstable_by_key(|entry| entry.0);
+        let Some((cutoff, keep, previous)) = older.pop() else {
+            return Ok(());
+        };
+        for (time, name, b) in older {
+            ensure!(time < cutoff, "ambiguous rollback creation times");
+            ensure!(
+                read(current)? == latest && read(&keep)? == previous,
+                "retained rollback changed"
+            );
+            delete(&name, &b).with_context(|| format!("removing {name}"))?;
+        }
+        Ok(())
+    }
 }
 fn kind(name: &str) -> Option<&'static str> {
     [
@@ -338,6 +396,8 @@ struct Backup {
     error: String,
     #[serde(skip)]
     identity: (u64, u64),
+    #[serde(skip)]
+    created: Option<std::time::SystemTime>,
 }
 fn manifests(unified: bool) -> Result<Vec<Vec<String>>> {
     if !unified {
@@ -385,17 +445,23 @@ fn validate_records(records: &[Record], choices: &[Vec<String>]) -> Result<HashS
 }
 fn inspect(name: &str) -> Result<Backup> {
     let category = kind(name).context("unknown backup kind")?;
-    let path = format!("{DB}/{name}");
-    let base = Path::new(&path);
+    let choices = match category {
+        "unified" | "acceptance" => manifests(category == "unified")?,
+        _ => vec![],
+    };
+    inspect_dir(&Path::new(DB).join(name), category, &choices)
+}
+fn inspect_dir(base: &Path, category: &str, choices: &[Vec<String>]) -> Result<Backup> {
     let m = fs::symlink_metadata(base)?;
     ensure!(
         m.is_dir() && m.uid() == uid() && m.mode() & 0o7777 == 0o700,
         "unsafe backup directory"
     );
     let mut b = Backup {
-        path: path.clone(),
+        path: base.to_str().context("invalid backup path")?.into(),
         kind: category.into(),
         identity: (m.dev(), m.ino()),
+        created: m.created().ok(),
         ..Default::default()
     };
     let mut files = names(base)?;
@@ -405,7 +471,7 @@ fn inspect(name: &str) -> Result<Backup> {
         "unified" | "acceptance" => {
             let records: Vec<Record> =
                 serde_json::from_slice(&load(base.join("manifest.json"), 64 << 10, None)?)?;
-            let mut required = validate_records(&records, &manifests(category == "unified")?)?;
+            let mut required = validate_records(&records, choices)?;
             ensure!(
                 required.iter().all(|s| files.contains(s)),
                 "missing recovery copy"
@@ -494,6 +560,15 @@ fn remove(h: &Mac, name: &str, b: &Backup) -> Result<()> {
         "backup or service changed"
     );
     running()?;
+    remove_files(b)?;
+    ensure!(
+        !Path::new(&b.path).try_exists()? && runtime(h)? == before,
+        "could not confirm backup removal and runtime"
+    );
+    println!("Removed backup: {}", b.path);
+    Ok(())
+}
+fn remove_files(b: &Backup) -> Result<()> {
     let base = Path::new(&b.path);
     let m = fs::symlink_metadata(base)?;
     ensure!(
@@ -511,11 +586,6 @@ fn remove(h: &Mac, name: &str, b: &Backup) -> Result<()> {
         fs::remove_dir(base.join(dir))?;
     }
     fs::remove_dir(base)?;
-    ensure!(
-        !base.try_exists()? && runtime(h)? == before,
-        "could not confirm backup removal and runtime"
-    );
-    println!("Removed backup: {}", b.path);
     Ok(())
 }
 pub(super) fn command(h: &Mac, args: &[String]) -> Result<()> {
@@ -543,6 +613,113 @@ pub(super) fn command(h: &Mac, args: &[String]) -> Result<()> {
         return remove(h, name, &b);
     }
     println!("{}", serde_json::to_string(&b)?);
+    Ok(())
+}
+
+#[cfg(test)]
+fn snapshot(root: &Path, suffix: &str, targets: &[String]) -> Result<Rollback> {
+    let dir = root.join(format!("{UNIFIED}{suffix}"));
+    fs::create_dir(&dir)?;
+    fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+    let mut b = Rollback {
+        dir,
+        records: vec![],
+        hashes: Map::new(),
+        home: root.display().to_string(),
+        owner: uid(),
+    };
+    for (index, target) in targets.iter().enumerate() {
+        let copy = index.to_string();
+        fs::write(b.dir.join(&copy), target)?;
+        b.hashes.insert(target.clone(), sha(target.as_bytes()));
+        b.records.push(Record {
+            target: target.clone(),
+            present: true,
+            copy,
+            mode: 0o600,
+            uid: uid(),
+            gid: 0,
+        });
+    }
+    fs::write(b.dir.join("manifest.json"), serde_json::to_vec(&b.records)?)?;
+    Ok(b)
+}
+
+#[test]
+fn retention_keeps_current_and_previous_by_birth_time_across_upgrades() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let c = crate::control::tests::config();
+    let choices = [
+        targets(&c, false, false, false),
+        targets(&c, false, false, true),
+    ];
+    let old = snapshot(root, "zzzzzz", &choices[0])?;
+    old.retain_two(&choices, |_, _| panic!("only snapshot"))?;
+    let prior = snapshot(root, "aaaaaa", &choices[1])?;
+    prior.retain_two(&choices, |_, _| panic!("only two snapshots"))?;
+    let current = snapshot(root, "mmmmmm", &choices[1])?;
+    fs::write(old.dir.join("service.json"), b"staged")?;
+    current.retain_two(&choices, |_, b| remove_files(b))?;
+    assert!(!old.dir.exists() && prior.dir.exists() && current.dir.exists());
+    let next = snapshot(root, "bbbbbb", &choices[1])?;
+    next.retain_two(&choices, |_, b| remove_files(b))?;
+    next.retain_two(&choices, |_, _| panic!("repeated cleanup"))?;
+    assert!(!prior.dir.exists() && current.dir.exists() && next.dir.exists());
+    assert_eq!(names(root)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn retention_ignores_unrelated_and_unverified_snapshots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let choices = [vec![BIN.into(), CFG.into()]];
+    let old = snapshot(root, "111111", &choices[0])?;
+    let prior = snapshot(root, "222222", &choices[0])?;
+    let broken = snapshot(root, "333333", &choices[0])?;
+    fs::remove_file(broken.dir.join("0"))?;
+    let other = root.join("network-split-backup.444444");
+    fs::rename(snapshot(root, "444444", &choices[0])?.dir, &other)?;
+    let link = root.join(format!("{UNIFIED}555555"));
+    std::os::unix::fs::symlink(&other, &link)?;
+    let current = snapshot(root, "666666", &choices[0])?;
+    current.retain_two(&choices, |_, b| remove_files(b))?;
+    assert!(!old.dir.exists() && prior.dir.exists() && current.dir.exists());
+    assert!(broken.dir.exists() && other.exists() && link.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn retention_stops_on_busy_or_changed_backups() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let choices = [vec![BIN.into(), CFG.into()]];
+    let old = snapshot(root, "111111", &choices[0])?;
+    let prior = snapshot(root, "222222", &choices[0])?;
+    let current = snapshot(root, "333333", &choices[0])?;
+    let err = current
+        .retain_two(&choices, |_, _| bail!("in use"))
+        .unwrap_err();
+    assert_eq!(err.root_cause().to_string(), "in use");
+    assert!(old.dir.exists() && prior.dir.exists() && current.dir.exists());
+    fs::write(current.dir.join("0"), b"changed")?;
+    assert!(
+        current
+            .retain_two(&choices, |_, _| panic!("corrupt current"))
+            .is_err()
+    );
+    fs::write(current.dir.join("0"), BIN)?;
+    let next = snapshot(root, "444444", &choices[0])?;
+    assert!(
+        next.retain_two(&choices, |_, b| {
+            remove_files(b)?;
+            fs::write(current.dir.join("0"), b"changed")?;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert!(!old.dir.exists() && prior.dir.exists() && current.dir.exists() && next.dir.exists());
     Ok(())
 }
 
