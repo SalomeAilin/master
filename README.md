@@ -2,9 +2,13 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**2026-12-15，Rust 0.5.29 轻量版已部署。** macOS 上的 `network-domain-engine` 包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。轻量版由配套的 `network-domain-resident` 运行主控、DNS 和观察进程，代理仍使用完整程序。命令、配置路径和 launchd 任务名不变。
+**2026-12-15，Rust 0.5.30 轻量版已部署。** macOS 上的 `network-domain-engine` 包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。轻量版由配套的 `network-domain-resident` 运行主控、DNS 和观察进程，代理仍使用完整程序。命令、配置路径和 launchd 任务名不变。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
+
+**0.5.30 轻量版通过隔离预检和首轮上线验收。** 从 0.5.29 升级时，原有两份备份和本次新建的快照一直保留到验收通过。随后[升级程序](engine/src/control/deploy/install.rs)自动删除最早的一份。新快照中两个程序和私有配置的 SHA-256 与升级前一致，另一份保留备份的文件摘要未变。
+
+发布版常规测试通过 189 项。安装的两个程序与预检副本一致，16 份配置、规则和启动文件的摘要未变，私有配置仅更新了轻量程序摘要。状态页 22 项检查通过。抖音首页 HEAD 返回 404，正常 GET 返回 200。抖音和 B 站首页 GET 均走有线，GitHub 的 HEAD 走 Wi-Fi 并返回 200。每秒采样一次，共 11 次，四进程总 RSS 为 14.58 至 16.50 MiB，中位数 15.36 MiB。本次未做物理断线测试。
 
 **0.5.29 轻量版通过隔离预检和首轮上线验收。** [代理](engine/src/rules.rs)先查域名缓存，未命中时按标签遍历后缀，四组规则共用每个后缀的哈希值。[域名索引](engine/src/names.rs)先按长度排除不可能匹配的项，命中时仍核对完整字节。分流优先级不变。[HTTP 连接池](engine/src/http.rs)清理失效连接时一并查找可复用的连接。首次拨号直接使用已绑定并核验的套接字，连接后再次确认出口。代理将 Tokio 的 `event_interval` 设为 8，忙时每次最多处理 128 个 I/O 事件。
 
