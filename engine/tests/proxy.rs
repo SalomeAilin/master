@@ -189,8 +189,32 @@ async fn greet(addr: SocketAddr) -> Result<TcpStream> {
     Ok(client)
 }
 
+#[test]
+fn descriptor_pressure_preserves_existing_clients_and_resumes_accept() -> Result<()> {
+    let concurrent_files = (0..24)
+        .map(|_| fs::File::open("/dev/null"))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "isolated_descriptor_pressure",
+            "--nocapture",
+        ])
+        .output()?;
+    drop(concurrent_files);
+    let report = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success() && report.contains("1 passed"),
+        "isolated descriptor pressure failed: {report} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
 #[tokio::test]
-async fn descriptor_pressure_preserves_existing_clients_and_resumes_accept() -> Result<()> {
+#[ignore = "runs in its own process to isolate the descriptor table from parallel tests"]
+async fn isolated_descriptor_pressure() -> Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path();
     let listener = setup(dir, "127.0.0.1:1".parse()?)?;
@@ -229,7 +253,8 @@ async fn descriptor_pressure_preserves_existing_clients_and_resumes_accept() -> 
         drop(greet(addr).await?);
         Ok::<_, anyhow::Error>(())
     })
-    .await??;
+    .await
+    .context("waiting for EMFILE and subsequent client recovery")??;
     worker.stop().await
 }
 
