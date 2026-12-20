@@ -54,8 +54,12 @@ fn preflight_proxy(h: &Mac, bin: &str, c: &Service) -> Result<()> {
     let cfg = crate::config::Config::load(Path::new(PROXY))?;
     ensure!(
         cfg.domestic.interface == c.routes.wired_interface
-            && cfg.foreign.interface == c.routes.wifi_interface,
-        "route and proxy interfaces differ"
+            && cfg.foreign.interface == c.routes.wifi_interface
+            && wired::ethernet(
+                &h.run(&[NETSETUP, "-listallhardwareports"])?,
+                &c.routes.wired_interface
+            ),
+        "route, proxy or Ethernet interface mismatch"
     );
     let tmp = tempfile::Builder::new()
         .prefix("network-domain-independent-preflight.")
@@ -68,6 +72,9 @@ fn preflight_proxy(h: &Mac, bin: &str, c: &Service) -> Result<()> {
     chown(&data, Some(NOBODY), Some(0))?;
     let mut isolated: Value = serde_json::from_slice(&load(PROXY, 4 << 20, Some((0o644, 0)))?)?;
     let sock = TcpListener::bind("127.0.0.1:0")?;
+    let wired = TcpListener::bind("127.0.0.1:0")?;
+    let wired_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, wired.local_addr()?.port());
+    let wired_fd = wired.as_raw_fd();
     let port = sock.local_addr()?.port();
     isolated["cache_directory"] = json!(data.join("cache"));
     isolated["listen"] = json!(sock.local_addr()?.to_string());
@@ -92,22 +99,30 @@ fn preflight_proxy(h: &Mac, bin: &str, c: &Service) -> Result<()> {
     atomic(&policy, &serde_json::to_vec(&isolated)?, 0o644, true)?;
     let fd = sock.as_raw_fd();
     ensure!(
-        (3..=1024).contains(&fd),
+        (3..=1024).contains(&fd) && (3..=1024).contains(&wired_fd),
         "invalid isolated listener descriptor"
     );
     let mut cmd = Command::new(bin);
-    cmd.args(["run", "--listen-fd", &fd.to_string(), "--log-file"])
-        .arg(&log)
-        .arg("-c")
-        .arg(&policy)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
+    cmd.args([
+        "run",
+        "--listen-fd",
+        &fd.to_string(),
+        "--wired-listener",
+        &format!("{wired_fd}@{wired_addr}"),
+        "--log-file",
+    ])
+    .arg(&log)
+    .arg("-c")
+    .arg(&policy)
+    .env_clear()
+    .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    .env("LC_ALL", "C")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null());
     unsafe {
         cmd.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0
+                || libc::fcntl(wired_fd, libc::F_SETFD, 0) < 0
                 || libc::setgroups(0, std::ptr::null()) != 0
                 || libc::setgid(0) != 0
                 || libc::setuid(NOBODY) != 0
@@ -120,6 +135,7 @@ fn preflight_proxy(h: &Mac, bin: &str, c: &Service) -> Result<()> {
     let mut child = cmd.spawn()?;
     println!("Isolated proxy pid={} at 127.0.0.1:{port}", child.id());
     drop(sock);
+    drop(wired);
     let result = (|| -> Result<()> {
         let end = Instant::now() + Duration::from_secs(15);
         loop {
@@ -137,6 +153,8 @@ fn preflight_proxy(h: &Mac, bin: &str, c: &Service) -> Result<()> {
             ensure!(Instant::now() < end, "candidate start timeout");
             h.wait(Duration::from_millis(100))?;
         }
+        wired::greeting(wired_addr)?;
+        evidence::verify_wired(h, child.id(), wired_addr, &log, &c.routes.wired_interface)?;
         ensure!(
             proxy(h, port)? && child.try_wait()?.is_none(),
             "candidate health probes failed"
@@ -556,6 +574,16 @@ fn round(h: &Mac, c: &Service, prior: i64, since: OffsetDateTime, end: Instant) 
                 return Ok(false);
             }
         }
+    }
+    if c.wired_listener {
+        let pid = wired::verify_shared(h, &c.routes.wired_interface)?;
+        evidence::verify_wired(
+            h,
+            pid,
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, crate::proxy::WIRED_PORT),
+            Path::new(PROXY_LOG),
+            &c.routes.wired_interface,
+        )?;
     }
     proxy(h, 17890)
 }

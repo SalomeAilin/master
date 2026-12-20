@@ -97,17 +97,25 @@ pub(super) struct Counts {
 }
 impl State {
     pub fn intent(name: &str, uid: u32) -> Result<Self> {
-        let (version, target) = match name {
-            "baidu" => (1, ""),
-            "feishu" => (2, "feishu"),
+        let target = match name {
+            "baidu" => "",
+            "feishu" => "feishu",
             _ => bail!("expected -app baidu or -app feishu"),
         };
         Ok(Self {
-            version,
+            version: 3,
             target: target.into(),
             uid,
             ..Self::default()
         })
+    }
+    pub fn shared(&self) -> bool {
+        self.version == 3
+    }
+    pub fn owned_proxy(&self) -> Option<&Identity> {
+        self.proxy
+            .as_ref()
+            .filter(|_| !self.shared() && !self.cache.is_empty())
     }
     pub fn feishu(&self) -> bool {
         self.target == "feishu"
@@ -166,7 +174,7 @@ impl State {
         ensure!(
             matches!(
                 (self.version, self.target.as_str()),
-                (1, "") | (2, "feishu")
+                (1, "") | (2, "feishu") | (3, "" | "feishu")
             ) && (1..=i32::MAX as u32).contains(&self.uid)
                 && RESERVED.contains(&self.gid)
                 && physical(&self.wired),
@@ -199,10 +207,11 @@ impl State {
         );
         ensure!(
             self.cache.is_empty()
-                || self.cache.strip_prefix(CACHE).is_some_and(|s| !s.is_empty()
-                    && !s.contains('/')
-                    && !s.contains("..")
-                    && !s.contains('\0')),
+                || !self.shared()
+                    && self.cache.strip_prefix(CACHE).is_some_and(|s| !s.is_empty()
+                        && !s.contains('/')
+                        && !s.contains("..")
+                        && !s.contains('\0')),
             "invalid proxy cache path"
         );
         ensure!(
@@ -407,6 +416,36 @@ pub(super) fn fixture() -> State {
         phase: "held".into(),
         ..Default::default()
     }
+}
+#[test]
+fn only_legacy_sessions_own_their_proxy_and_cache() -> Result<()> {
+    let p = Identity {
+        pid: 7,
+        start: 1,
+        uid: NOBODY,
+        gid: NOBODY,
+        real_gid: NOBODY,
+        saved_gid: NOBODY,
+        path: BIN.into(),
+    };
+    for app in ["baidu", "feishu"] {
+        let mut s = State::intent(app, 501)?;
+        s.gid = 62000;
+        s.wired = "en9".into();
+        s.phase = "held".into();
+        s.proxy = Some(p.clone());
+        s.validate()?;
+        assert!(s.owned_proxy().is_none());
+        assert_eq!(s.feishu(), app == "feishu");
+        s.cache = format!("{CACHE}test");
+        assert!(s.validate().is_err());
+        assert!(s.owned_proxy().is_none());
+        s.version = if s.feishu() { 2 } else { 1 };
+        let old: State = serde_json::from_slice(&serde_json::to_vec(&s)?)?;
+        old.validate()?;
+        assert_eq!(old.owned_proxy(), Some(&p));
+    }
+    Ok(())
 }
 #[test]
 fn transferred_socket_and_reused_pid() {

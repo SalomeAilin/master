@@ -2,6 +2,8 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
+**0.5.31 候选版将网盘的有线入口并入主代理。** [主代理](engine/src/proxy.rs)同时监听两个本机端口。原来的 17890 按现有规则分流，17891 只用有线，断线时拒绝请求。升级后，已保存该 HTTP 代理地址的网盘直接启动也有服务接收请求。[有线保护入口](#百度网盘的有线保护入口)继续负责给原生下载助手施加 PF 限制。
+
 **2026-12-15，Rust 0.5.30 轻量版已部署。** macOS 上的 `network-domain-engine` 包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。轻量版由配套的 `network-domain-resident` 运行主控、DNS 和观察进程，代理仍使用完整程序。命令、配置路径和 launchd 任务名不变。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
@@ -491,7 +493,9 @@ sudo /usr/local/libexec/network-domain-engine wired-app start -uid "$(id -u)"
 
 使用上述命令前，先确认已安装版本支持对应功能。`preflight` 只读检查。开始前须明确同意退出、重启百度网盘，并先关闭现有主程序及下载 helper；程序发现旧实例会拒绝运行，不自行结束用户应用。只支持 `/Applications/BaiduNetdisk.app` 的原始签名程序，应用仍以原 UID 运行，将主 GID 换成未占用的会话 GID，保留原补充组。旧主组不会自动成为额外补充组，不修改系统组数据库或组上限。
 
-会话使用现有配置中经过交叉核对的 Ethernet/LAN 接口。临时代理的连接和 DoH 通过内核 `IP_BOUND_IF` 绑定该接口，关闭 Multipath TCP；原生辅助程序的受控 IPv4 TCP 只允许在该有线接口双向收发，其余接口、IPv6 和 UDP 双向阻断。PF 不改变路由选择，原生连接选到其他接口时仍会失败。临时代理监听 `127.0.0.1:17891`，由 root 预绑定并把同一个监听 socket 交给 nobody，不释放端口后重新绑定；出网 socket 由低权限代理创建。PF 允许受控 UID/GID 连接该端口，并要求入站服务 socket 保持 root 创建的凭据；有线及四个回环方向均不创建 state，其他本机代理仍被阻断。百度网盘内的 HTTP 代理需设为这个地址。
+从 0.5.31 起，系统 launchd 为主代理预绑定 `127.0.0.1:17891`，主代理以 nobody 身份接收该监听 socket。启动时核对地址、端口和有线接口，核对失败就拒绝启动。网盘内的 HTTP 代理地址保持不变。该入口只在本机可用，任何明确使用它的本机客户端都只能通过有线出网。两个入口共用有线 DoH 和节点统计，各自管理 HTTP 连接池和连接名额。只加载一份分流规则。
+
+普通启动覆盖经 17891 发出的请求。下载助手可能直接建立连接，要求原生连接也受限时，须从有线保护入口启动。保护会话核对 Ethernet/LAN 接口、主代理的 launchd 定义、进程身份、监听端口和握手。PF 仍要求监听 socket 由 root 创建，受控 UID/GID 的原生 IPv4 TCP 只允许在有线接口双向收发，其他接口、IPv6 和 UDP 都会被拦截。保护会话退出后，主代理继续监听两个端口。
 
 PF 检查采取严格的支持范围：主过滤规则须能到达现有 `com.apple/*` 入口，不能跳过接口，不能有本功能之外的 pass、转换旁路或既存 state。唯一接受的外部 quick 规则是 `com.apple/250.ApplicationFirewall` 中精确匹配的入站 IPv4 和 IPv6 ICMP echo 请求阻断；同一 anchor 也接受精确匹配的入站分片重组规则。其他 quick 或未知规则仍拒绝。程序不重载全局规则、不清空连接。专用规则放在 `com.apple/000.network-domain-wired-app`；只释放本会话的 PF token。管理员须验证本机 listener/accept 的 PF 凭据行为、进程身份和 socket 句柄持有者；离线测试不能代替这些验证。
 
@@ -504,11 +508,11 @@ sudo /usr/local/libexec/network-domain-engine wired-app recover
 sudo /usr/local/libexec/network-domain-engine wired-app release
 ```
 
-`evidence` 按精确 PID 采样代理和当前受控网盘进程，最多 64 个，输出三次全接口连接 CSV、前后各不超过 128 KiB 的 PF label 计数，以及最近 128 KiB 私有代理日志。采样前后核验代理、进程启动身份和 PF；正常退出或新出现的辅助进程另行列出，PID 被复用或身份改变则拒绝输出已核验结果。命令只读，不下载、不写报告、不自动判定下载成功。实际验收须把具体文件增长与对应进程、连接、接口和双向计数关联；原生辅助程序的流量不会出现在代理日志里。输出含本机连接信息，只留本机。
+`evidence` 在采样前后核验代理、应用进程和 PF，输出三次连接采样和两次 PF 计数。共享模式只对受控应用进程采样，避免把主代理的其他连接算到网盘上。从主日志最近 128 KiB 中筛出应用启动后的有线入口记录。该入口可能同时服务多个客户端，归属具体下载时仍须对照进程、端口、源地址、双向字节和文件增长。输出含本机连接信息，只留本机。
 
-在 0.3.16 中，`wired-app recover` 核对原进程身份、PF 屏障和代理后，继续在前台监督同一会话。中断监督会保留屏障及故障记录。GUI 启动器须先登记 root 进程身份并取得确认才可创建应用；释放也等待这个启动器退出，避免启动超时后才出现应用。中途已清空专用规则的释放阶段会如实记录，可在确认进程/socket 为空后继续释放自己的 token；未知规则或状态会停止自动清理。小型 root 状态保留在 `/var/db/network-domain-wired-app`，临时缓存采用 root 所有的父目录与 nobody 所有的 worker 子目录，路径记录在状态中，成功释放时通过固定目录描述符清理。存在活动或未收尾会话时 `upgrade` 拒绝执行，并持有与会话创建相同的锁直到升级结束。应用签名校验兼容标准的 root:admin、775 的 `/Applications`，不改变其权限；管理员替换应用或泄漏 root 监听 FD 均超出普通用户隔离边界。
+在 0.3.16 中，`wired-app recover` 核对原进程身份、PF 屏障和代理后，继续在前台监督同一会话。中断监督会保留屏障及故障记录。GUI 启动器须先登记 root 进程身份并取得确认才可创建应用；释放也等待这个启动器退出，避免启动超时后才出现应用。中途已清空专用规则的释放阶段会如实记录，可在确认进程/socket 为空后继续释放自己的 token；未知规则或状态会停止自动清理。小型 root 状态保留在 `/var/db/network-domain-wired-app`，旧版独立代理的缓存仍按原会话记录核验和清理。共享模式不创建会话代理缓存，不向主代理发送终止信号。存在活动或未收尾会话时 `upgrade` 拒绝执行，并持有与会话创建相同的锁直到升级结束。应用签名校验兼容标准的 root:admin、775 的 `/Applications`，不改变其权限；管理员替换应用或泄漏 root 监听 FD 均超出普通用户隔离边界。
 
-保护按继承会话身份的正常应用进程设计。libproc 不提供原始 socket 凭据，`status/evidence` 明确记为 unknown；控制器按持有进程记录已见对象的 SO、PCB、generation、family 和 protocol。完整扫描后，持久化仍可见的已见对象及本次新见对象，最多 4096 项，只有集合变化时重写。`status/evidence` 本身不保存新观察；旧状态缺少观察记录时不能冒充已采样，须显式恢复后再检查释放条件。首次观察前、扫描间完全未被观察到的 FD 转移、排队中的 rights，以及 Finder、LaunchServices、XPC 等普通 GID 外部 broker 均不在此保证内。发现外部 broker 参与下载时不得宣称全部锁线。五秒扫描不能补足内核覆盖；实际下载验收须关联文件写入、helper、临时代理、有线字节及双向 PF 计数。若要确认真实断线后的表现，还须在用户允许时保留 Wi-Fi、物理拔掉有线，核对停止传输和没有 Wi-Fi 回落；不做这一步时明确保留未测结论。UDP 用前后正常回显、独立 nonce 未到监听端及对应 deny 增长判断；Write 成功或超时、错误接口模拟都不能代替实机或真实拔线验收。
+保护按继承会话身份的正常应用进程设计。libproc 不提供原始 socket 凭据，`status/evidence` 明确记为 unknown；控制器按持有进程记录已见对象的 SO、PCB、generation、family 和 protocol。完整扫描后，持久化仍可见的已见对象及本次新见对象，最多 4096 项，只有集合变化时重写。`status/evidence` 本身不保存新观察；旧状态缺少观察记录时不能冒充已采样，须显式恢复后再检查释放条件。首次观察前、扫描间完全未被观察到的 FD 转移、排队中的 rights，以及 Finder、LaunchServices、XPC 等普通 GID 外部 broker 均不在此保证内。发现外部 broker 参与下载时不得宣称全部锁线。五秒扫描不能补足内核覆盖；实际下载验收须关联文件写入、helper、有线入口、有线字节及双向 PF 计数。若要确认真实断线后的表现，还须在用户允许时保留 Wi-Fi、物理拔掉有线，核对停止传输和没有 Wi-Fi 回落；不做这一步时明确保留未测结论。UDP 用前后正常回显、独立 nonce 未到监听端及对应 deny 增长判断；Write 成功或超时、错误接口模拟都不能代替实机或真实拔线验收。
 
 普通目标用户进程只有在 `proc_pidpath` 明确返回 ENOENT、内核名称不含 baidu/netdisk、不占用整个专用 GID 区间且不是已登记的应用、代理或启动器时，才允许保留内核身份和空路径继续扫描。前后须核对 PID、启动时间、UID、三个 GID 和内核名称；其他路径或 FD 错误仍拒绝。`preflight/start/status/evidence` 的 `unresolved_paths` 字段（取证分前后两次）列出最多 128 项，表示分类未知，不能据此证明与网盘无关；这些进程持有的已见 socket 仍会阻止释放。网盘、专用组和已登记进程继续要求完整路径，不会把路径缺失误报为退出。
 
@@ -589,7 +593,7 @@ Rust 的 `worker dns -policy PATH -wired-interface NAME -wifi-interface NAME` �
 
 真实双线测试须单独获准。在 `engine/` 执行 `NETWORK_SPLIT_LIVE=1 cargo test --locked --offline --release --test proxy -- --ignored --exact live_binding_and_fail_closed`。测试使用临时代理，向 GitHub 和抖音发出 HTTPS HEAD 请求，按连接编号核对源地址。它还在临时配置中指定不存在的境外网卡，检查是否拒绝境外连接并保留国内连接。可用 `NETWORK_SPLIT_RULES` 指定种子目录。物理断线需另测。
 
-网盘 PF 验收默认跳过。只有明确获准临时加载 PF 规则、退出网盘后，才可关闭原实例和辅助进程并运行。使用空的专用暂存目录，nobody 须能遍历整个路径并执行测试程序。
+网盘 PF 验收默认跳过。该测试需要独占 17891，须在未运行共享入口的独立测试机上执行。只有明确获准临时加载 PF 规则、退出网盘后，才可关闭原实例和辅助进程并运行。使用空的专用暂存目录，nobody 须能遍历整个路径并执行测试程序。
 
 ```sh
 probe=$(cargo test --locked --offline --release --bin network-domain-engine --no-run --message-format=json |
@@ -691,6 +695,7 @@ sudo "$STAGE/network-domain-engine" upgrade "$STAGE/service.json"
 - 0.5.2 起，`check-service -live` 和 `upgrade` 先检查现有的国内健康检查锁。只有 `/var/run/network-split-domestic-health.flock` 可以属于 `wheel` 或 `daemon` 组。它必须是 root 所有、权限为 0600、只有一个硬链接的普通文件。预检不创建、不占用这把锁。校验失败时，旧服务继续运行。
 - `-live` 临时启动隔离代理，检查国内和境外连接。使用内置 DNS 的版本还在临时端口验证 DNS。预检结束后退出，原服务保持运行。从 0.5.1 起，预检结束时会显示启动时是否屏蔽了子进程退出通知（`inherited_sigchld_blocked`）和预检耗时（`elapsed_ms`）。耗时不含等待管理员授权的时间。
 - `upgrade` 复用现有代理配置、种子、DNS 和路由策略，先预检、快照，再停止旧任务并原子安装。迁移会中断当前连接，不能称无感升级。
+- 0.5.31 在隔离预检中使用两个临时回环端口，正式验收时核对主代理是否持有 17891。两个阶段都会通过有线入口向 `pan.baidu.com` 发起 HTTPS HEAD 请求，核对连接编号、进程新增的外连和有线源地址。验收不会读取网盘账号或文件。客户端文件列表和原生下载需要另外实测。
 - 验收要求任务身份和参数正确、新健康样本通过、状态任务成功退出并提交本次 OK 发布回执，以及国内外代理探测通过。0.3.18 还逐项核对当前 DNS 后端对应的 22 项检查，并核对清单中每个国内域名是否都有结果。回执复用原状态文件，记录检查与发布时间、页面路径、大小和 SHA-256。预检和切换后验收都通过临时的 launchd 任务，以状态页所属用户的身份读取已发布的 HTML，核对文件属主、链接、权限、大小和 SHA-256。安装程序只接收退出结果，核验完成就卸载临时任务。任一步失败恢复原文件与原先加载的任务；恢复失败保留备份并明确报错。
 - `0.3.2` 的上线验收允许网络探测失败后最多两次完整复测，总时限十分钟。每轮重新核对文件和任务，使用新健康样本及新状态回执，再做 DNS 和国内外 HTTP 检查；只有全部通过才接受。复测仅唤起原状态任务，不重装、不重启代理或 DNS，不新增定时任务。权限、文件、启动参数、路由漂移或 DNS 安全检查异常直接回退；失败信息保留在部署输出中。
 - 成功后退役旧独立程序、旧 Shell 守护和分散自启动定义，不删除用户日志、历史归档或未获准删除的备份。

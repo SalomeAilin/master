@@ -1,10 +1,10 @@
 use super::*;
+use crate::net::activated_sockets;
 use socket2::{Socket, Type};
 use std::{
-    ffi::CStr,
     io, mem,
     net::SocketAddr,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd},
     ptr, slice,
 };
 use tokio::net::{TcpListener, UdpSocket};
@@ -60,38 +60,6 @@ pub(super) fn networks() -> Result<Networks> {
     Ok(Networks(allowed))
 }
 
-unsafe extern "C" {
-    fn launch_activate_socket(
-        name: *const libc::c_char,
-        fds: *mut *mut libc::c_int,
-        count: *mut usize,
-    ) -> libc::c_int;
-}
-
-fn receive(name: &CStr) -> Result<Vec<OwnedFd>> {
-    let mut raw = ptr::null_mut();
-    let mut count = 0;
-    let err = unsafe { launch_activate_socket(name.as_ptr(), &mut raw, &mut count) };
-    if err != 0 {
-        return Err(io::Error::from_raw_os_error(err).into());
-    }
-    ensure!(!raw.is_null(), "missing launchd sockets");
-    let mut fds = Vec::new();
-    unsafe {
-        for &fd in slice::from_raw_parts(raw, count) {
-            if fd >= 3 && !fds.iter().any(|old: &OwnedFd| old.as_raw_fd() == fd) {
-                fds.push(OwnedFd::from_raw_fd(fd));
-            }
-        }
-        libc::free(raw.cast());
-    }
-    ensure!(
-        fds.len() == count && (1..=4).contains(&count),
-        "invalid launchd socket set"
-    );
-    Ok(fds)
-}
-
 pub(super) struct Listeners {
     pub udp: Vec<UdpSocket>,
     pub tcp: Vec<TcpListener>,
@@ -143,5 +111,9 @@ pub(super) fn listeners(
 }
 
 pub(super) fn activate(policy: &Policy) -> Result<Listeners> {
-    listeners(policy, receive(c"DNSUDP")?, receive(c"DNSTCP")?)
+    listeners(
+        policy,
+        activated_sockets(c"DNSUDP")?,
+        activated_sockets(c"DNSTCP")?,
+    )
 }

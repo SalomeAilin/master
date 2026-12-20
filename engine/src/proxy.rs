@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     rc::Rc,
     time::Duration,
 };
@@ -24,6 +24,67 @@ use tokio::{
 };
 
 const SERVICE_FDS: usize = 64;
+pub(crate) const WIRED_PORT: u16 = 17891;
+pub(crate) const WIRED_ID: u64 = 1 << 52;
+
+pub(crate) enum WiredListener {
+    Launchd(String),
+    Isolated(i32, SocketAddrV4),
+}
+
+impl std::str::FromStr for WiredListener {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let (source, target) = value
+            .split_once('@')
+            .context("missing wired listener target")?;
+        if source == "launchd" {
+            ensure!(
+                target
+                    .strip_prefix("en")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())),
+                "invalid wired interface"
+            );
+            return Ok(Self::Launchd(target.into()));
+        }
+        let fd = source.parse()?;
+        let endpoint: SocketAddrV4 = target.parse()?;
+        ensure!(
+            (3..=1024).contains(&fd)
+                && *endpoint.ip() == Ipv4Addr::LOCALHOST
+                && !matches!(endpoint.port(), 0 | 17890 | WIRED_PORT),
+            "invalid isolated wired listener"
+        );
+        Ok(Self::Isolated(fd, endpoint))
+    }
+}
+
+impl WiredListener {
+    async fn open(self, c: &Config, primary: Option<i32>) -> Result<tokio::net::TcpListener> {
+        match self {
+            Self::Launchd(iface) => {
+                ensure!(
+                    primary.is_none()
+                        && c.listen == SocketAddrV4::new(Ipv4Addr::LOCALHOST, 17890)
+                        && c.domestic.interface == iface,
+                    "wired proxy policy mismatch"
+                );
+                net::activated_listener(
+                    c"WiredTCP",
+                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, WIRED_PORT),
+                )
+            }
+            Self::Isolated(fd, endpoint) => {
+                ensure!(
+                    primary.is_some_and(|main| main != fd) && c.listen != endpoint,
+                    "separate inherited listeners required"
+                );
+                net::listener(endpoint, Some(fd)).await
+            }
+        }
+    }
+}
 
 fn file_limits() -> std::io::Result<libc::rlimit> {
     let mut bounds = libc::rlimit {
@@ -36,9 +97,9 @@ fn file_limits() -> std::io::Result<libc::rlimit> {
     Ok(bounds)
 }
 
-fn proxy_file_limit(clients: usize) -> std::io::Result<usize> {
+fn proxy_file_limit(clients: usize, listeners: usize) -> std::io::Result<usize> {
     let mut bounds = file_limits()?;
-    let needed = (2 * clients + Pool::MAX_IDLE + SERVICE_FDS) as libc::rlim_t;
+    let needed = ((2 * clients + Pool::MAX_IDLE) * listeners + SERVICE_FDS) as libc::rlim_t;
     let target = needed.min(bounds.rlim_max);
     if target > bounds.rlim_cur {
         bounds.rlim_cur = target;
@@ -53,8 +114,8 @@ fn proxy_file_limit(clients: usize) -> std::io::Result<usize> {
     Ok(bounds.rlim_cur as usize)
 }
 
-fn connection_limits(clients: usize, files: usize) -> (usize, usize) {
-    let available = files - SERVICE_FDS.min(files / 2);
+fn connection_limits(clients: usize, files: usize, listeners: usize) -> (usize, usize) {
+    let available = (files - SERVICE_FDS.min(files / 2)) / listeners;
     let active = clients.min(available / 2);
     (active, Pool::MAX_IDLE.min(available - 2 * active))
 }
@@ -113,11 +174,15 @@ impl ClientSlot {
     }
 }
 
-pub struct Engine {
+struct Split {
     rules: RefCell<Rules>,
+    foreign: Rc<Outbound>,
+}
+
+pub struct Engine {
+    split: Option<Box<Split>>,
     pub log: Rc<Log>,
     domestic: Rc<Outbound>,
-    foreign: Rc<Outbound>,
     ids: Cell<u64>,
     pub pool: RefCell<Pool>,
     #[cfg(test)]
@@ -164,15 +229,29 @@ fn accept_backoff(errno: Option<i32>, failures: usize) -> Option<(i32, Duration)
 impl Engine {
     pub fn new(c: Config, rules: Rules, log: Rc<Log>) -> Result<Self> {
         Ok(Self {
-            rules: RefCell::new(rules),
+            split: Some(Box::new(Split {
+                rules: RefCell::new(rules),
+                foreign: Outbound::foreign(c.foreign)?,
+            })),
             log,
             domestic: Outbound::new(c.domestic)?,
-            foreign: Outbound::foreign(c.foreign)?,
             ids: Cell::new(0),
             pool: RefCell::default(),
             #[cfg(test)]
             check_dial: None,
         })
+    }
+
+    fn wired(&self) -> Self {
+        Self {
+            split: None,
+            log: self.log.clone(),
+            domestic: self.domestic.clone(),
+            ids: Cell::new(WIRED_ID),
+            pool: RefCell::default(),
+            #[cfg(test)]
+            check_dial: None,
+        }
     }
 
     pub fn incoming(&self, from: SocketAddr, protocol: &'static str) -> u64 {
@@ -189,10 +268,14 @@ impl Engine {
         });
     }
 
-    fn outbound(&self, line: Line) -> &Rc<Outbound> {
+    fn outbound(&self, line: Line) -> Result<&Rc<Outbound>> {
         match line {
-            Line::Domestic => &self.domestic,
-            Line::Foreign => &self.foreign,
+            Line::Domestic => Ok(&self.domestic),
+            Line::Foreign => Ok(&self
+                .split
+                .as_ref()
+                .context("wired listener has no foreign egress")?
+                .foreign),
         }
     }
 
@@ -212,24 +295,25 @@ impl Engine {
         } else {
             None
         };
-        let line = if ip.is_none() {
-            self.rules.borrow_mut().domain(&host)
-        } else {
-            None
+        let line = match &self.split {
+            None => Some(Line::Domestic),
+            Some(split) if ip.is_none() => split.rules.borrow_mut().domain(&host),
+            Some(_) => None,
         };
         let mut ips = if let Some(ip) = ip {
             Ips::checked(&[ip])?
         } else {
-            self.outbound(line.unwrap_or(Line::Domestic))
+            self.outbound(line.unwrap_or(Line::Domestic))?
                 .lookup(&host)
                 .await?
         };
         let line = if let Some(line) = line {
             line
         } else {
-            let chosen = self.rules.borrow_mut().group(&mut ips)?;
+            let split = self.split.as_ref().context("missing routing policy")?;
+            let chosen = split.rules.borrow_mut().group(&mut ips)?;
             if ip.is_none() && chosen == Line::Foreign {
-                ips = self.foreign.lookup(&host).await?;
+                ips = split.foreign.lookup(&host).await?;
             }
             chosen
         };
@@ -237,7 +321,7 @@ impl Engine {
             id,
             target: format_args!("{host}:{port}"),
             outbound: line,
-            interface: &self.outbound(line).iface,
+            interface: &self.outbound(line)?.iface,
         });
         Ok(Plan {
             host,
@@ -248,7 +332,9 @@ impl Engine {
     }
 
     pub fn current_link(&self, line: Line, link: &Rc<net::Interface>) -> bool {
-        let out = self.outbound(line);
+        let Ok(out) = self.outbound(line) else {
+            return false;
+        };
         #[cfg(test)]
         let iface = if self.check_dial.is_some() {
             "lo0"
@@ -261,7 +347,7 @@ impl Engine {
     }
 
     pub async fn connect(&self, id: u64, p: Plan<'_>) -> Result<Connected> {
-        let line = self.outbound(p.line);
+        let line = self.outbound(p.line)?;
         let (socket, metrics) = nodes::connect(
             &line.nodes,
             &line.iface,
@@ -284,23 +370,24 @@ impl Engine {
     }
 
     async fn update(self: Rc<Self>, source: Source, interval: Duration) {
+        let Some(split) = &self.split else { return };
         let mut etag = None;
         let kind = source.kind;
         loop {
             sleep(interval).await;
-            if self.rules.borrow_mut().skip(kind) {
+            if split.rules.borrow_mut().skip(kind) {
                 continue;
             }
             let result = async {
                 match timeout(
                     Duration::from_secs(20),
-                    self.foreign.fetch(&source, etag.as_deref()),
+                    split.foreign.fetch(&source, etag.as_deref()),
                 )
                 .await??
                 {
                     None => Ok::<_, anyhow::Error>(Event::RuleUnchanged { kind }),
                     Some((data, next)) => {
-                        self.rules.borrow_mut().apply(kind, &data)?;
+                        split.rules.borrow_mut().apply(kind, &data)?;
                         etag = next;
                         Ok(Event::RuleUpdated { kind })
                     }
@@ -349,13 +436,43 @@ impl Engine {
         Ok(Some(socket))
     }
 
+    #[cfg(test)]
     pub async fn accept(
         self: Rc<Self>,
         listener: tokio::net::TcpListener,
         limit: usize,
     ) -> Result<()> {
-        let file_limit = proxy_file_limit(limit)?;
-        let (limit, idle_limit) = connection_limits(limit, file_limit);
+        self.serve(listener, limit, None).await
+    }
+
+    async fn serve(
+        self: Rc<Self>,
+        listener: tokio::net::TcpListener,
+        clients: usize,
+        wired: Option<tokio::net::TcpListener>,
+    ) -> Result<()> {
+        let count = 1 + usize::from(wired.is_some());
+        let file_limit = proxy_file_limit(clients, count)?;
+        let (limit, idle) = connection_limits(clients, file_limit, count);
+        let extra =
+            wired.map(|socket| Rc::new(self.wired()).listen(socket, file_limit, limit, idle));
+        let main = self.listen(listener, file_limit, limit, idle);
+        match extra {
+            None => main.await,
+            Some(wired) => tokio::select! {
+                result = main => result,
+                result = wired => result,
+            },
+        }
+    }
+
+    async fn listen(
+        self: Rc<Self>,
+        listener: tokio::net::TcpListener,
+        file_limit: usize,
+        limit: usize,
+        idle_limit: usize,
+    ) -> Result<()> {
         ensure!(limit > 0, "no file descriptors available for proxy clients");
         self.pool.borrow_mut().limit = idle_limit;
         let capacity = Rc::new(());
@@ -469,6 +586,7 @@ pub async fn run(
     mut rules: Rules,
     log: Rc<Log>,
     inherited: Option<i32>,
+    wired: Option<WiredListener>,
 ) -> Result<()> {
     rules.private_cache()?;
     rules.prime_policy();
@@ -477,28 +595,132 @@ pub async fn run(
     let listener = net::listener(c.listen, inherited)
         .await
         .context("proxy listener")?;
+    let wired = match wired {
+        Some(source) => Some(source.open(&c, inherited).await.context("wired listener")?),
+        None => None,
+    };
     let engine = Rc::new(Engine::new(c, rules, log)?);
     for source in sources {
         let period = source.period()?;
         spawn_local(engine.clone().update(source, period));
     }
-    engine.accept(listener, cap).await
+    engine.serve(listener, cap, wired).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn wired_has_only_the_primary_domestic_resolver_and_dialer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (cfg, rules, log) = crate::tests::fixture(root.path())?;
+        let main = Engine::new(cfg, rules, log)?;
+        let wired = main.wired();
+        assert!(Rc::ptr_eq(&main.domestic, &wired.domestic));
+        assert!(wired.outbound(Line::Foreign).is_err());
+        let normal = main.resolve(1, "remote.test", 443).await?;
+        assert_eq!(normal.line, Line::Foreign);
+        assert_eq!(normal.ips.as_slice(), [Ipv4Addr::new(8, 8, 8, 8)]);
+        assert!(wired.connect(WIRED_ID + 1, normal).await.is_err());
+        let plan = wired.resolve(WIRED_ID + 2, "remote.test", 443).await?;
+        assert_eq!(plan.line, Line::Domestic);
+        assert_eq!(plan.ips.as_slice(), [Ipv4Addr::new(1, 1, 1, 1)]);
+        assert!(
+            wired
+                .resolve(WIRED_ID + 3, "protected.local.test", 443)
+                .await
+                .is_err()
+        );
+        assert!(wired.resolve(WIRED_ID + 4, "127.0.0.1", 443).await.is_err());
+        assert_eq!(
+            main.resolve(2, "remote.test", 443).await?.line,
+            Line::Foreign
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wired_inheritance_rejects_public_addresses_and_fixed_production_ports() {
+        for source in [
+            "3@0.0.0.0:2345",
+            "4@127.0.0.1:17891",
+            "4@127.0.0.1:17890",
+            "4@127.0.0.1:0",
+            "2@127.0.0.1:1234",
+            "launchd@",
+            "launchd@lo0",
+        ] {
+            assert!(source.parse::<WiredListener>().is_err(), "{source}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wired_forwards_http_connect_and_socks_without_a_controller() -> Result<()> {
+        use crate::tests::headers;
+        use tokio::{io::AsyncReadExt, net::TcpListener, task::LocalSet};
+        LocalSet::new()
+            .run_until(timeout(Duration::from_secs(5), async {
+                let root = tempfile::tempdir()?;
+                let (cfg, rules, log) = crate::tests::fixture(root.path())?;
+                let mut wired = Engine::new(cfg, rules, log)?.wired();
+                let origin = TcpListener::bind("127.0.0.1:0").await?;
+                let SocketAddr::V4(target) = origin.local_addr()? else {
+                    unreachable!()
+                };
+                wired.check_dial = Some(Box::new(move |p| {
+                    assert_eq!(p.line, Line::Domestic);
+                    assert_eq!(p.host, "remote.test");
+                    target
+                }));
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?;
+                let server = spawn_local(Rc::new(wired).accept(listener, 4));
+                let mut http = TcpStream::connect(addr).await?;
+                http.write_all(
+                    b"GET http://remote.test/list HTTP/1.1\r\nHost: remote.test\r\n\r\n",
+                )
+                .await?;
+                let mut peer = origin.accept().await?.0;
+                assert!(headers(&mut peer).await?.starts_with("GET /list "));
+                peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                    .await?;
+                assert!(headers(&mut http).await?.starts_with("HTTP/1.1 200"));
+                assert_eq!(http.read_u16().await?, u16::from_be_bytes(*b"[]"));
+                let mut tunnel = TcpStream::connect(addr).await?;
+                tunnel
+                    .write_all(
+                        b"CONNECT remote.test:443 HTTP/1.1\r\nHost: remote.test:443\r\n\r\nx",
+                    )
+                    .await?;
+                assert!(headers(&mut tunnel).await?.starts_with("HTTP/1.1 200"));
+                assert_eq!(origin.accept().await?.0.read_u8().await?, b'x');
+                let mut socks = TcpStream::connect(addr).await?;
+                socks
+                    .write_all(b"\x05\x01\x00\x05\x01\x00\x03\x0bremote.test\x01\xbby")
+                    .await?;
+                let mut ack = [0; 12];
+                socks.read_exact(&mut ack).await?;
+                assert_eq!(ack[..6], [5, 0, 5, 0, 0, 1]);
+                assert_eq!(origin.accept().await?.0.read_u8().await?, b'y');
+                server.abort();
+                Ok(())
+            }))
+            .await?
+    }
+
     #[test]
     fn reserve_files_for_both_ends_before_allowing_idle_http_connections() {
-        assert_eq!(connection_limits(512, 1216), (512, 128));
-        assert_eq!(connection_limits(512, 1096), (512, 8));
-        assert_eq!(connection_limits(512, 256), (96, 0));
-        assert_eq!(connection_limits(512, 32), (8, 0));
-        assert_eq!(connection_limits(8, usize::MAX), (8, 128));
+        assert_eq!(connection_limits(512, 1216, 1), (512, 128));
+        assert_eq!(connection_limits(512, 1096, 1), (512, 8));
+        assert_eq!(connection_limits(512, 256, 1), (96, 0));
+        assert_eq!(connection_limits(512, 32, 1), (8, 0));
+        assert_eq!(connection_limits(8, usize::MAX, 1), (8, 128));
         for files in 0..=1400 {
-            let (clients, idle) = connection_limits(512, files);
+            let (clients, idle) = connection_limits(512, files, 1);
             assert!(2 * clients + idle + SERVICE_FDS.min(files / 2) <= files);
+            let (clients, idle) = connection_limits(512, files, 2);
+            assert!(2 * (2 * clients + idle) + SERVICE_FDS.min(files / 2) <= files);
         }
     }
 

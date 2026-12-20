@@ -5,9 +5,11 @@ mod live;
 mod model;
 mod pf;
 mod process;
+pub(super) use launch::{ethernet, greeting};
 use model::*;
 pub(super) use process::path as executable_path;
 use process::{Account, identity, inspect};
+use std::process::Child;
 
 fn archive(h: &Mac, s: &State) -> Result<PathBuf> {
     let boot = process::boot(h)?;
@@ -28,6 +30,10 @@ fn archive(h: &Mac, s: &State) -> Result<PathBuf> {
     fs::rename(SESSION, &path)?;
     Ok(path)
 }
+pub(super) fn verify_shared(h: &Mac, iface: &str) -> Result<u32> {
+    Ok(launch::shared_proxy(h, iface)?.pid.try_into()?)
+}
+
 pub(super) fn upgrade_lock(h: &Mac, reboot: bool) -> Result<File> {
     let lock = session_lock()?;
     if let Some(state) = optional(State::read())? {
@@ -90,12 +96,7 @@ fn reuse(h: &Mac, mut s: State, uid: u32) -> Result<()> {
     );
     Ok(())
 }
-fn release(
-    h: &Mac,
-    s: &mut State,
-    a: &Account,
-    mut workers: Option<launch::Workers>,
-) -> Result<()> {
+fn release(h: &Mac, s: &mut State, a: &Account, mut gui: Option<Child>) -> Result<()> {
     ensure!(
         !s.digest.is_empty() && !s.token.is_empty() && (s.app.is_none() || s.tracking),
         "incomplete PF or socket ownership"
@@ -112,13 +113,11 @@ fn release(
         );
     }
     s.phase("releasing")?;
-    if let Some(p) = &s.proxy {
-        launch::stop_proxy(p)?;
+    launch::stop_owned_proxy(h, s)?;
+    if let Some(child) = gui.as_mut() {
+        child.try_wait()?;
     }
-    if let Some(w) = workers.as_mut() {
-        w.reap()?;
-    }
-    drop(workers);
+    drop(gui);
     pf::release(h, s, &a.name)?;
     ensure!(State::read()? == *s, "session changed during cleanup");
     if !s.cache.is_empty() {
@@ -127,36 +126,39 @@ fn release(
     fs::remove_file(SESSION)?;
     Ok(())
 }
-fn supervise(
-    h: &Mac,
-    s: &mut State,
-    a: &Account,
-    mut workers: Option<launch::Workers>,
-) -> Result<()> {
+fn supervise(h: &Mac, s: &mut State, a: &Account, mut gui: Option<Child>) -> Result<()> {
     loop {
         if let Err(e) = h
             .wait(Duration::from_secs(5))
             .and_then(|_| pf::verify(h, s, &a.name))
         {
-            if let Some(p) = &s.proxy {
-                launch::stop_proxy(p)?;
-            }
+            launch::stop_owned_proxy(h, s)?;
             return Err(e.context("wired supervision interrupted, retaining PF"));
         }
-        if let Some(w) = workers.as_mut() {
-            w.reap()?;
+        if let Some(child) = gui.as_mut() {
+            child.try_wait()?;
         }
         let snap = inspect(s)?;
         let counts = s.observe(&snap)?;
-        ensure!(
-            s.proxy.as_ref().is_some_and(|p| snap.processes.contains(p)),
-            "temporary proxy exited"
-        );
         if counts == (0, 0) {
-            return release(h, s, a, workers);
+            return release(h, s, a, gui);
         }
+        refresh_proxy(h, s, &snap)?;
     }
 }
+fn refresh_proxy(h: &Mac, s: &mut State, snap: &Snapshot) -> Result<()> {
+    let previous = s.proxy.as_ref().context("missing session proxy")?;
+    if snap.processes.contains(previous) {
+        return Ok(());
+    }
+    ensure!(
+        s.shared() && identity(previous.pid)?.is_none(),
+        "proxy identity lost or recycled"
+    );
+    s.proxy = Some(launch::shared_proxy(h, &s.wired)?);
+    s.save()
+}
+
 fn recover(h: &Mac, s: &mut State, a: &Account) -> Result<()> {
     if s.releasing() {
         return release(h, s, a, None);
@@ -168,7 +170,8 @@ fn recover(h: &Mac, s: &mut State, a: &Account) -> Result<()> {
         matches!(s.phase.as_str(), "held" | "active") && !s.launch_pending && !s.token.is_empty(),
         "incomplete session"
     );
-    s.members(&snap)?;
+    refresh_proxy(h, s, &snap)?;
+    s.members(&inspect(s)?)?;
     launch::ready(h, s)?;
     s.last_error.clear();
     s.phase("active")?;
@@ -176,7 +179,8 @@ fn recover(h: &Mac, s: &mut State, a: &Account) -> Result<()> {
 }
 fn begin(h: &Mac, s: &mut State, a: &Account) -> Result<()> {
     pf::enable(h, s, &a.name)?;
-    let mut workers = launch::start_proxy(h, s)?;
+    s.proxy = Some(launch::shared_proxy(h, &s.wired)?);
+    let mut gui = None;
     s.phase("proxy")?;
     ensure!(
         !inspect(s)?.processes.iter().any(|id| s.matches_app(id)),
@@ -184,7 +188,7 @@ fn begin(h: &Mac, s: &mut State, a: &Account) -> Result<()> {
     );
     s.launch_pending = true;
     s.phase("launching")?;
-    launch::start_app(h, s, a, &mut workers)?;
+    launch::start_app(h, s, a, &mut gui)?;
     let snap = inspect(s)?;
     s.observe(&snap)?;
     s.members(&snap)?;
@@ -197,7 +201,7 @@ fn begin(h: &Mac, s: &mut State, a: &Account) -> Result<()> {
         "{}",
         json!({"session":"started","state":s,"unresolved_paths":snap.unresolved,"download_verified":false,"instruction":instruction})
     );
-    supervise(h, s, a, Some(workers))
+    supervise(h, s, a, gui)
 }
 const CREDENTIALS: &str = "unknown: libproc does not expose so_cred";
 fn status(h: &Mac, s: &State, a: &Account) -> Value {
@@ -237,14 +241,21 @@ fn evidence(h: &Mac, s: &State, a: &Account) -> Result<Value> {
         let snap = inspect(s)?;
         s.processes(&snap)?;
         s.counts(&snap)?;
-        let mut ids = vec![p.clone()];
+        let mut ids = if s.shared() {
+            Vec::new()
+        } else {
+            vec![p.clone()]
+        };
         for id in &snap.processes {
             if id.has(s.gid) && !ids.iter().any(|v| v.pid == id.pid) {
                 ids.push(id.clone());
             }
         }
-        ensure!(ids.len() <= 64, "too many controlled processes");
-        ids[1..].sort_by_key(|v| v.pid);
+        ensure!(
+            !ids.is_empty() && ids.len() <= 64,
+            "invalid controlled process count"
+        );
+        ids.sort_by_key(|v| v.pid);
         Ok((snap, ids))
     };
     let labels = || -> Result<String> {
@@ -263,11 +274,11 @@ fn evidence(h: &Mac, s: &State, a: &Account) -> Result<Value> {
     cmd.extend(["-L", "3", "-s", "2"]);
     let csv = h.exec(&cmd, 15)?.ok()?;
     ensure!(csv.len() <= 1 << 20, "excessive nettop output");
-    let recent = launch::cache(s, false)?;
+    let recent = launch::recent_log(s)?;
     let last = labels()?;
     let (after, next) = sample()?;
     let mut exited = vec![];
-    for p in &ids[1..] {
+    for p in &ids {
         if let Some(live) = identity(p.pid)? {
             ensure!(&live == p, "sampled PID recycled");
         } else {
@@ -277,6 +288,7 @@ fn evidence(h: &Mac, s: &State, a: &Account) -> Result<Value> {
     let added: Vec<_> = next.iter().filter(|id| !ids.contains(id)).collect();
     Ok(
         json!({"state":s,"sample_started_at":start,"sample_finished_at":stamp(),"nettop_csv":csv,"recent_proxy_log":recent,
+        "proxy_log_scope":if s.shared() { "wired listener since app start, not per-process attribution" } else { "legacy session proxy" },
         "barrier_verified_before_and_after":true,"proxy_identity_verified_before_and_after":true,"sampled_processes":ids,
         "exited_sampled_processes":exited,"new_controlled_processes_not_sampled":added,"sampled_process_set_stable":exited.is_empty()&&added.is_empty(),
         "pf_labels_before":first,"pf_labels_after":last,"original_socket_credentials":CREDENTIALS,"socket_observation_persisted":s.tracking,

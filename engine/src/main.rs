@@ -40,6 +40,7 @@ struct Options {
     limit: u64,
     backups: usize,
     fd: Option<i32>,
+    wired: Option<proxy::WiredListener>,
 }
 
 fn parse(cmd: &str, mut args: impl Iterator<Item = String>) -> Result<Options> {
@@ -51,6 +52,7 @@ fn parse(cmd: &str, mut args: impl Iterator<Item = String>) -> Result<Options> {
         limit: 2 << 20,
         backups: 3,
         fd: None,
+        wired: None,
     };
     while let Some(arg) = args.next() {
         let flag = arg
@@ -75,10 +77,17 @@ fn parse(cmd: &str, mut args: impl Iterator<Item = String>) -> Result<Options> {
             "log-file" => opts.log = Some(value.into()),
             "log-max-size" => opts.limit = value.parse()?,
             "log-max-backups" => opts.backups = value.parse()?,
+            "wired-listener" => {
+                ensure!(
+                    !opts.check && opts.wired.is_none(),
+                    "invalid wired listener option"
+                );
+                opts.wired = Some(value.parse()?);
+            }
             "listen-fd" => {
                 let fd = value.parse()?;
                 ensure!(
-                    !opts.check && (3..=1024).contains(&fd),
+                    !opts.check && opts.fd.is_none() && (3..=1024).contains(&fd),
                     "invalid inherited listener descriptor"
                 );
                 opts.fd = Some(fd);
@@ -110,7 +119,7 @@ async fn proxy_tasks(log: &Log, run: impl Future<Output = Result<()>> + 'static)
 }
 
 async fn serve(opts: Options, config: Config, rules: Rules, log: Rc<Log>) -> Result<()> {
-    let run = proxy::run(config, rules, log, opts.fd);
+    let run = proxy::run(config, rules, log, opts.fd, opts.wired);
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {

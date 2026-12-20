@@ -25,6 +25,8 @@ pub(super) struct User {
 #[serde(deny_unknown_fields)]
 pub(super) struct Service {
     pub version: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wired_listener: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_sha256: Option<String>,
     pub engine_config: String,
@@ -246,6 +248,7 @@ impl Service {
         };
         let c = Self {
             version: 1,
+            wired_listener: false,
             resident_sha256: None,
             engine_config: PROXY.into(),
             routes,
@@ -275,8 +278,27 @@ impl Service {
             }
             job
         };
-        [dns,json!({"Label":PROXY_LABEL,"UserName":"nobody","RunAtLoad":true,"KeepAlive":true,"ThrottleInterval":5,"ExitTimeOut":10,
-            "ProgramArguments":[BIN,"run","--disable-color","--log-file",PROXY_LOG,"--log-max-size","2097152","--log-max-backups","3","-c",PROXY]}),
+        let mut args = vec![
+            BIN,
+            "run",
+            "--disable-color",
+            "--log-file",
+            PROXY_LOG,
+            "--log-max-size",
+            "2097152",
+            "--log-max-backups",
+            "3",
+        ];
+        let mut proxy = json!({"Label":PROXY_LABEL,"UserName":"nobody","RunAtLoad":true,"KeepAlive":true,"ThrottleInterval":5,"ExitTimeOut":10});
+        let source = format!("launchd@{}", r.wired_interface);
+        if self.wired_listener {
+            args.extend(["--wired-listener", &source]);
+            proxy["Sockets"] = json!({"WiredTCP":{"SockType":"stream","SockFamily":"IPv4","SockNodeName":"127.0.0.1",
+                "SockServiceName":crate::proxy::WIRED_PORT.to_string(),"SockPassive":true}});
+        }
+        args.extend(["-c", PROXY]);
+        proxy["ProgramArguments"] = json!(args);
+        [dns,proxy,
             worker(OBSERVER,"observe","network-split-dns-event-route-agent",0,json!(true)),
             worker(ROUTES,"routes","china-route",0,json!({"NetworkState":true})),
             worker(GUARD,"guard","network-split-guard",30,json!({"NetworkState":true})),

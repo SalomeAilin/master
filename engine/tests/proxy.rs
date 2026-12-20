@@ -57,10 +57,20 @@ impl Worker {
         limit: u64,
         fd_limit: Option<(libc::rlim_t, usize)>,
     ) -> Result<Self> {
+        Self::with_wired(dir, listener, limit, fd_limit, None).await
+    }
+
+    async fn with_wired(
+        dir: &Path,
+        listener: &TcpListener,
+        limit: u64,
+        fd_limit: Option<(libc::rlim_t, usize)>,
+        wired: Option<&TcpListener>,
+    ) -> Result<Self> {
         let file = fs::File::open(dir.join("input.json"))?;
         let log = dir.join("service.log");
         let dup = |fd| -> Result<OwnedFd> {
-            let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5) };
+            let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 6) };
             ensure!(raw >= 0, "cannot duplicate test descriptor");
             Ok(unsafe { OwnedFd::from_raw_fd(raw) })
         };
@@ -79,9 +89,21 @@ impl Worker {
         .arg("--log-max-size")
         .arg(limit.to_string())
         .args(["--log-max-backups", "3"]);
+        let extra = wired
+            .map(|socket| -> Result<OwnedFd> {
+                cmd.arg("--wired-listener")
+                    .arg(format!("5@{}", socket.local_addr()?));
+                dup(socket.as_raw_fd())
+            })
+            .transpose()?;
         unsafe {
             cmd.pre_exec(move || {
-                if libc::dup2(config.as_raw_fd(), 3) < 0 || libc::dup2(socket.as_raw_fd(), 4) < 0 {
+                if libc::dup2(config.as_raw_fd(), 3) < 0
+                    || libc::dup2(socket.as_raw_fd(), 4) < 0
+                    || extra
+                        .as_ref()
+                        .is_some_and(|fd| libc::dup2(fd.as_raw_fd(), 5) < 0)
+                {
                     return Err(std::io::Error::last_os_error());
                 }
                 if let Some((n, inherited)) = fd_limit {
@@ -338,6 +360,49 @@ async fn assert_route(dir: &Path, addr: SocketAddr, name: &str, line: Option<&st
     }
     assert!(rejected);
     assert_eq!(actual.as_deref(), line, "{name}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_process_serves_both_ports_without_a_session_or_cross_line_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let main = setup(path, "127.0.0.1:1".parse()?)?;
+    let wired = TcpListener::bind("127.0.0.1:0")?;
+    let worker = Worker::with_wired(path, &main, 1 << 20, Some((128, 0)), Some(&wired)).await?;
+    let (primary, dedicated) = (main.local_addr()?, wired.local_addr()?);
+    drop((main, wired));
+    for name in ["protected.test", "foreign.test", "1.1.1.1"] {
+        assert_route(path, primary, name, Some("foreign")).await?;
+        assert_route(path, dedicated, name, Some("domestic")).await?;
+    }
+    assert_route(path, dedicated, "bad.test", None).await?;
+    assert_route(path, primary, "domestic.test", Some("domestic")).await?;
+    let log = fs::read_to_string(path.join("service.log"))?;
+    let starts = log
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let starts = starts
+        .iter()
+        .filter(|v| v["event"] == "started")
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 2);
+    assert!(
+        starts
+            .iter()
+            .all(|v| v["client_limit"] == 16 && v["idle_limit"] == 0)
+    );
+    let mut busy = Vec::new();
+    for _ in 0..16 {
+        busy.push(timeout(WAIT, greet(dedicated)).await??);
+    }
+    assert!(timeout(WAIT, greet(dedicated)).await?.is_err());
+    assert_route(path, primary, "foreign.test", Some("foreign")).await?;
+    drop(busy);
+    worker.stop().await?;
+    assert!(TcpStream::connect(primary).await.is_err());
+    assert!(TcpStream::connect(dedicated).await.is_err());
     Ok(())
 }
 

@@ -401,6 +401,7 @@ pub(in crate::control) fn upgrade(
         );
     }
     let mut c = prior.clone();
+    c.wired_listener = true;
     if native {
         ensure!(unified, "native DNS migration requires unified service");
         c.version = 2;

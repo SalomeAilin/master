@@ -5,7 +5,8 @@ use std::{
     io,
     net::{SocketAddr, SocketAddrV4},
     num::NonZeroU32,
-    os::fd::FromRawFd,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    ptr, slice,
     time::Duration,
 };
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -258,13 +259,57 @@ impl BoundTcp<'_> {
     }
 }
 
+unsafe extern "C" {
+    fn launch_activate_socket(
+        name: *const libc::c_char,
+        fds: *mut *mut libc::c_int,
+        count: *mut usize,
+    ) -> libc::c_int;
+}
+
+pub(crate) fn activated_sockets(name: &CStr) -> Result<Vec<OwnedFd>> {
+    let mut raw = ptr::null_mut();
+    let mut count = 0;
+    let err = unsafe { launch_activate_socket(name.as_ptr(), &mut raw, &mut count) };
+    if err != 0 {
+        return Err(io::Error::from_raw_os_error(err).into());
+    }
+    ensure!(!raw.is_null(), "missing launchd sockets");
+    let mut fds = Vec::new();
+    unsafe {
+        for &fd in slice::from_raw_parts(raw, count) {
+            if fd >= 3 && !fds.iter().any(|old: &OwnedFd| old.as_raw_fd() == fd) {
+                fds.push(OwnedFd::from_raw_fd(fd));
+            }
+        }
+        libc::free(raw.cast());
+    }
+    ensure!(
+        fds.len() == count && (1..=4).contains(&count),
+        "invalid launchd socket set"
+    );
+    Ok(fds)
+}
+
+pub(crate) fn activated_listener(name: &CStr, endpoint: SocketAddrV4) -> Result<TcpListener> {
+    let mut sockets = activated_sockets(name)?;
+    ensure!(sockets.len() == 1, "expected one TCP listener");
+    let fd = sockets.remove(0);
+    verify_listener(fd.as_raw_fd())?;
+    adopt_listener(endpoint, fd)
+}
+
 pub async fn listener(endpoint: SocketAddrV4, inherited: Option<i32>) -> Result<TcpListener> {
     let Some(fd) = inherited else {
         return Ok(TcpListener::bind(endpoint).await?);
     };
     ensure!((3..=1024).contains(&fd), "invalid listener descriptor");
     verify_listener(fd)?;
-    let socket = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    adopt_listener(endpoint, unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn adopt_listener(endpoint: SocketAddrV4, fd: OwnedFd) -> Result<TcpListener> {
+    let socket = std::net::TcpListener::from(fd);
     ensure!(
         endpoint.ip().is_loopback() && socket.local_addr()? == SocketAddr::V4(endpoint),
         "inherited listener mismatch"

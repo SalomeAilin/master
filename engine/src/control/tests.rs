@@ -97,6 +97,7 @@ pub(super) fn config() -> Service {
     let home = "/Users/test".to_owned();
     Service {
         version: 2,
+        wired_listener: false,
         resident_sha256: None,
         engine_config: PROXY.into(),
         status: service::User {
@@ -689,9 +690,10 @@ fn dns_correlation_ttl_port_pid_and_bounded_history() -> Result<()> {
 fn both_service_layouts_roundtrip_and_reject_argument_drift() -> Result<()> {
     let h = Mac::new()?;
     let d = tmp()?;
-    for version in [1, 2] {
+    for (version, wired_listener) in [(1, false), (2, false), (1, true), (2, true)] {
         let mut c = config();
         c.version = version;
+        c.wired_listener = wired_listener;
         let jobs = c.jobs();
         assert_eq!(jobs.len(), 7);
         for job in jobs.into_iter().chain([service::parent()]) {
@@ -712,6 +714,34 @@ fn both_service_layouts_roundtrip_and_reject_argument_drift() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn wired_listener_upgrade_changes_only_the_proxy_job_and_preserves_legacy_config() -> Result<()> {
+    let mut c = config();
+    let legacy = serde_json::to_value(&c)?;
+    assert!(legacy.get("wired_listener").is_none());
+    let prior: Service = serde_json::from_value(legacy)?;
+    c.wired_listener = true;
+    assert_eq!(c.routes, prior.routes);
+    for (old, new) in prior.jobs().into_iter().zip(c.jobs()) {
+        if old.label() == PROXY_LABEL {
+            assert!(old.0.get("Sockets").is_none());
+            assert_eq!(new.0["UserName"], "nobody");
+            let socket = &new.0["Sockets"]["WiredTCP"];
+            assert_eq!(socket["SockNodeName"], "127.0.0.1");
+            assert_eq!(socket["SockServiceName"], "17891");
+            let args: Vec<String> = serde_json::from_value(new.0["ProgramArguments"].clone())?;
+            assert_eq!(&args[args.len() - 2..], ["-c", PROXY]);
+            let opts = crate::parse("run", args.into_iter().skip(2))?;
+            assert!(
+                matches!(opts.wired, Some(crate::proxy::WiredListener::Launchd(iface)) if iface == c.routes.wired_interface)
+            );
+        } else {
+            assert_eq!(old.0, new.0);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn files_never_follow_links_or_truncate_live_output() -> Result<()> {
     let d = tmp()?;
@@ -839,6 +869,16 @@ fn installed_definitions_read_only() -> Result<()> {
     c.routes.wifi_interface = proxy.foreign.interface;
     c.validate()?;
     c.installed()?;
+    let version = host.run(&[BIN, "version"])?;
+    let release = version
+        .trim()
+        .strip_prefix("network-domain-engine ")
+        .context("unknown installed engine")?
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(release.len() == 3, "invalid installed version");
+    c.wired_listener = release.as_slice() >= [0, 5, 31].as_slice();
     for j in c.jobs().into_iter().chain([service::parent()]) {
         let actual = service::read_plist(&host, &j.path())?;
         if j.0 != actual {
@@ -881,6 +921,47 @@ fn installed_definitions_read_only() -> Result<()> {
     Ok(())
 }
 
+fn isolated_proxy_job(path: &Path, bin: &str, job: &mut Value) -> Result<()> {
+    use std::os::unix::fs::chown;
+    for port in [17890, crate::proxy::WIRED_PORT] {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    }
+    fs::set_permissions(path, Permissions::from_mode(0o755))?;
+    drop(crate::tests::fixture(path)?);
+    let data = path.join("worker");
+    fs::create_dir(&data)?;
+    fs::set_permissions(&data, Permissions::from_mode(0o700))?;
+    chown(&data, Some(NOBODY), Some(NOBODY))?;
+    let worker = path.join("proxy");
+    fs::copy(bin, &worker)?;
+    fs::set_permissions(&worker, Permissions::from_mode(0o755))?;
+    let config = path.join("config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&config)?)?;
+    cfg["listen"] = json!("127.0.0.1:17890");
+    cfg["domestic"]["interface"] = json!("en999");
+    cfg["cache_directory"] = json!(data.join("cache"));
+    fs::write(&config, serde_json::to_vec(&cfg)?)?;
+    for name in ["config", "china", "domestic", "foreign"] {
+        fs::set_permissions(
+            path.join(format!("{name}.json")),
+            Permissions::from_mode(0o644),
+        )?;
+    }
+    for arg in job["ProgramArguments"]
+        .as_array_mut()
+        .context("missing proxy arguments")?
+    {
+        match arg.as_str() {
+            Some(BIN) => *arg = json!(worker),
+            Some(PROXY) => *arg = json!(config),
+            Some(PROXY_LOG) => *arg = json!(data.join("proxy.log")),
+            _ => {}
+        }
+    }
+    job["KeepAlive"] = json!(false);
+    Ok(())
+}
+
 #[test]
 #[ignore = "only in a disposable macOS CI VM"]
 fn launchd_accepts_generated_jobs() -> Result<()> {
@@ -899,6 +980,8 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
         .tempdir_in("/private/tmp")?;
     let mut c = config();
     c.version = 1;
+    c.wired_listener = true;
+    c.routes.wired_interface = "en999".into();
     c.status.user = user;
     let file = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("Cargo.toml")
@@ -925,12 +1008,18 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
     );
     for (i, mut job) in c.jobs().into_iter().chain([service::parent()]).enumerate() {
         let test_user = job.label() == STATUS;
+        let proxy = job.label() == PROXY_LABEL;
         let name = format!("com.local.network-split-test.{}.{i}", std::process::id());
+        if proxy {
+            isolated_proxy_job(d.path(), bin, &mut job.0)?;
+        }
         let map = job.0.as_object_mut().unwrap();
         map.insert("Label".into(), json!(name));
-        map.insert("ProgramArguments".into(), json!(["/usr/bin/true"]));
-        for k in ["KeepAlive", "RunAtLoad"] {
-            map.insert(k.into(), json!(false));
+        if !proxy {
+            map.insert("ProgramArguments".into(), json!(["/usr/bin/true"]));
+            for k in ["KeepAlive", "RunAtLoad"] {
+                map.insert(k.into(), json!(false));
+            }
         }
         for k in [
             "StartInterval",
@@ -940,7 +1029,7 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
         ] {
             map.remove(k);
         }
-        if !test_user {
+        if !test_user && !proxy {
             map.remove("UserName");
         }
         let path = d.path().join(format!("{name}.plist"));
@@ -954,6 +1043,34 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
         h.run(&[LAUNCH, "bootstrap", "system", path])?;
         let label = format!("system/{name}");
         let result = (|| -> Result<()> {
+            if proxy {
+                for _ in 0..60 {
+                    let info = service::Launch::read(&h, &name)?.context("test proxy missing")?;
+                    ensure!(
+                        matches!(info.exit.as_str(), "" | "(never exited)"),
+                        "test proxy exited"
+                    );
+                    if info.pid > 0
+                        && info.state == "running"
+                        && wired::greeting(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 17890)).is_ok()
+                    {
+                        wired::greeting(SocketAddrV4::new(
+                            Ipv4Addr::LOCALHOST,
+                            crate::proxy::WIRED_PORT,
+                        ))?;
+                        let pid = info.pid.to_string();
+                        ensure!(
+                            h.run(&["/bin/ps", "-p", &pid, "-o", "user="])?.trim() == "nobody"
+                                && service::Launch::read(&h, &name)?
+                                    .is_some_and(|next| next.pid == info.pid),
+                            "test proxy identity changed"
+                        );
+                        return Ok(());
+                    }
+                    h.wait(Duration::from_millis(100))?;
+                }
+                bail!("isolated proxy did not serve both listeners");
+            }
             if test_user {
                 h.run(&[LAUNCH, "kickstart", &label])?;
                 for _ in 0..50 {
