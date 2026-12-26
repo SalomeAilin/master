@@ -431,6 +431,84 @@ async fn one_process_serves_both_ports_without_a_session_or_cross_line_fallback(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn netdisk_guard_wired_only() -> Result<()> {
+    let os = Command::new("/usr/bin/sw_vers")
+        .arg("-productVersion")
+        .output()?;
+    ensure!(os.status.success(), "cannot determine macOS version");
+    if std::str::from_utf8(&os.stdout)?
+        .split('.')
+        .next()
+        .context("no macOS version")?
+        .trim()
+        .parse::<u32>()?
+        < 15
+    {
+        eprintln!("NetdiskGuard requires macOS 15 or later");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path();
+    let check = path.join("netdisk-guard-tests");
+    let build = Command::new("/usr/bin/xcrun")
+        .args([
+            "swiftc",
+            "-swift-version",
+            "5",
+            "-warnings-as-errors",
+            "-D",
+            "OFFLINE_TEST",
+            "-parse-as-library",
+            "-target",
+        ])
+        .arg(if cfg!(target_arch = "aarch64") {
+            "arm64-apple-macosx15.0"
+        } else {
+            "x86_64-apple-macosx15.0"
+        })
+        .arg("-module-cache-path")
+        .arg(path.join("modules"))
+        .args([
+            "macos/NetdiskGuard/Policy.swift",
+            "macos/NetdiskGuard/Providers.swift",
+            "macos/NetdiskGuard/WiredRelay.swift",
+            "tests/netdisk_guard.swift",
+            "-o",
+        ])
+        .arg(&check)
+        .status()?;
+    ensure!(build.success(), "cannot build NetdiskGuard tests");
+    let main = setup(path, "127.0.0.1:1".parse()?)?;
+    let wired = TcpListener::bind("127.0.0.1:0")?;
+    let worker = Worker::with_wired(path, &main, 1 << 20, None, Some(&wired)).await?;
+    let port = wired.local_addr()?.port();
+    drop((main, wired));
+    let result = Command::new(check).arg(port.to_string()).status()?;
+    worker.stop().await?;
+    ensure!(result.success(), "NetdiskGuard regression failed");
+    let log = fs::read_to_string(path.join("service.log"))?;
+    let mut targets = Vec::new();
+    let mut rejected = 0;
+    for row in log.lines() {
+        let v: Value = serde_json::from_str(row)?;
+        match v["event"].as_str() {
+            Some("route") => {
+                assert_eq!(v["outbound"], "domestic");
+                assert_eq!(v["interface"], "missing-domestic-fixture");
+                targets.push(v["target"].as_str().context("no target")?.to_owned());
+            }
+            Some("connected") => panic!("unexpected fallback without a wired interface"),
+            Some("rejected") => rejected += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(targets, ["203.0.113.25:443", "protected.test:443"]);
+    assert_eq!(rejected, 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn refresh_rejects_bad_data_and_restart_uses_cache() -> Result<()> {
     let root = tempfile::tempdir()?;

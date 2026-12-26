@@ -470,6 +470,26 @@ sudo /usr/local/libexec/network-domain-engine wired-app open -app feishu -uid "$
 
 只支持签名和发布者匹配的 `/Applications/Lark.app`。启动时传入专用 HTTP 代理和禁用 QUIC 的参数。代理出网绑定有线，受控进程直接发起的 IPv4 TCP 只能在有线接口收发。原生连接选到 Wi-Fi 时会被拦截，UDP 和 IPv6 也会被拦截，通话、会议及部分辅助服务可能受影响。外部代发进程不在此保证范围内。需要用 `wired-app evidence` 在实际使用期间核对进程、连接和流量，不能仅凭启动参数认定所有请求都走有线。恢复或释放飞书会话时，给下文的 `recover`、`recover-reboot` 或 `release` 加上 `-app feishu`。
 
+### 百度网盘普通启动的网络扩展
+
+**2026-12-27，仅完成离线验证。** [NetdiskGuard](engine/macos/NetdiskGuard) 是可选的 macOS 系统扩展。现有 Rust 升级流程不会安装或启用它。完成签名、系统授权和实机验收前，仍需从下方的有线保护入口启动网盘。
+
+扩展按系统提供的审计令牌核对网盘应用及实际发起连接的进程，识别原版应用包下的辅助程序和网盘签名标识。过滤器只放行该应用向 `127.0.0.1:17891` 发起的 IPv4 TCP 连接。透明代理将接管到的其他网盘 TCP 连接经回环接口交给该端口的 SOCKS5 服务。完成握手后才读取应用数据。UDP、IPv6、其他回环端口和无法建立的有线连接均拒绝。其他应用不转发，DNS、系统 HTTP 代理、域名表、IP 表与 PF 配置均沿用原设置。
+
+过滤和转发打包在[同一系统扩展](https://developer.apple.com/forums/thread/695969)中。系统会向扩展提交其他应用的连接供识别。对完全没有来源信息的连接，扩展无法认定归属，会沿用系统处理方式。启用前已建立的连接、未归因到网盘的第三方代发、系统未投递的流量和扩展未运行的时段均需单独评估。
+
+在 macOS 15 及以上系统，默认测试会编译扩展的 Swift 代码，用临时端口对接 Rust 代理，模拟有线接口缺失。需要 macOS 15 或以上的 SDK 和已缓存的 Rust 依赖。在仓库根目录可单独运行这一项。
+
+```sh
+cargo test --manifest-path engine/Cargo.toml --offline --locked --test proxy -- --exact netdisk_guard_wired_only --nocapture
+```
+
+打包检查需另用 Xcode 构建 [NetdiskGuard](engine/macos/NetdiskGuard.xcodeproj) 的 Release 版本。离线检查可设 `CODE_SIGNING_ALLOWED=NO`，核对 `Contents/Library/SystemExtensions` 下的扩展和两个提供者类。正式构建需要同一开发团队的两个 App ID、[网络扩展权限](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.networkextension)、宿主的系统扩展安装权限，以及与 [Mach 服务名前缀匹配的应用组](https://developer.apple.com/forums/thread/776759)。在 Xcode 中配置团队、`GUARD_ID` 和描述文件。使用 Developer ID 分发时将 `NE_PROFILE_SUFFIX` 设成 `-systemextension`。签名材料留在本机。
+
+安装需要单独确认。启停前先关闭网盘和辅助进程，安全结束已有保护会话，核实主代理已接管 17891。宿主可执行文件 `NetdiskGuard.app/Contents/MacOS/NetdiskGuard` 接受 `enable`、`status` 和 `disable`。启用时先保存并回读过滤配置，再启动转发。转发失败会保留过滤配置。停用时顺序相反，保留已安装的扩展。无参数运行不会修改设置。
+
+配置已启用只说明系统接受了设置。实机验收须直接启动原版应用，核对文件列表、实际下载、代理源地址和辅助进程首批 TCP、UDP 流量。还需确认系统将原生 TCP 交给转发组件、有线断开后没有 Wi-Fi 收发、其他应用仍按原规则分流。若系统先拦截原生 TCP，下载可能失败，不能放宽过滤条件来通过验收。
+
 ### 百度网盘的有线保护入口
 
 **2026-12-26，0.5.31 普通启动与保护启动实测。** 两种方式都加载了文件列表。普通启动时，能关联到客户端的 56 次代理外连均使用有线源地址，但辅助进程还通过 Wi-Fi 与公网 UDP 19302 端口完成了两次收发。保护启动后，同一主代理继续监听两个端口，9 条能与网盘进程对应的连接均走有线。采样前后 PF 核验通过，保护会话累计拦截 42 个 UDP 包。复采时辅助进程没有新增 UDP 发送，无法据此确认具体哪几个包被拦截。隔离测试模拟有线不可用时，3 个请求均被拒绝。本次没有拔线或下载用户文件。
