@@ -85,6 +85,8 @@ private func policy() {
 }
 
 private final class Client: RelayClient {
+    var slow = false
+    let firstChunk = DispatchSemaphore(value: 0)
     var opened = 0
     var errors = 0
     var closed = 0
@@ -100,7 +102,12 @@ private final class Client: RelayClient {
     }
     func deliver(_ data: Data, completion: @escaping (Error?) -> Void) {
         received.append(data)
-        completion(nil)
+        firstChunk.signal()
+        if slow {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.03) { completion(nil) }
+        } else {
+            completion(nil)
+        }
     }
     func closeReadWithError(_ error: Error?) { close(error) }
     func closeWriteWithError(_ error: Error?) { close(error) }
@@ -111,10 +118,11 @@ private final class Client: RelayClient {
 }
 
 private enum Scenario: CaseIterable {
-    case success, noListener, noReply, badMethod, wiredDown, badAddress, shortReply, shutdown
+    case success, slowConsumer, reset, noListener, noReply, badMethod, wiredDown, badAddress, shortReply, shutdown
 }
 
 private func testRelay(_ scenario: Scenario) {
+    let success = scenario == .success || scenario == .slowConsumer
     let listener = socket(AF_INET, SOCK_STREAM, 0)
     check(listener >= 0)
     defer { close(listener) }
@@ -131,6 +139,7 @@ private func testRelay(_ scenario: Scenario) {
     }
     if scenario != .noListener { check(listen(listener, 1) == 0) }
     let client = Client()
+    client.slow = scenario == .slowConsumer || scenario == .reset
     let queue = DispatchQueue(label: "test.wired")
     let finished = DispatchSemaphore(value: 0)
     let port = Endpoint.Port(rawValue: UInt16(bigEndian: local.sin_port))!
@@ -168,11 +177,19 @@ private func testRelay(_ scenario: Scenario) {
             sendBytes(Data([5, 0]))
             check(receive(request.count) == request)
             switch scenario {
-            case .success:
+            case .success, .slowConsumer, .reset:
                 sendBytes(reply.prefix(3))
                 sendBytes(reply.dropFirst(3) + Data("data".utf8))
                 check(receive(5) == Data("first".utf8))
                 check(receive(1).isEmpty)
+                if scenario == .reset {
+                    check(client.firstChunk.wait(timeout: .now() + 3) == .success)
+                    var opt = linger(l_onoff: 1, l_linger: 0)
+                    check(setsockopt(peer, SOL_SOCKET, SO_LINGER, &opt, socklen_t(MemoryLayout<linger>.size)) == 0)
+                    check(close(peer) == 0)
+                    peer = -1
+                    break
+                }
                 sendBytes(Data("after-fin".utf8))
                 check(shutdown(peer, SHUT_WR) == 0)
             case .wiredDown:
@@ -189,14 +206,19 @@ private func testRelay(_ scenario: Scenario) {
     }
     check(finished.wait(timeout: .now() + 5) == .success)
     queue.sync {
+        print("loopback \(scenario) opened=\(client.opened) errors=\(client.errors) bytes=\(client.received.count)")
         check(client.closed == 2)
-        check(client.errors == (scenario == .success ? 0 : 2))
-        check(client.opened == (scenario == .success ? 1 : 0))
-        check(client.sent == (scenario == .success))
-        check(client.received == (scenario == .success ? Data("dataafter-fin".utf8) : Data()))
+        if scenario == .reset {
+            check(client.errors > 0 && client.opened == 1 && client.sent)
+            check(client.received == Data("data".utf8))
+        } else {
+            check(client.errors == (success ? 0 : 2))
+            check(client.opened == (success ? 1 : 0))
+            check(client.sent == success)
+            check(client.received == (success ? Data("dataafter-fin".utf8) : Data()))
+        }
         check(finished.wait(timeout: .now()) == .timedOut)
     }
-    print("PASS loopback \(scenario)")
 }
 
 private func testRust(_ port: Endpoint.Port) {

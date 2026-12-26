@@ -23,6 +23,7 @@ final class WiredRelay {
     private var completion: (() -> Void)?
     private var started = false
     private var opened = false
+    private var finishingUpload = false
     private var inputClosed = false
     private var outputClosed = false
 
@@ -60,6 +61,8 @@ final class WiredRelay {
                         }
                     }
                 }
+            case .failed where self.finishingUpload:
+                break
             case .failed(let error), .waiting(let error):
                 self.stop(error)
             case .cancelled:
@@ -95,6 +98,7 @@ final class WiredRelay {
         client.readData { [weak self] data, error in
             self?.onQueue(error) { tunnel in
                 guard let data, !data.isEmpty else {
+                    tunnel.finishingUpload = true
                     tunnel.socket.send(content: nil, contentContext: .finalMessage, isComplete: true,
                         completion: .contentProcessed { [weak tunnel] error in
                             tunnel?.onQueue(error) { $0.halfClose(input: true) }
@@ -111,12 +115,12 @@ final class WiredRelay {
     private func download() {
         socket.receive(minimumIncompleteLength: 1, maximumLength: 32768) { [weak self] data, _, eof, error in
             guard let self, self.completion != nil else { return }
-            if let error { return self.stop(error) }
             guard let data, !data.isEmpty else {
+                if let error { return self.stop(error) }
                 return eof ? self.halfClose(input: false) : self.stop()
             }
-            self.client.deliver(data) { [weak self] error in
-                self?.onQueue(error) { tunnel in
+            self.client.deliver(data) { [weak self] writeError in
+                self?.onQueue(writeError ?? error) { tunnel in
                     if eof { tunnel.halfClose(input: false) } else { tunnel.download() }
                 }
             }
