@@ -1,4 +1,8 @@
 use super::*;
+use hickory_proto::{
+    op::{Message, MessageType, OpCode, Query, ResponseCode},
+    rr::{DNSClass, Name, RData, RecordType},
+};
 use routes::{Route, lookup};
 use service::{Launch, escape};
 const SAMPLES: [&str; 5] = [
@@ -135,6 +139,127 @@ fn resolvers(raw: &str, ip: &str) -> bool {
         found = true;
     }
     found
+}
+
+const YK_ROOT: &str = "ykimg.com";
+const YK_STATIC: &str = "static.ykimg.com";
+
+fn checked_a(query: &Message, answer: &Message) -> Result<Option<Vec<Ipv4Addr>>> {
+    ensure!(
+        answer.id() == query.id()
+            && answer.message_type() == MessageType::Response
+            && answer.op_code() == OpCode::Query
+            && !answer.truncated()
+            && answer.response_code() == ResponseCode::NoError
+            && answer.signature().is_empty()
+            && answer.queries() == query.queries(),
+        "invalid DNS response"
+    );
+    let [question] = query.queries() else {
+        bail!("expected one DNS question")
+    };
+    ensure!(
+        question.query_class() == DNSClass::IN && question.query_type() == RecordType::A,
+        "expected an IPv4 question"
+    );
+    let name = question.name();
+    if answer.answers().is_empty() {
+        ensure!(
+            matches!(answer.name_servers(), [rr] if rr.name() == name
+                && rr.dns_class() == DNSClass::IN && matches!(rr.data(), RData::SOA(_)))
+                && answer.additionals().is_empty(),
+            "missing DNS proof of no A record"
+        );
+        return Ok(None);
+    }
+    let ips = crate::dns::answer_ips(answer, name.clone())?;
+    ensure!(
+        answer
+            .answers()
+            .iter()
+            .all(|rr| rr.dns_class() == DNSClass::IN
+                && matches!(rr.data(), RData::A(_) | RData::CNAME(_)))
+            && answer
+                .answers()
+                .iter()
+                .filter(|r| matches!(r.data(), RData::A(_)))
+                .count()
+                == ips.as_slice().len(),
+        "unrelated DNS address"
+    );
+    Ok(Some(ips.as_slice().to_vec()))
+}
+
+async fn query_a(ip: Ipv4Addr, iface: Option<&str>, name: &str) -> Result<Option<Vec<Ipv4Addr>>> {
+    let mut q = Message::new();
+    q.set_id(getrandom::u32()? as u16)
+        .set_recursion_desired(true)
+        .add_query(Query::query(
+            Name::from_ascii(format!("{name}."))?,
+            RecordType::A,
+        ));
+    let target = SocketAddrV4::new(ip, 53);
+    let sock = if let Some(wired) = iface {
+        crate::net::Interface::read(wired)?
+            .datagram(wired, target)
+            .await?
+    } else {
+        let local = tokio::net::UdpSocket::bind((ip, 0)).await?;
+        local.connect(target).await?;
+        local
+    };
+    let data = q.to_vec()?;
+    ensure!(sock.send(&data).await? == data.len(), "short DNS query");
+    let mut buf = [0; 4097];
+    let n = sock.recv(&mut buf).await?;
+    ensure!(n < buf.len(), "oversized DNS response");
+    checked_a(&q, &crate::dns::decode(&buf[..n])?)
+}
+
+fn ykimg(
+    local: Ipv4Addr,
+    opts: &[String],
+    mut ask: impl FnMut(Ipv4Addr, &str) -> Result<Option<Vec<Ipv4Addr>>>,
+) -> Result<(Vec<Ipv4Addr>, bool)> {
+    if let Some(ips) = ask(local, YK_ROOT)? {
+        return Ok((ips, false));
+    }
+    let servers = opts
+        .iter()
+        .filter_map(|s| s.strip_prefix("server=/ykimg.com/"))
+        .map(str::parse::<Ipv4Addr>)
+        .collect::<Result<HashSet<_>, _>>()?;
+    ensure!(
+        servers.len() == 2
+            && servers
+                .iter()
+                .all(|ip| crate::addresses::public_network(*ip, 32) && *ip != local),
+        "missing wired DNS consensus"
+    );
+    for &server in &servers {
+        ensure!(
+            ask(server, YK_ROOT)?.is_none(),
+            "inconsistent root response"
+        );
+    }
+    let mut ips = Vec::new();
+    for server in std::iter::once(local).chain(servers) {
+        ips.extend(ask(server, YK_STATIC)?.context("missing static A records")?);
+    }
+    ips.sort_unstable();
+    ips.dedup();
+    Ok((ips, true))
+}
+
+fn domain_route(actual: &Route, wired: &Route, allowed: bool, substitute: bool) -> &'static str {
+    if !allowed {
+        return if substitute { "bad" } else { "policy-excluded" };
+    }
+    if matches(actual, wired) {
+        "wired"
+    } else {
+        "drift"
+    }
 }
 
 impl Snapshot {
@@ -342,7 +467,21 @@ impl Snapshot {
         let mut public = true;
         for name in domains.into_iter().take(256) {
             deadline()?;
-            let ips = resolve(&name);
+            let (ips, substitute) = if name == YK_ROOT {
+                ykimg(dns, &opts, |ip, host| {
+                    deadline()?;
+                    h.local(async {
+                        timeout(
+                            Duration::from_secs(3),
+                            query_a(ip, (ip != dns).then_some(wired_if), host),
+                        )
+                        .await?
+                    })
+                })
+                .unwrap_or_default()
+            } else {
+                (resolve(&name), false)
+            };
             if ips.is_empty() {
                 self.domains.push(Row {
                     name,
@@ -362,18 +501,18 @@ impl Snapshot {
                 } else if !crate::addresses::public_network(ip, 32) {
                     public = false;
                     "bad"
-                } else if !allow(ip)? {
-                    "policy-excluded"
-                } else if !matches(&actual, &wired) {
-                    "drift"
                 } else {
-                    "wired"
+                    domain_route(&actual, &wired, allow(ip)?, substitute)
                 };
                 let row = Row {
                     name: name.clone(),
                     address,
                     state: state.into(),
-                    detail: describe(&actual),
+                    detail: if substitute {
+                        format!("{YK_ROOT} NODATA → {YK_STATIC} {}", describe(&actual))
+                    } else {
+                        describe(&actual)
+                    },
                 };
                 if row.issue() {
                     self.state = "BAD".into();
@@ -768,6 +907,131 @@ pub(super) fn run(mac: &Mac, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_proto::rr::{
+        Record,
+        rdata::{A, CNAME, SOA},
+    };
+
+    #[test]
+    fn no_address_requires_matching_question_and_zone_soa() -> Result<()> {
+        let name = Name::from_ascii("ykimg.com.")?;
+        let mut q = Message::new();
+        q.set_id(8)
+            .add_query(Query::query(name.clone(), RecordType::A));
+        let mut m = q.clone();
+        m.set_message_type(MessageType::Response);
+        assert!(checked_a(&q, &m).is_err());
+        let soa = |zone| {
+            Record::from_rdata(
+                zone,
+                60,
+                RData::SOA(SOA::new(Name::root(), Name::root(), 1, 2, 3, 4, 21)),
+            )
+        };
+        assert!(checked_a(&q, m.clone().add_name_server(soa(Name::root()))).is_err());
+        m.add_name_server(soa(name));
+        assert_eq!(checked_a(&q, &m)?, None);
+        for code in [
+            ResponseCode::NXDomain,
+            ResponseCode::ServFail,
+            ResponseCode::Refused,
+        ] {
+            assert!(checked_a(&q, m.clone().set_response_code(code)).is_err());
+        }
+        assert!(checked_a(&q, m.clone().set_id(9)).is_err());
+        assert!(checked_a(&q, m.clone().set_truncated(true)).is_err());
+        m.queries_mut()[0].set_name(Name::from_ascii("example.org.")?);
+        assert!(checked_a(&q, &m).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn static_cname_preserves_every_address_and_rejects_mixed_answers() -> Result<()> {
+        let name = Name::from_ascii("static.ykimg.com.")?;
+        let cdn = Name::from_ascii("cdn.example.")?;
+        let mut q = Message::new();
+        q.add_query(Query::query(name.clone(), RecordType::A));
+        let mut m = q.clone();
+        m.set_message_type(MessageType::Response)
+            .add_answer(Record::from_rdata(
+                name.clone(),
+                15,
+                RData::CNAME(CNAME(cdn.clone())),
+            ));
+        assert!(checked_a(&q, &m).is_err());
+        let record = |host, ip| Record::from_rdata(host, 15, RData::A(A(ip)));
+        let ips = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+        for ip in ips {
+            m.add_answer(record(cdn.clone(), ip));
+        }
+        assert_eq!(checked_a(&q, &m)?, Some(ips.to_vec()));
+        assert!(checked_a(&q, m.clone().add_answer(record(Name::root(), ips[0]))).is_err());
+        assert!(checked_a(&q, m.add_answer(record(cdn, Ipv4Addr::LOCALHOST))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ykimg_requires_consensus_and_checks_the_union_without_relaxing_routes() -> Result<()> {
+        let local = Ipv4Addr::LOCALHOST;
+        let a = Ipv4Addr::new(223, 5, 5, 5);
+        let b = Ipv4Addr::new(119, 29, 29, 29);
+        let opts = [a, b].map(|ip| format!("server=/{YK_ROOT}/{ip}"));
+        let mut calls = Vec::new();
+        let got = ykimg(local, &opts, |ip, name| {
+            calls.push((ip, name.to_owned()));
+            Ok((name == YK_STATIC).then(|| if ip == local { vec![a] } else { vec![a, b] }))
+        })?;
+        assert_eq!(got, (vec![b, a], true));
+        assert_eq!(calls.len(), 6);
+        assert!(calls[..3].iter().all(|(_, n)| n == YK_ROOT));
+        assert_eq!(
+            ykimg(local, &[], |ip, host| {
+                assert_eq!((ip, host), (local, YK_ROOT));
+                Ok(Some(vec![a]))
+            })?,
+            (vec![a], false)
+        );
+        for bad in [local, a, b] {
+            assert!(
+                ykimg(local, &opts, |ip, name| {
+                    assert_eq!(name, YK_ROOT);
+                    ensure!(ip != bad, "timeout");
+                    Ok(None)
+                })
+                .is_err()
+            );
+            assert!(
+                ykimg(local, &opts, |ip, name| {
+                    Ok((name == YK_STATIC && ip != bad).then_some(vec![a]))
+                })
+                .is_err()
+            );
+        }
+        assert!(
+            ykimg(local, &opts, |ip, name| {
+                assert_eq!(name, YK_ROOT);
+                Ok((ip == b).then_some(vec![b]))
+            })
+            .is_err()
+        );
+        assert!(ykimg(local, &opts[..1], |_, _| Ok(None)).is_err());
+        let wired = Route {
+            interface: "wired".into(),
+            gateway: a.to_string(),
+            reject: false,
+        };
+        let mut actual = wired.clone();
+        assert_eq!(domain_route(&actual, &wired, true, true), "wired");
+        actual.interface = "wireless".into();
+        assert_eq!(domain_route(&actual, &wired, true, true), "drift");
+        assert_eq!(domain_route(&actual, &wired, false, true), "bad");
+        assert_eq!(
+            domain_route(&actual, &wired, false, false),
+            "policy-excluded"
+        );
+        Ok(())
+    }
+
     #[test]
     fn page_check_requires_the_owner_exact_content_and_a_single_link() -> Result<()> {
         let dir = tempfile::tempdir()?;

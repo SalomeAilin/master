@@ -689,6 +689,10 @@ fn parse_answers(host: &str, data: &[u8]) -> Result<(Ips, Duration)> {
         .min()
         .unwrap_or(0)
         .min(300);
+    Ok((answer_ips(&packet, name)?, Duration::from_secs(ttl.into())))
+}
+
+pub(crate) fn answer_ips(packet: &Message, mut name: Name) -> Result<Ips> {
     for _ in 0..16 {
         let mut ips = smallvec::SmallVec::<[Ipv4Addr; 4]>::new();
         let mut alias = None;
@@ -710,7 +714,7 @@ fn parse_answers(host: &str, data: &[u8]) -> Result<(Ips, Duration)> {
             name = next;
             continue;
         }
-        return Ok((Ips::checked(&ips)?, Duration::from_secs(ttl.into())));
+        return Ips::checked(&ips);
     }
     bail!("CNAME chain too long")
 }
