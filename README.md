@@ -2,9 +2,11 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**0.5.31 候选版将网盘的有线入口并入主代理。** [主代理](engine/src/proxy.rs)同时监听两个本机端口。原来的 17890 按现有规则分流，17891 只用有线，断线时拒绝请求。升级后，已保存该 HTTP 代理地址的网盘直接启动也有服务接收请求。[有线保护入口](#百度网盘的有线保护入口)继续负责给原生下载助手施加 PF 限制。
+**0.5.31 已将网盘的有线入口并入主代理。** [主代理](engine/src/proxy.rs)同时监听两个本机端口。17890 按原有规则分流，17891 只用有线，有线不可用时拒绝请求。已保存该 HTTP 代理地址的百度网盘可以普通启动并加载文件列表。要同时限制辅助进程的直连流量，请使用[有线保护入口](#百度网盘的有线保护入口)。
 
-**2026-12-15，Rust 0.5.30 轻量版已部署。** macOS 上的 `network-domain-engine` 包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。轻量版由配套的 `network-domain-resident` 运行主控、DNS 和观察进程，代理仍使用完整程序。命令、配置路径和 launchd 任务名不变。
+**2026-12-26，Rust 0.5.31 轻量版已部署。** macOS 上的 `network-domain-engine` 包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。轻量版由配套的 `network-domain-resident` 运行主控、DNS 和观察进程，代理仍使用完整程序。命令、配置路径和 launchd 任务名不变。
+
+隔离预检和首轮上线验收通过。升级后的定时状态检查通过 22 项检查，核对了 `static.ykimg.com` 返回的 8 个 IPv4 地址。代理配置、DNS 配置和分流规则文件的摘要均未变。主代理的启动定义新增有线监听端口，验收后保留了两份回退备份。
 
 **源码更新与系统安装分开。** 原服务在受权切换之前继续运行。升级前核对任务定义、路由和状态回执，另做隔离预检。只有经过授权的切换、真实断线恢复、应用保护和出口验收才能说明本机运行情况。[迁移前的完整源码、测试和构建方法](https://github.com/SalomeAilin/master/tree/3acaf0b54e037ccac663c601d77322e81d560b4c)保留在 Git 历史中。
 
@@ -469,6 +471,8 @@ sudo /usr/local/libexec/network-domain-engine wired-app open -app feishu -uid "$
 只支持签名和发布者匹配的 `/Applications/Lark.app`。启动时传入专用 HTTP 代理和禁用 QUIC 的参数。代理出网绑定有线，受控进程直接发起的 IPv4 TCP 只能在有线接口收发。原生连接选到 Wi-Fi 时会被拦截，UDP 和 IPv6 也会被拦截，通话、会议及部分辅助服务可能受影响。外部代发进程不在此保证范围内。需要用 `wired-app evidence` 在实际使用期间核对进程、连接和流量，不能仅凭启动参数认定所有请求都走有线。恢复或释放飞书会话时，给下文的 `recover`、`recover-reboot` 或 `release` 加上 `-app feishu`。
 
 ### 百度网盘的有线保护入口
+
+**2026-12-26，0.5.31 普通启动与保护启动实测。** 两种方式都加载了文件列表。普通启动时，能关联到客户端的 56 次代理外连均使用有线源地址，但辅助进程还通过 Wi-Fi 与公网 UDP 19302 端口完成了两次收发。保护启动后，同一主代理继续监听两个端口，9 条能与网盘进程对应的连接均走有线。采样前后 PF 核验通过，保护会话累计拦截 42 个 UDP 包。复采时辅助进程没有新增 UDP 发送，无法据此确认具体哪几个包被拦截。隔离测试模拟有线不可用时，3 个请求均被拒绝。本次没有拔线或下载用户文件。
 
 **2026-11-01，0.3.12 已部署，服务上线验收通过。** 安装文件与测试候选哈希一致，launchd 主服务运行；代理配置、DNS 策略、服务配置、launchd 定义及三份规则种子与升级前一致。升级检查后归档了跨重启的旧会话，未清空旧规则或释放旧 token。网盘经日常入口启动后会话为 active，PF 核验通过、检查错误为空；代理建立连接，采样观察到代理使用有线接口。用户确认文件列表可正常显示和点击。进程扫描有一项路径未解析，不能据此断言与网盘无关。本次没有验证实际文件下载、物理断线恢复或长期稳定性。
 
