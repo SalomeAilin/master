@@ -1,17 +1,13 @@
 use super::*;
 use std::os::unix::process::CommandExt;
 
-const FILE: &str = "/var/db/network-domain-wired-app/guard.json";
-const LEGACY: &str = "/var/db/network-domain-wired-app/bridge.json";
+pub(super) const FILE: &str = "/var/db/network-domain-wired-app/guard.json";
 const APP: &str = "/Applications/NetdiskGuard.app";
 const CLI: &str = "/Applications/NetdiskGuard.app/Contents/MacOS/NetdiskGuard";
 const ID: &str = match option_env!("GUARD_ID") {
     Some(value) => value,
     None => "org.networksplit.NetdiskGuard",
 };
-const HELPER: &str = "com.baidu.netdisk.loginhelper";
-const LOGIN: &str = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow";
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manager {
@@ -34,6 +30,10 @@ struct Proof {
     listener: u16,
 }
 
+pub(super) fn provider_absent(h: &Mac) -> Result<bool> {
+    let name = format!("{}.provider", ID);
+    Ok(process_named(h, &name.replace('.', r"\."), 0)?.is_none())
+}
 fn valid_nonce(value: &str) -> bool {
     value.len() == 32
         && value
@@ -103,8 +103,8 @@ fn read() -> Result<Option<Manager>> {
 }
 pub(super) fn enabled() -> Result<bool> {
     ensure!(
-        !Path::new(LEGACY).try_exists()?,
-        "disable the earlier bridge manager first"
+        !Path::new(bridge::FILE).try_exists()?,
+        "disable ProxyBridge management first"
     );
     Ok(read()?.is_some())
 }
@@ -255,6 +255,10 @@ pub(super) fn child(h: &Mac, id: u32, op: &str, nonce: &str) -> Result<()> {
         "invalid NetdiskGuard operation"
     );
     controller()?;
+    ensure!(
+        !Path::new(bridge::FILE).try_exists()?,
+        "conflicting Netdisk managers"
+    );
     let m = read()?.context("NetdiskGuard not enrolled")?;
     ensure!(
         m.uid == id
@@ -279,10 +283,13 @@ pub(super) fn child(h: &Mac, id: u32, op: &str, nonce: &str) -> Result<()> {
     Err(cmd.exec().into())
 }
 
-impl Manager {
-    fn save(&self) -> Result<()> {
-        atomic(FILE, &serde_json::to_vec(self)?, 0o600, false)
+impl Enrollment for Manager {
+    const PATH: &'static str = FILE;
+    fn started(&mut self) -> &mut Option<Identity> {
+        &mut self.started
     }
+}
+impl Manager {
     fn invoke(&self, h: &Mac, op: &str) -> Result<(String, Response)> {
         let user = self.uid.to_string();
         let nonce = format!(
@@ -351,111 +358,11 @@ fn probe_once(
     }
     Ok(reply)
 }
-fn parse_helper(raw: &str) -> Result<Option<bool>> {
-    let mut result = None;
-    for l in raw.lines() {
-        let Some((key, value)) = l.split_once("=>") else {
-            continue;
-        };
-        if key.trim().trim_matches('"') != HELPER {
-            continue;
-        }
-        ensure!(result.is_none(), "duplicate Netdisk login setting");
-        result = Some(match value.trim() {
-            "enabled" => true,
-            "disabled" => false,
-            _ => bail!("unknown Netdisk login setting"),
-        });
-    }
-    Ok(result)
-}
-fn helper_state(h: &Mac, id: u32) -> Result<Option<bool>> {
-    let domain = format!("gui/{id}");
-    let value = parse_helper(&h.run(&[LAUNCH, "print-disabled", &domain])?)?;
-    if value.is_none() {
-        let service = format!("{domain}/{HELPER}");
-        let r = h.exec(&[LAUNCH, "print", &service], 5)?;
-        ensure!(
-            r.code != 0 && r.err.contains("Could not find service"),
-            "unverified Netdisk login helper"
-        );
-    }
-    Ok(value)
-}
-fn set_helper(h: &Mac, id: u32, on: bool) -> Result<()> {
-    h.run(&[
-        LAUNCH,
-        if on { "enable" } else { "disable" },
-        &format!("gui/{id}/{HELPER}"),
-    ])?;
-    ensure!(
-        helper_state(h, id)? == Some(on),
-        "Netdisk login setting did not persist"
-    );
-    Ok(())
-}
-fn verify_login(h: &Mac, id: u32) -> Result<()> {
-    ensure!(
-        helper_state(h, id)? != Some(true),
-        "Netdisk login helper enabled outside managed startup"
-    );
-    Ok(())
-}
-fn process_named(h: &Mac, name: &str, owner: u32) -> Result<Option<Identity>> {
-    let r = h.exec(&["/usr/bin/pgrep", "-x", "-u", &owner.to_string(), name], 3)?;
-    if r.code == 1 && r.out.is_empty() && r.err.is_empty() {
-        return Ok(None);
-    }
-    let ids = r.ok()?;
-    let pid = ids.trim().parse::<i32>().context("expected one process")?;
-    ensure!(pid > 1, "invalid PID");
-    identity(pid)
-}
-fn login(h: &Mac, a: &Account) -> Result<Identity> {
-    ensure!(
-        fs::metadata("/dev/console")?.uid() == a.uid,
-        "no active console for configured user"
-    );
-    let p = process_named(h, "loginwindow", a.uid)?.context("no GUI login")?;
-    ensure!(
-        p.path == LOGIN && p.uid == a.uid,
-        "unexpected login process"
-    );
-    Ok(p)
-}
 pub(super) fn before_launch(h: &Mac, s: &State, a: &Account) -> Result<()> {
     let m = read()?.context("manager disabled")?;
-    controller()?;
-    let gui = login(h, a)?;
-    verify_login(h, a.uid)?;
-    ensure!(
-        s.managed && s.uid == a.uid && m.uid == a.uid && m.started.as_ref() == Some(&gui),
-        "login changed during launch"
-    );
-    launch::ready(h, s)?;
-    ensure!(
-        h.up(&s.wired, None)? && !inspect(s)?.processes.iter().any(|p| s.matches_app(p)),
-        "wired link or application changed"
-    );
+    verify_launch(h, s, a, m.uid, m.started.as_ref())?;
     m.probe(h, "status", false)?;
     Ok(())
-}
-
-fn verify_session(h: &Mac, s: &State, a: &Account) -> Result<Snapshot> {
-    ensure!(
-        s.managed
-            && s.uid == a.uid
-            && s.phase == "active"
-            && s.tracking
-            && !s.launch_pending
-            && s.last_error.is_empty(),
-        "managed session needs inspection"
-    );
-    pf::verify(h, s, &a.name)?;
-    let snap = inspect(s)?;
-    s.processes(&snap)?;
-    s.counts(&snap)?;
-    Ok(snap)
 }
 
 fn report(h: &Mac, m: &Manager, a: &Account) -> Result<Value> {
@@ -482,54 +389,21 @@ fn report(h: &Mac, m: &Manager, a: &Account) -> Result<Value> {
         "outside_session":outside,"barrier_verified":live.is_some(),"barrier_scope":"managed session group only"}))
 }
 
-fn should_start(m: &Manager, gui: &Identity, explicit: bool, active: bool) -> bool {
-    !active && (explicit || m.started.as_ref() != Some(gui))
-}
-
 fn reconcile(h: &Mac, m: &mut Manager, explicit: bool) -> Result<()> {
     let a = Account::lookup(m.uid)?;
     let present = fs::metadata("/dev/console")?.uid() == m.uid;
     ensure!(m.armed, "NetdiskGuard enrollment incomplete");
     let provider = present.then(|| m.probe(h, "status", true));
-    let mut existing = optional(State::read())?;
-    if let Some(s) = &existing {
-        ensure!(
-            s.managed && s.uid == m.uid,
-            "a separate wired session owns the barrier"
-        );
-        if s.boot_id != routes::boot(h)?.to_ascii_uppercase() {
-            archive(h, s)?;
-            existing = None;
-        }
-    }
-    if let Some(s) = existing.as_mut() {
-        if s.releasing() {
-            release(h, s, &a, None)?;
-            existing = None;
-        } else {
-            let snap = verify_session(h, s, &a)?;
-            if s.observe(&snap)? == (0, 0) {
-                release(h, s, &a, None)?;
-                existing = None;
-            } else {
-                refresh_proxy(h, s, &snap)?;
-            }
-        }
-    }
+    let existing = managed_session(h, &a)?;
     if !explicit && !present {
         return Ok(());
     }
     let gui = login(h, &a)?;
     verify_login(h, a.uid)?;
     provider.context("no active console for NetdiskGuard")??;
-    let start_requested = should_start(m, &gui, explicit, existing.is_some());
+    let start_requested = should_start(m.started.as_ref(), &gui, explicit, existing.is_some());
     if let Some(s) = existing {
-        launch::ready(h, &s)?;
-        let app = s.app.as_ref().context("missing application identity")?;
-        ensure!(
-            identity(app.pid)?.as_ref() == Some(app),
-            "waiting for remaining helpers"
-        );
+        check_active(h, &s)?;
         return Ok(());
     }
     let mut s = State::intent("baidu", a.uid)?;
@@ -547,22 +421,9 @@ fn reconcile(h: &Mac, m: &mut Manager, explicit: bool) -> Result<()> {
     }
     if start_requested {
         s.managed = true;
-        start_managed(h, m, &mut s, gui)?;
+        m.start_managed(h, &mut s, gui)?;
     } else {
         launch::shared_proxy(h, &launch::wired(h, false)?)?;
-    }
-    Ok(())
-}
-
-fn start_managed(h: &Mac, m: &mut Manager, s: &mut State, gui: Identity) -> Result<()> {
-    let previous = m.started.replace(gui);
-    m.save()?;
-    if let Err(e) = start(h, s, false) {
-        if !s.launch_pending && s.app.is_none() && optional(State::read())?.is_none() {
-            m.started = previous;
-            m.save()?;
-        }
-        return Err(e);
     }
     Ok(())
 }
@@ -572,6 +433,10 @@ pub(in crate::control) fn tick(h: &Mac) -> Result<()> {
         return Ok(());
     }
     let _lock = session_lock()?;
+    ensure!(
+        !Path::new(bridge::FILE).try_exists()?,
+        "conflicting Netdisk managers"
+    );
     if let Some(mut m) = read()?
         && m.armed
     {
@@ -584,8 +449,8 @@ pub(super) fn command(h: &Mac, action: &str, id: u32) -> Result<()> {
     let a = Account::lookup(id)?;
     let _lock = session_lock()?;
     ensure!(
-        !Path::new(LEGACY).try_exists()?,
-        "disable the earlier bridge manager first"
+        !Path::new(bridge::FILE).try_exists()?,
+        "disable ProxyBridge management first"
     );
     let current = read()?;
     if action == "guard-status" && current.is_none() {
@@ -603,18 +468,7 @@ pub(super) fn command(h: &Mac, action: &str, id: u32) -> Result<()> {
     ensure!(m.uid == id, "wrong NetdiskGuard account");
     match action {
         "guard-disable" => {
-            ensure!(
-                optional(State::read())?.is_none(),
-                "close Netdisk and verify release before disabling"
-            );
-            let intent = State::intent("baidu", id)?;
-            ensure!(
-                !inspect(&intent)?
-                    .processes
-                    .iter()
-                    .any(|p| intent.matches_app(p)),
-                "Netdisk still running"
-            );
+            can_disable(id)?;
             login(h, &a)?;
             m.disable(h, &a)?;
             println!("{}", json!({"enabled":false}));
@@ -697,15 +551,15 @@ mod tests {
     fn fresh_login_once_and_explicit_reopen() {
         let gui = id(22, 501, 20, LOGIN);
         let mut m = Manager::default();
-        assert!(should_start(&m, &gui, false, false));
+        assert!(should_start(m.started.as_ref(), &gui, false, false));
         m.started = Some(gui.clone());
-        assert!(!should_start(&m, &gui, false, false));
-        assert!(should_start(&m, &gui, true, false));
+        assert!(!should_start(m.started.as_ref(), &gui, false, false));
+        assert!(should_start(m.started.as_ref(), &gui, true, false));
         let mut next = gui.clone();
         next.start += 1;
-        assert!(should_start(&m, &next, false, false));
-        assert!(!should_start(&m, &next, true, true));
-        assert!(!should_start(&m, &next, false, true));
+        assert!(should_start(m.started.as_ref(), &next, false, false));
+        assert!(!should_start(m.started.as_ref(), &next, true, true));
+        assert!(!should_start(m.started.as_ref(), &next, false, true));
     }
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef";

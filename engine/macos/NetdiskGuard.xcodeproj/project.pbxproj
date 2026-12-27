@@ -91,8 +91,8 @@
                 SWIFT_COMPILATION_MODE = wholemodule;
                 SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
                 ENABLE_HARDENED_RUNTIME = YES;
-                MARKETING_VERSION = 0.5.33;
-                CURRENT_PROJECT_VERSION = 2;
+                MARKETING_VERSION = 0.5.34;
+                CURRENT_PROJECT_VERSION = 3;
                 COPY_PHASE_STRIP = NO;
                 GUARD_ID = org.networksplit.NetdiskGuard;
                 NE_PROFILE_SUFFIX = "";

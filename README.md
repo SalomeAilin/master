@@ -2,7 +2,7 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**0.5.33 将[网盘托管启动](#网盘托管启动)接入自研网络扩展。** 已完成离线验证，签名和实机验收尚未完成。原有的分流服务可独立运行。
+**0.5.34 为 [ProxyBridge 托管](#网盘托管启动)增加退出事件监听。** 主控收到退出通知后立即尝试恢复，原有的定时健康检查继续运行。已完成离线验证，实际恢复耗时和断开期间的出口仍须上线验收。
 
 **0.5.31 已将网盘的有线入口并入主代理。** [主代理](engine/src/proxy.rs)同时监听两个本机端口。17890 按原有规则分流，17891 只用有线，有线不可用时拒绝请求。已保存该 HTTP 代理地址的百度网盘可以普通启动并加载文件列表。要同时限制辅助进程的直连流量，请使用[有线保护入口](#百度网盘的有线保护入口)。
 
@@ -474,7 +474,28 @@ sudo /usr/local/libexec/network-domain-engine wired-app open -app feishu -uid "$
 
 ### 网盘托管启动
 
-**0.5.33 仅完成离线检查。** [Rust 控制端](engine/src/control/wired/guard.rs)通过 [NetdiskGuard](engine/macos/NetdiskGuard) 管理百度网盘。一个应用包包含系统扩展、短时运行的宿主、完整和轻量两个 Rust 程序。宿主完成操作后退出。健康检查复用原有任务，系统负责运行扩展。网盘拦截和转发不再调用 ProxyBridge。
+0.5.34 支持 ProxyBridge 和 NetdiskGuard。两者只能启用一个。升级、回退或更换扩展前，先确认传输已经结束，退出网盘和辅助程序，等待健康检查核实受控进程和套接字已清空并安全释放会话。再用当前版本停用托管，保留原应用和配对程序供回退。遇到 PF 规则或会话归属异常时应保留现场。
+
+#### ProxyBridge
+
+适用于已安装并批准 ProxyBridge 4.3.0 系统扩展的 Mac。启用前关闭 ProxyBridge 图形界面。启用会暂停原先已开启的网盘登录助手，并尝试启动网盘。停用时只停止托管的控制端，按原记录恢复登录助手。
+
+```sh
+sudo /usr/local/libexec/network-domain-engine wired-app bridge-enable -uid "$(id -u)"
+sudo /usr/local/libexec/network-domain-engine wired-app bridge-status -uid "$(id -u)"
+```
+
+Rust 以登录用户身份运行 ProxyBridge 命令行控制端。网盘专用的四条规则和有线端口保持不变，ProxyBridge 的 DNS 代理关闭。每次图形登录自动尝试启动一次。主动退出后可用 `sudo /usr/local/libexec/network-domain-engine wired-app open -uid "$(id -u)"` 重新受保护启动。直接从原版图标启动的进程、更新器或由其他应用代发的流量可能不在专用组内。
+
+[主控](engine/src/control/wired/bridge/events.rs)用 macOS 的 `kqueue` 等待扩展和控制端的退出通知，托管记录更新时重新监听。收到通知后调用一次性恢复任务，不增加常驻进程。任务拿到原有会话锁后重读托管记录，检查两个进程的 PID 和启动时间，丢弃过期事件。若会话仍在使用，重建控制端前后都要核对原会话、进程归属、PF 保护和有线入口。恢复任务不会解除 PF，也不会重启网盘。只有核实签名、新进程身份和四条规则回执后才报告恢复成功。
+
+恢复失败时短暂退避，单次事件最多尝试四次。原有 30 秒健康检查可继续处理漏报或持续失败。上线验收要分别记录退出、扩展重新出现、规则确认和业务恢复的时间。日志中的 `worker_ms` 只计本次成功任务的耗时。验收还要核对专用组的 PF 拦截计数和网盘及辅助进程在 Wi-Fi 上的收发量。
+
+停用前按本节开头的步骤结束会话，再执行 `sudo /usr/local/libexec/network-domain-engine wired-app bridge-disable -uid "$(id -u)"`。
+
+#### NetdiskGuard
+
+**自研扩展从 0.5.33 引入，目前仅完成离线检查。** [Rust 控制端](engine/src/control/wired/guard.rs)通过 [NetdiskGuard](engine/macos/NetdiskGuard) 管理百度网盘。一个应用包包含系统扩展、短时运行的宿主、完整和轻量两个 Rust 程序。宿主完成操作后退出。健康检查复用原有任务，系统负责运行扩展。此模式下网盘拦截和转发不调用 ProxyBridge。
 
 先按[轻量常驻程序](#轻量常驻程序)的步骤构建配对程序。下面的离线示例针对 Apple 芯片，在仓库根目录运行。`STAGE` 是配对程序所在的绝对路径，`OUT` 是本次构建专用的空目录。
 
@@ -492,7 +513,7 @@ APP="$OUT/products/Release/NetdiskGuard.app"
 
 安装和启用须单独确认。将签名包安装到 `/Applications/NetdiskGuard.app`，目录和可执行文件由 root 持有，普通用户不可写。按[授权上线](#授权上线)操作，将 `STAGE` 指向该应用的 `Contents/Helpers`。升级只替换 Rust 服务程序，不会自行启用扩展。回退前要停用托管，独立保留原应用包和原保护方案。
 
-切换前确认没有传输任务，退出网盘和辅助进程，安全结束旧保护会话。如已启用 0.5.32 的托管，先用旧版 `wired-app bridge-disable` 停用。切换时避免两套扩展同时接管，验收前保留原版 ProxyBridge 供回退。网盘处于关闭状态时才启用新扩展，并在系统设置中完成授权。
+切换前确认没有传输任务，退出网盘和辅助进程，安全结束旧保护会话。如已启用 ProxyBridge 托管，先用当前版本的 `wired-app bridge-disable` 停用。切换时避免两套扩展同时接管，验收前保留原版 ProxyBridge 供回退。网盘处于关闭状态时才启用新扩展，并在系统设置中完成授权。
 
 ```sh
 sudo /usr/local/libexec/network-domain-engine wired-app guard-enable -uid "$(id -u)"

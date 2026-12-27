@@ -30,6 +30,29 @@ fn dns_role_refuses_an_ordinary_process() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn bridge_recovery_requires_the_installed_privileged_worker() -> Result<()> {
+    let out = Command::new(EXE)
+        .args(["worker", "bridge-recover", "10:12:14:16"])
+        .output()?;
+    let expected = if unsafe { libc::geteuid() } == 0 {
+        "installed worker required"
+    } else {
+        "administrator authorization required"
+    };
+    ensure!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains(expected),
+        "untrusted recovery entry"
+    );
+    let out = Command::new(EXE).args(["wired-app", "--help"]).output()?;
+    let help = std::str::from_utf8(&out.stdout)?;
+    ensure!(
+        out.status.success() && help.contains("bridge-enable") && help.contains("guard-enable"),
+        "missing manager"
+    );
+    Ok(())
+}
+
 struct Fixture(String);
 impl Fixture {
     fn running(&self) -> Result<u32> {

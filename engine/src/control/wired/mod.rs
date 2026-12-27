@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod bridge;
 pub(super) mod guard;
 mod launch;
 #[cfg(test)]
@@ -11,6 +12,205 @@ use model::*;
 pub(super) use process::path as executable_path;
 use process::{Account, identity, inspect};
 use std::process::Child;
+
+const HELPER: &str = "com.baidu.netdisk.loginhelper";
+const LOGIN: &str = "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow";
+
+fn parse_helper(raw: &str) -> Result<Option<bool>> {
+    let mut result = None;
+    for l in raw.lines() {
+        let Some((key, value)) = l.split_once("=>") else {
+            continue;
+        };
+        if key.trim().trim_matches('"') != HELPER {
+            continue;
+        }
+        ensure!(result.is_none(), "duplicate Netdisk login setting");
+        result = Some(match value.trim() {
+            "enabled" => true,
+            "disabled" => false,
+            _ => bail!("unknown Netdisk login setting"),
+        });
+    }
+    Ok(result)
+}
+fn helper_state(h: &Mac, id: u32) -> Result<Option<bool>> {
+    let domain = format!("gui/{id}");
+    let value = parse_helper(&h.run(&[LAUNCH, "print-disabled", &domain])?)?;
+    if value.is_none() {
+        let service = format!("{domain}/{HELPER}");
+        let r = h.exec(&[LAUNCH, "print", &service], 5)?;
+        ensure!(
+            r.code != 0 && r.err.contains("Could not find service"),
+            "unverified Netdisk login helper"
+        );
+    }
+    Ok(value)
+}
+fn set_helper(h: &Mac, id: u32, on: bool) -> Result<()> {
+    h.run(&[
+        LAUNCH,
+        if on { "enable" } else { "disable" },
+        &format!("gui/{id}/{HELPER}"),
+    ])?;
+    ensure!(
+        helper_state(h, id)? == Some(on),
+        "Netdisk login setting did not persist"
+    );
+    Ok(())
+}
+fn verify_login(h: &Mac, id: u32) -> Result<()> {
+    ensure!(
+        helper_state(h, id)? != Some(true),
+        "Netdisk login helper enabled outside managed startup"
+    );
+    Ok(())
+}
+fn process_named(h: &Mac, name: &str, owner: u32) -> Result<Option<Identity>> {
+    let r = h.exec(&["/usr/bin/pgrep", "-x", "-u", &owner.to_string(), name], 3)?;
+    if r.code == 1 && r.out.is_empty() && r.err.is_empty() {
+        return Ok(None);
+    }
+    let ids = r.ok()?;
+    let pid = ids.trim().parse::<i32>().context("expected one process")?;
+    ensure!(pid > 1, "invalid PID");
+    identity(pid)
+}
+fn login(h: &Mac, a: &Account) -> Result<Identity> {
+    ensure!(
+        fs::metadata("/dev/console")?.uid() == a.uid,
+        "no active console for configured user"
+    );
+    let p = process_named(h, "loginwindow", a.uid)?.context("no GUI login")?;
+    ensure!(
+        p.path == LOGIN && p.uid == a.uid,
+        "unexpected login process"
+    );
+    Ok(p)
+}
+fn verify_session(h: &Mac, s: &State, a: &Account) -> Result<Snapshot> {
+    ensure!(
+        s.managed
+            && s.uid == a.uid
+            && s.phase == "active"
+            && s.tracking
+            && !s.launch_pending
+            && s.last_error.is_empty(),
+        "managed session needs inspection"
+    );
+    pf::verify(h, s, &a.name)?;
+    let snap = inspect(s)?;
+    s.processes(&snap)?;
+    s.counts(&snap)?;
+    Ok(snap)
+}
+
+fn verify_launch(
+    h: &Mac,
+    s: &State,
+    a: &Account,
+    owner: u32,
+    started: Option<&Identity>,
+) -> Result<()> {
+    controller()?;
+    let gui = login(h, a)?;
+    verify_login(h, a.uid)?;
+    ensure!(
+        s.managed && s.uid == a.uid && owner == a.uid && started == Some(&gui),
+        "login changed during launch"
+    );
+    launch::ready(h, s)?;
+    ensure!(
+        h.up(&s.wired, None)? && !inspect(s)?.processes.iter().any(|p| s.matches_app(p)),
+        "wired link or application changed"
+    );
+    Ok(())
+}
+fn should_start(started: Option<&Identity>, gui: &Identity, explicit: bool, active: bool) -> bool {
+    !active && (explicit || started != Some(gui))
+}
+trait Enrollment: Serialize {
+    const PATH: &'static str;
+    fn started(&mut self) -> &mut Option<Identity>;
+    fn save(&self) -> Result<()> {
+        atomic(Self::PATH, &serde_json::to_vec(self)?, 0o600, false)
+    }
+    fn start_managed(&mut self, h: &Mac, s: &mut State, gui: Identity) -> Result<()> {
+        let previous = self.started().replace(gui);
+        self.save()?;
+        if let Err(e) = start(h, s, false) {
+            if !s.launch_pending && s.app.is_none() && optional(State::read())?.is_none() {
+                *self.started() = previous;
+                self.save()?;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+fn managed_session(h: &Mac, a: &Account) -> Result<Option<State>> {
+    let mut existing = optional(State::read())?;
+    if let Some(s) = &existing {
+        ensure!(
+            s.managed && s.uid == a.uid,
+            "a separate wired session owns the barrier"
+        );
+        if s.boot_id != routes::boot(h)?.to_ascii_uppercase() {
+            archive(h, s)?;
+            existing = None;
+        }
+    }
+    if let Some(s) = existing.as_mut() {
+        if s.releasing() {
+            release(h, s, a, None)?;
+            existing = None;
+        } else {
+            let snap = verify_session(h, s, a)?;
+            if s.observe(&snap)? == (0, 0) {
+                release(h, s, a, None)?;
+                existing = None;
+            } else {
+                refresh_proxy(h, s, &snap)?;
+            }
+        }
+    }
+    Ok(existing)
+}
+fn check_active(h: &Mac, s: &State) -> Result<()> {
+    launch::ready(h, s)?;
+    let app = s.app.as_ref().context("missing application identity")?;
+    ensure!(
+        identity(app.pid)?.as_ref() == Some(app),
+        "waiting for remaining helpers"
+    );
+    Ok(())
+}
+fn can_disable(id: u32) -> Result<()> {
+    ensure!(
+        optional(State::read())?.is_none(),
+        "close Netdisk and verify release before disabling"
+    );
+    let intent = State::intent("baidu", id)?;
+    ensure!(
+        !inspect(&intent)?
+            .processes
+            .iter()
+            .any(|p| intent.matches_app(p)),
+        "Netdisk still running"
+    );
+    Ok(())
+}
+fn managed() -> Result<bool> {
+    Ok(bridge::enabled()? || guard::enabled()?)
+}
+pub(super) fn tick(h: &Mac) -> Result<()> {
+    if bridge::enabled()? {
+        bridge::tick(h)
+    } else {
+        guard::tick(h)
+    }
+}
 
 fn archive(h: &Mac, s: &State) -> Result<PathBuf> {
     let boot = process::boot(h)?;
@@ -38,8 +238,8 @@ pub(super) fn verify_shared(h: &Mac, iface: &str) -> Result<u32> {
 pub(super) fn upgrade_lock(h: &Mac, reboot: bool) -> Result<File> {
     let lock = session_lock()?;
     ensure!(
-        !guard::enabled()?,
-        "disable NetdiskGuard before replacing its engine"
+        !managed()?,
+        "disable Netdisk management before replacing its engine"
     );
     if let Some(state) = optional(State::read())? {
         ensure!(reboot, "active wired protection blocks upgrade");
@@ -307,7 +507,7 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("-h");
     if matches!(action, "--help" | "-h") {
         println!(
-            "wired-app: plan | preflight | open | start | status | evidence | recover | recover-reboot | release [-uid UID] [-app baidu|feishu]\nNetdisk: guard-enable | guard-status | guard-disable [-uid UID]. Use guard-check from the signed bundle."
+            "wired-app: plan | preflight | open | start | status | evidence | recover | recover-reboot | release [-uid UID] [-app baidu|feishu]\nProxyBridge: bridge-enable | bridge-status | bridge-disable [-uid UID]\nNetdiskGuard: guard-enable | guard-status | guard-disable [-uid UID]. Use guard-check from the signed bundle."
         );
         return Ok(());
     }
@@ -321,6 +521,10 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
         matches!(
             action,
             "plan"
+                | "bridge-enable"
+                | "bridge-status"
+                | "bridge-disable"
+                | "_bridge"
                 | "guard-enable"
                 | "guard-status"
                 | "guard-disable"
@@ -342,7 +546,16 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
         &["-uid", "-op", "-nonce"]
     } else if matches!(
         action,
-        "status" | "evidence" | "_launch" | "guard-enable" | "guard-status" | "guard-disable"
+        "status"
+            | "evidence"
+            | "_launch"
+            | "_bridge"
+            | "bridge-enable"
+            | "bridge-status"
+            | "bridge-disable"
+            | "guard-enable"
+            | "guard-status"
+            | "guard-disable"
     ) {
         &["-uid"]
     } else {
@@ -404,6 +617,9 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     if action == "_launch" {
         return launch::child(mac, State::read()?, &Account::lookup(id)?);
     }
+    if action == "_bridge" || action.starts_with("bridge-") {
+        return bridge::command(mac, action, id);
+    }
     if action == "_guard" {
         return guard::child(
             mac,
@@ -415,8 +631,13 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     if action.starts_with("guard-") {
         return guard::command(mac, action, id);
     }
-    if matches!(action, "open" | "start") && !intent.feishu() && guard::enabled()? {
-        return guard::command(mac, "open", id);
+    if matches!(action, "open" | "start") && !intent.feishu() {
+        if bridge::enabled()? {
+            return bridge::command(mac, "open", id);
+        }
+        if guard::enabled()? {
+            return guard::command(mac, "open", id);
+        }
     }
     if action == "open"
         && let Some(s) = optional(State::read())?
@@ -436,8 +657,8 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     if matches!(action, "open" | "start" | "preflight") {
         ensure!(existing.is_none(), "inspect the existing session first");
         ensure!(
-            intent.feishu() || action == "preflight" || !guard::enabled()?,
-            "guard changed, retry open"
+            intent.feishu() || action == "preflight" || !managed()?,
+            "manager changed, retry open"
         );
         return start(mac, &mut intent, action == "preflight");
     }
@@ -453,7 +674,7 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     }
     ensure!(
         !s.managed || action == "release",
-        "managed recovery belongs to NetdiskGuard"
+        "managed recovery belongs to the Netdisk manager"
     );
     let result = if action == "recover" {
         recover(mac, &mut s, &a)

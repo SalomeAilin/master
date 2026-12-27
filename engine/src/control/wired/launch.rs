@@ -331,7 +331,11 @@ pub(super) fn child(h: &Mac, mut s: State, a: &Account) -> Result<()> {
     );
     signature(h, &s, a)?;
     if s.managed {
-        guard::before_launch(h, &s, a)?;
+        if bridge::enabled()? {
+            bridge::before_launch(h, &s, a)?;
+        } else {
+            guard::before_launch(h, &s, a)?;
+        }
     }
     pf::verify(h, &s, &a.name)?;
     let mut cmd = command(s.executable());

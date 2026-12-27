@@ -582,6 +582,10 @@ pub(super) fn command(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
             j.label()
         );
     }
+    let _bridge_events = c
+        .wired_listener
+        .then(wired::bridge::events::listen)
+        .flatten();
     supervise(mac, &jobs, &c.routes)
 }
 

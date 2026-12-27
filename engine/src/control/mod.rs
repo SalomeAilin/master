@@ -570,10 +570,18 @@ fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
             match role.as_str() {
                 "guard" => routes::guard(mac, &installed_worker(rest)?),
                 "routes" => routes::rebuild(mac, &installed_worker(rest)?),
+                "bridge-recover" => {
+                    ensure!(rest.len() == 1, "expected ProxyBridge process identities");
+                    ensure!(
+                        installed_worker(&[])?.wired_listener,
+                        "wired listener disabled"
+                    );
+                    wired::bridge::recover_exit(mac, &rest[0])
+                }
                 "health" => {
                     let service = installed_worker(rest)?;
                     let result = health::run(mac, &service);
-                    if let Err(e) = wired::guard::tick(mac) {
+                    if let Err(e) = wired::tick(mac) {
                         log(
                             "/var/log/network-split-domestic-health.log",
                             format!("netdisk protection: {e}"),
