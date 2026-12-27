@@ -194,7 +194,11 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e:#}");
-            std::process::ExitCode::FAILURE
+            if e.is::<control::ProbePending>() {
+                control::PROBE_PENDING.into()
+            } else {
+                std::process::ExitCode::FAILURE
+            }
         }
     }
 }

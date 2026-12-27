@@ -88,7 +88,7 @@ fn masked_controller() -> Result<()> {
     Ok(())
 }
 
-fn tmp() -> Result<tempfile::TempDir> {
+pub(super) fn tmp() -> Result<tempfile::TempDir> {
     Ok(tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir()?)
@@ -159,6 +159,8 @@ struct Network {
     up: Cell<bool>,
     link_lost: Cell<bool>,
     media_error: Cell<bool>,
+    lookup_error: Cell<Option<&'static str>>,
+    blocks_at_gateway_query: RefCell<Option<Blocks>>,
     fail: Cell<Option<(&'static str, usize)>>,
     mutations: RefCell<Vec<String>>,
     read_calls: Cell<usize>,
@@ -202,7 +204,23 @@ impl Host for Network {
         Ok(self.blocks.borrow().clone())
     }
     fn exec(&self, a: &[&str], _: u64) -> Result<Response> {
+        if let [ROUTE, "-n", "get", target] = a {
+            if *target == "198.51.100.99" {
+                self.blocks_at_gateway_query
+                    .replace(Some(self.blocks.borrow().clone()));
+            }
+            ensure!(
+                self.lookup_error.get() != Some(*target),
+                "route query timeout for {target}"
+            );
+        }
         match a {
+            [NETSETUP, "-listallnetworkservices"] => ok("Wi-Fi\nEthernet"),
+            [NETSETUP, "-getdnsservers", _] => ok("192.0.2.100"),
+            [NETSETUP, "-setdnsservers", name, _] => {
+                self.mutations.borrow_mut().push(name.to_string());
+                bail!("restore failed");
+            }
             [BIN, "version"] => ok("network-domain-engine 0.5.13\n"),
             [BIN, "inspect-blocks"] if self.legacy_mask_error.get() => Ok(Response {
                 code: 1,
@@ -493,6 +511,115 @@ fn wifi_events_drive_the_guard_through_disconnect_and_rebind() -> Result<()> {
 }
 
 #[test]
+fn wired_default_is_protected_before_gateway_query_and_recovers_on_retry() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let r = config().routes;
+    let barriers = [Some(local()), Some(local())];
+    let malformed = Route {
+        gateway: "link#8".into(),
+        ..wifi()
+    };
+    for current in [Some(r.wired()), None, Some(malformed)] {
+        let h = Network::default();
+        h.up.set(true);
+        h.default.replace(current.clone());
+        h.lookup_error.set(Some("198.51.100.99"));
+        let mut guard = Guard::new(&h, &r, &file);
+        let error = guard.foreign().unwrap_err();
+        assert!(format!("{error:#}").contains("route query timeout"));
+        assert_eq!(h.blocks_at_gateway_query.take(), Some(barriers.clone()));
+        assert_eq!(h.blocks()?, barriers);
+        assert_eq!(*h.default.borrow(), current);
+        assert!(file.is_file());
+        h.mutations.borrow_mut().clear();
+        assert!(guard.foreign().is_err());
+        assert!(h.mutations.borrow().is_empty());
+        h.lookup_error.set(None);
+        assert!(Guard::new(&h, &r, &file).foreign()?);
+        assert_eq!(*h.default.borrow(), Some(wifi()));
+        assert_eq!(h.blocks()?, [None, None]);
+        assert!(!file.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn gateway_timeout_on_wifi_is_protected_and_a_partial_barrier_stops_recovery() -> Result<()> {
+    let dir = tmp()?;
+    let file = dir.path().join("fallback");
+    let r = config().routes;
+    let h = Network::default();
+    h.up.set(true);
+    h.default.replace(Some(r.wired()));
+    h.fail.set(Some(("add", 1)));
+    let mut guard = Guard::new(&h, &r, &file);
+    assert!(guard.foreign().is_err());
+    assert!(h.blocks_at_gateway_query.borrow().is_none());
+    assert_eq!(h.blocks()?, [Some(local()), None]);
+    assert_eq!(*h.default.borrow(), Some(r.wired()));
+    h.fail.set(None);
+    assert!(guard.foreign()?);
+    assert_eq!(h.blocks()?, [None, None]);
+    h.lookup_error.set(Some("198.51.100.99"));
+    assert!(guard.foreign().is_err());
+    assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+    assert_eq!(*h.default.borrow(), Some(wifi()));
+    h.lookup_error.set(None);
+    assert!(guard.foreign()?);
+    assert_eq!(h.blocks()?, [None, None]);
+    Ok(())
+}
+
+#[test]
+fn gateway_timeout_keeps_rebound_rejects_until_the_gateway_is_verified() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let r = config().routes;
+    let h = Network::default();
+    h.default.replace(Some(r.wired()));
+    Guard::new(&h, &r, &file).block(None)?;
+    let proof = fs::read(&file)?;
+    let rejects = [Some(rebound()), Some(rebound())];
+    h.blocks.replace(rejects.clone());
+    h.up.set(true);
+    h.mutations.borrow_mut().clear();
+    h.lookup_error.set(Some("198.51.100.99"));
+    let error = Guard::new(&h, &r, &file).foreign().unwrap_err();
+    assert!(format!("{error:#}").contains("route query timeout"));
+    assert_eq!(h.blocks_at_gateway_query.take(), Some(rejects.clone()));
+    assert_eq!(h.blocks()?, rejects);
+    assert_eq!(fs::read(&file)?, proof);
+    assert!(h.mutations.borrow().is_empty());
+    h.lookup_error.set(None);
+    assert!(Guard::new(&h, &r, &file).foreign()?);
+    assert_eq!(*h.default.borrow(), Some(wifi()));
+    assert_eq!(h.blocks()?, [None, None]);
+    assert!(!file.exists());
+    Ok(())
+}
+
+#[test]
+fn unreadable_default_fails_closed_without_replacing_the_default() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let r = config().routes;
+    let h = Network::default();
+    h.up.set(true);
+    h.default.replace(Some(r.wired()));
+    h.lookup_error.set(Some("default"));
+    let mut guard = Guard::new(&h, &r, &file);
+    let error = guard.foreign().unwrap_err();
+    assert!(format!("{error:#}").contains("route query timeout"));
+    assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+    assert_eq!(*h.default.borrow(), Some(r.wired()));
+    h.lookup_error.set(None);
+    assert!(guard.foreign()?);
+    assert_eq!(h.blocks()?, [None, None]);
+    Ok(())
+}
+
+#[test]
 fn disconnect_then_dhcp_rebind_across_worker_restart() -> Result<()> {
     let d = tmp()?;
     let file = d.path().join("fallback");
@@ -628,25 +755,33 @@ fn failed_gateway_change_preserves_working_wifi_default() -> Result<()> {
     Ok(())
 }
 #[test]
-fn route_rebuild_retries_and_preserves_arrivals_during_pass() -> Result<()> {
+fn dns_restore_reports_both_failures_and_attempts_both_services() {
+    let h = Network::default();
+    let error = routes::ensure_dns(&h, &config()).unwrap_err();
+    assert_eq!(h.mutations.take(), ["Wi-Fi", "Ethernet"]);
+    assert!(error.to_string().contains("could not restore DNS Wi-Fi"));
+    assert!(error.to_string().contains("could not restore DNS Ethernet"));
+}
+
+#[test]
+fn domestic_route_timeout_is_distinct_from_confirmed_drift() -> Result<()> {
     let dir = tmp()?;
-    let [pending, active] =
-        ["requested", "active"].map(|n| dir.path().join(n).display().to_string());
-    private(&pending)?;
-    assert!(routes::pass(&pending, &active, || bail!("failure")).is_err());
-    assert!(Path::new(&pending).exists());
-    routes::pass(&pending, &active, || {
-        private(&pending)?;
-        Ok(())
-    })?;
-    assert!(routes::marker([&pending, &active])?);
-    routes::pass(&pending, &active, || Ok(()))?;
-    assert!(!routes::marker([&pending, &active])?);
-    private(&active)?;
-    routes::pass(&pending, &active, || Ok(()))?;
-    assert!(!routes::marker([&pending, &active])?);
+    let extra = dir.path().join("extra").display().to_string();
+    fs::write(&extra, "")?;
+    let r = config().routes;
+    let h = Network::default();
+    h.default.replace(Some(r.wired()));
+    let sample = Some(Ipv4Addr::new(203, 0, 113, 1));
+    assert!(routes::fixed(&h, &r, &extra, sample)?);
+    h.lookup_error.set(Some("203.0.113.1"));
+    assert!(routes::fixed(&h, &r, &extra, sample).is_err());
+    assert!(routes::fixed(&h, &r, &extra, None)?);
+    h.default.replace(Some(wifi()));
+    assert!(!routes::fixed(&h, &r, &extra, sample)?);
+    assert!(h.mutations.borrow().is_empty());
     Ok(())
 }
+
 #[test]
 fn invalidated_address_policy_cannot_use_a_stale_match() -> Result<()> {
     let dir = tmp()?;
@@ -894,7 +1029,15 @@ fn installed_definitions_read_only() -> Result<()> {
         ensure!(j.inspect(&host)?, "{} not loaded", j.label());
     }
     ensure!(
-        status::accept(&host, BIN, &c, Some(OffsetDateTime::UNIX_EPOCH))?,
+        status::accept(
+            &host,
+            BIN,
+            &c,
+            Some((
+                OffsetDateTime::UNIX_EPOCH,
+                Instant::now() + Duration::from_secs(120)
+            ))
+        )?,
         "installed status receipt not accepted"
     );
     let default = routes::lookup(&host, "default")?.context("no default")?;
@@ -909,7 +1052,7 @@ fn installed_definitions_read_only() -> Result<()> {
     );
     let table = crate::rejects::wired_prefixes(&wired.interface, wired.gateway.parse()?)?;
     ensure!(table.values().any(|v| *v), "missing managed static routes");
-    let names = routes::lines(DOMAINS)?;
+    let names = domains::lines(DOMAINS)?;
     ensure!(
         !names.is_empty() && names.len() <= 256,
         "invalid domain count"
@@ -999,9 +1142,9 @@ fn launchd_accepts_generated_jobs() -> Result<()> {
         .join("network-domain-engine");
     let bin = bin.to_str().context("invalid test executable path")?;
     let data = include_bytes!("../../Cargo.toml");
-    deploy::page_as_user(&h, bin, &c.status, owner, data.len(), &sha(data))?;
-    let err =
-        deploy::page_as_user(&h, bin, &c.status, owner, data.len(), &"0".repeat(64)).unwrap_err();
+    deploy::page_as_user(&h, bin, &c.status, owner, data.len(), &sha(data), None)?;
+    let err = deploy::page_as_user(&h, bin, &c.status, owner, data.len(), &"0".repeat(64), None)
+        .unwrap_err();
     ensure!(
         format!("{err:#}").contains("verifier exited with 1"),
         "unexpected digest rejection: {err:#}"

@@ -3,6 +3,7 @@ use crate::{
     addresses,
     rejects::{Block, Blocks},
 };
+use domains::{Answer, Resolver, YK_STATIC};
 const NETWORKS: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 const SAMPLES: [&str; 2] = ["8.8.8.8", "208.67.222.222"];
 pub(super) const MARKER: &str = "/var/db/china-route-force-rebuild";
@@ -226,7 +227,7 @@ impl<'a> Guard<'a> {
     fn sample(&self, i: usize) -> Result<Route> {
         lookup(self.h, SAMPLES[i])?.context("missing fallback route")
     }
-    pub fn block(&mut self, gateway: Option<Ipv4Addr>) -> Result<()> {
+    fn arm(&mut self, gateway: Option<Ipv4Addr>) -> Result<Blocks> {
         let before = self.h.blocks();
         let mut receipt = before.as_ref().ok().map(|v| self.reconcile(v, gateway));
         let before = before.unwrap_or([None, None]);
@@ -267,21 +268,39 @@ impl<'a> Guard<'a> {
         }
         let target = [Some(local()), Some(local())];
         let after = if before == target {
-            before
+            target
         } else {
             self.h.blocks()?
         };
-        ensure!(after == target, "both foreign fallback blocks required");
         if receipt.is_none() || self.claims != [Claim::None; 2] {
             receipt = Some(self.reconcile(&after, gateway));
         }
-        for i in 0..2 {
+        let owned = receipt.context("no fallback receipt result")??;
+        for (i, slot) in after.iter().enumerate() {
+            let entry = slot
+                .as_ref()
+                .context("both foreign fallback blocks required")?;
             ensure!(
-                self.sample(i)? == Route::from(&local()),
+                *entry == local()
+                    || (gateway.is_none()
+                        && owned[i]
+                        && *slot == before[i]
+                        && entry.interface == self.r.wifi_interface),
+                "unverified reject route {}",
+                NETWORKS[i]
+            );
+            ensure!(
+                self.sample(i)? == Route::from(entry),
                 "reject prefix shadowed"
             );
         }
-        receipt.context("no fallback receipt result")??;
+        Ok(after)
+    }
+    pub fn block(&mut self, gateway: Option<Ipv4Addr>) -> Result<()> {
+        ensure!(
+            self.arm(gateway)? == [Some(local()), Some(local())],
+            "both foreign fallback blocks required"
+        );
         Ok(())
     }
     fn default_is(&self, want: &Route) -> Result<()> {
@@ -385,12 +404,21 @@ impl<'a> Guard<'a> {
             .flat_map(|s| s.split([',', ' ', '\t']))
             .filter_map(|s| s.parse().ok())
     }
-    fn gateway(&self, current: Option<&Route>) -> Result<Option<Ipv4Addr>> {
+    fn protect_error(&mut self, error: anyhow::Error) -> anyhow::Error {
+        match self.arm(None) {
+            Ok(_) => error,
+            Err(arm) => error.context(format!("could not verify fallback protection ({arm:#})")),
+        }
+    }
+    fn gateway(&mut self, current: Option<&Route>) -> Result<Option<Ipv4Addr>> {
         let iface = &self.r.wifi_interface;
-        let packet = self.lease().unwrap_or_default();
         let default = current
             .filter(|r| !r.reject && r.interface == *iface)
             .and_then(|r| r.gateway.parse::<Ipv4Addr>().ok());
+        if default.is_none() {
+            self.arm(None)?;
+        }
+        let packet = self.lease().unwrap_or_default();
         let candidates = Self::dhcp_routers(&packet)
             .chain(default)
             .chain([self.r.wifi_gateway]);
@@ -413,7 +441,7 @@ impl<'a> Guard<'a> {
             }
         }
         if let Some(e) = error {
-            return Err(e);
+            return Err(self.protect_error(e));
         }
         Ok(None)
     }
@@ -538,7 +566,7 @@ impl<'a> Guard<'a> {
             self.block(None)?;
             ready?;
         }
-        let current = lookup(self.h, "default")?;
+        let current = lookup(self.h, "default").map_err(|e| self.protect_error(e))?;
         let gw = if up {
             self.gateway(current.as_ref())?
         } else {
@@ -728,88 +756,87 @@ impl Policy {
         Ok(changed)
     }
 }
-pub(super) fn lines(path: &str) -> Result<Vec<String>> {
-    Ok(std::str::from_utf8(&load(path, 4 << 20, None)?)?
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or("").trim())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect())
-}
-pub(super) fn lookup_dns(h: &dyn Host, ip: Ipv4Addr, domain: &str) -> Result<Vec<Ipv4Addr>> {
-    crate::config::checked(domain)?;
-    let data = h
-        .exec(
-            &[
-                "/usr/bin/dig",
-                "+time=6",
-                "+tries=1",
-                "+short",
-                "A",
-                &format!("@{ip}"),
-                domain,
-            ],
-            7,
-        )?
-        .ok()?;
-    Ok(data.lines().filter_map(|s| s.trim().parse().ok()).collect())
-}
-fn scan_lookup(
-    h: &Mac,
-    r: &Routes,
-    domain: &str,
-    checkpoint: impl FnMut(),
-) -> Result<(Vec<Ipv4Addr>, bool)> {
-    if domain != status::YK_ROOT {
-        return lookup_dns(h, r.dns, domain).map(|ips| (ips, false));
-    }
-    let end = Instant::now() + Duration::from_secs(6);
-    status::lookup_ykimg(h, r.dns, &r.wired_interface, &lines(DNS)?, end, checkpoint)
+#[derive(Default)]
+struct Scan {
+    unavailable: usize,
+    unverified: usize,
+    failed_bindings: usize,
 }
 
-fn scan_targets(
-    domain: &str,
-    answer: Result<(Vec<Ipv4Addr>, bool)>,
-    mut verify: impl FnMut(Ipv4Addr) -> Result<()>,
-    mut warn: impl FnMut(String),
-) -> Vec<Ipv4Addr> {
-    let (ips, substitute) = match answer {
-        Ok((ips, substitute)) if !ips.is_empty() => (ips, substitute),
-        Err(e) if domain == status::YK_ROOT => {
-            warn(format!(
-                "domain lookup unavailable domain={domain} error={e:#}"
-            ));
-            return Vec::new();
+impl Scan {
+    fn targets(
+        &mut self,
+        domain: &str,
+        answer: Result<Answer>,
+        mut verify: impl FnMut(Ipv4Addr) -> Result<()>,
+        mut warn: impl FnMut(String),
+    ) -> Vec<Ipv4Addr> {
+        let answer = match answer {
+            Ok(answer) if !answer.ips.is_empty() => answer,
+            other => {
+                self.unavailable += 1;
+                let reason = other
+                    .err()
+                    .map(|e| format!("{e:#}"))
+                    .unwrap_or_else(|| "no IPv4 answers".into());
+                warn(format!(
+                    "domain lookup unavailable domain={domain} error={reason}"
+                ));
+                return Vec::new();
+            }
+        };
+        if !answer.verify_only {
+            return answer.ips;
         }
-        _ => {
-            warn(format!("domain lookup unavailable domain={domain}"));
-            return Vec::new();
+        for ip in answer.ips {
+            if let Err(e) = verify(ip) {
+                self.unverified += 1;
+                warn(format!(
+                    "route failed {domain} {ip} source={YK_STATIC} {e:#}"
+                ));
+            }
         }
-    };
-    if !substitute {
-        return ips;
+        Vec::new()
     }
-    for ip in ips {
-        if let Err(e) = verify(ip) {
-            warn(format!(
-                "route failed {domain} {ip} source={} {e:#}",
-                status::YK_STATIC
-            ));
-        }
+
+    fn needs_rebuild(&self) -> bool {
+        self.failed_bindings != 0
     }
-    Vec::new()
+
+    fn finish(&self) -> Result<()> {
+        ensure!(
+            self.unavailable == 0 && self.unverified == 0 && !self.needs_rebuild(),
+            "domestic scan incomplete: DNS failures={}, unverified routes={}, binding failures={}",
+            self.unavailable,
+            self.unverified,
+            self.failed_bindings
+        );
+        Ok(())
+    }
 }
 
-fn scan(h: &Mac, r: &Routes, mut on_lookup: impl FnMut()) -> Result<()> {
+fn scan(h: &Mac, r: &Routes, mut on_lookup: impl FnMut()) -> Result<Scan> {
     let mut policy = Policy::default();
     let mut queries = crate::rejects::RouteQueries::default();
-    let mut failed = false;
-    for domain in lines(DOMAINS)? {
+    let mut report = Scan::default();
+    let resolver = Resolver {
+        host: h,
+        dns: r.dns,
+        wired: &r.wired_interface,
+        options: None,
+    };
+    let names = domains::lines(DOMAINS)?;
+    ensure!(
+        (1..=256).contains(&names.len()),
+        "invalid domestic domain list"
+    );
+    for domain in names {
         running()?;
-        let result = scan_lookup(h, r, &domain, &mut on_lookup);
+        let end = Instant::now() + Duration::from_secs(6);
+        let result = resolver.lookup(&domain, end, &mut on_lookup);
         running()?;
         on_lookup();
-        let ips = scan_targets(
+        let ips = report.targets(
             &domain,
             result,
             |ip| {
@@ -826,41 +853,53 @@ fn scan(h: &Mac, r: &Routes, mut on_lookup: impl FnMut()) -> Result<()> {
                 ),
                 Ok(false) => {}
                 Err(e) => {
-                    failed = true;
+                    report.failed_bindings += 1;
                     log(GUARD_LOG, format!("route failed {domain} {ip} {e}"));
                 }
             }
         }
     }
-    ensure!(!failed, "domestic scan incomplete");
-    Ok(())
+    Ok(report)
 }
-fn fixed(h: &dyn Host, r: &Routes) -> bool {
-    let Ok(extra) = load(EXTRA, 4 << 20, None).and_then(|v| addresses::prefixes(&v)) else {
-        return false;
-    };
+pub(super) fn fixed(
+    h: &dyn Host,
+    r: &Routes,
+    extra: &str,
+    sample: Option<Ipv4Addr>,
+) -> Result<bool> {
+    let extra = addresses::prefixes(&load(extra, 4 << 20, None)?)?;
     let want = r.wired();
-    addresses::HEALTH
+    for ip in addresses::HEALTH
         .into_iter()
         .chain(extra.into_iter().map(|p| Ipv4Addr::from(p.0)))
-        .all(|ip| lookup(h, &ip.to_string()).is_ok_and(|v| v.as_ref() == Some(&want)))
-}
-fn ensure_dns(h: &dyn Host, c: &Service) -> Result<()> {
-    let r = &c.routes;
-    let ip = r.dns.to_string();
-    if let Ok(s) = h.run(&[NETSETUP, "-listallnetworkservices"]) {
-        for name in [&r.wifi_service, &r.wired_service] {
-            if s.lines().any(|v| v == name)
-                && !h
-                    .run(&[NETSETUP, "-getdnsservers", name])
-                    .is_ok_and(|v| v.trim() == ip)
-                && let Err(e) = h.run(&[NETSETUP, "-setdnsservers", name, &ip])
-            {
-                log(GUARD_LOG, format!("could not restore DNS {name} {e}"));
-            }
+        .chain(sample)
+    {
+        if lookup(h, &ip.to_string())
+            .with_context(|| format!("check domestic route {ip}"))?
+            .as_ref()
+            != Some(&want)
+        {
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
+}
+pub(super) fn ensure_dns(h: &dyn Host, c: &Service) -> Result<()> {
+    let r = &c.routes;
+    let ip = r.dns.to_string();
+    let services = h.run(&[NETSETUP, "-listallnetworkservices"])?;
+    let restore = |name: &str| -> Result<()> {
+        if services.lines().any(|v| v == name)
+            && !h
+                .run(&[NETSETUP, "-getdnsservers", name])
+                .is_ok_and(|v| v.trim() == ip)
+        {
+            h.run(&[NETSETUP, "-setdnsservers", name, &ip])
+                .with_context(|| format!("could not restore DNS {name}"))?;
+        }
+        Ok(())
+    };
+    combine_checks([restore(&r.wifi_service), restore(&r.wired_service)])
 }
 fn dns_ready(h: &dyn Host, c: &Service) -> Result<()> {
     for i in 0..3 {
@@ -910,7 +949,7 @@ fn dns_ready(h: &dyn Host, c: &Service) -> Result<()> {
     }
     bail!("local DNS unavailable")
 }
-pub(super) fn marker(paths: [&str; 2]) -> Result<bool> {
+fn marker(paths: [&str; 2]) -> Result<bool> {
     let mut pending = false;
     for path in paths {
         if let Some(m) = optional(fs::symlink_metadata(path).map_err(Into::into))? {
@@ -953,48 +992,55 @@ pub(super) fn guard(h: &Mac, c: &Service) -> Result<()> {
     };
     let r = &c.routes;
     let mut g = Guard::new(h, r, Path::new(RECEIPT));
-    ensure_dns(h, c)?;
     g.wait_ready(|e| log(GUARD_LOG, format!("network readiness check failed: {e:#}")))?;
+    let dns = ensure_dns(h, c).inspect_err(|e| log(GUARD_LOG, format!("{e:#}")));
     dns_ready(h, c)?;
-    let mut bad = !fixed(h, r)
-        || !lookup(h, &addresses::GUARD.to_string()).is_ok_and(|x| x == Some(r.wired()));
+    let fixed = fixed(h, r, EXTRA, Some(addresses::GUARD));
     let mut checked = Instant::now();
-    bad |= scan(h, r, || {
+    let mut wifi = Ok(());
+    let scan = scan(h, r, || {
         if checked.elapsed() >= Duration::from_secs(2) {
             if let Err(e) = g.foreign() {
                 log(GUARD_LOG, format!("Wi-Fi check during scan failed: {e}"));
+                wifi = Err(e.context("Wi-Fi check during scan failed"));
             }
             checked = Instant::now();
         }
-    })
-    .is_err();
+    });
     running()?;
-    g.foreign()?;
-    if bad {
+    if matches!(fixed, Ok(false)) || scan.as_ref().is_ok_and(Scan::needs_rebuild) {
         private(MARKER)?;
     }
+    g.foreign()?;
     if (marker([MARKER, ACTIVE])? || update::due())
         && service::Launch::read(h, ROUTES)?.is_none_or(|j| j.state != "running")
     {
         h.run(&[LAUNCH, "kickstart", &format!("system/{ROUTES}")])?;
     }
     g.foreign()?;
-    Ok(())
+    combine_checks([
+        fixed.and_then(|matches| {
+            ensure!(matches, "domestic route drift, rebuild requested");
+            Ok(())
+        }),
+        scan.and_then(|report| report.finish()),
+        dns,
+        wifi,
+    ])
 }
 
-pub(super) fn pass(m: &str, active: &str, work: impl FnOnce() -> Result<()>) -> Result<()> {
+fn pass(m: &str, active: &str, work: impl FnOnce() -> Result<Scan>) -> Result<()> {
     marker([m, active])?;
     if optional(fs::rename(m, active).map_err(Into::into))?.is_none() {
         private(active)?;
     }
-    if let Err(e) = work() {
-        if !Path::new(m).try_exists()? {
-            fs::rename(active, m)?;
-        }
-        return Err(e);
+    let result = work();
+    if result.as_ref().is_ok_and(|report| !report.needs_rebuild()) {
+        fs::remove_file(active)?;
+    } else if !Path::new(m).try_exists()? {
+        fs::rename(active, m)?;
     }
-    fs::remove_file(active)?;
-    Ok(())
+    result?.finish()
 }
 pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
     let Some(_guard) = record_lock(CHINA_LOCK)? else {
@@ -1015,7 +1061,7 @@ pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
         ensure!(n < 24, "wired network not ready after 120 seconds");
         h.wait(Duration::from_secs(5))?;
     }
-    if !marker([MARKER, ACTIVE])? && fixed(h, r) {
+    if !marker([MARKER, ACTIVE])? && fixed(h, r, EXTRA, None)? {
         if update::due()
             && let Err(e) = update::sync(h, r)
         {
@@ -1024,7 +1070,7 @@ pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
                 return Err(e);
             }
         }
-        return scan(h, r, || {});
+        return scan(h, r, || {})?.finish();
     }
     pass(MARKER, ACTIVE, || {
         let gw = r.wired_gateway.to_string();
@@ -1058,7 +1104,7 @@ pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
                 failed += 1;
             }
         }
-        scan(h, r, || {})?;
+        let report = scan(h, r, || {})?;
         log(
             CHINA_LOG,
             format!(
@@ -1067,14 +1113,60 @@ pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
             ),
         );
         ensure!(failed == 0, "{failed} domestic route additions failed");
-        running()
+        running()?;
+        Ok(report)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use status::YK_ROOT;
+    use domains::YK_ROOT;
+
+    #[test]
+    fn route_rebuild_retries_and_preserves_arrivals_during_pass() -> Result<()> {
+        let dir = super::super::tests::tmp()?;
+        let [pending, active] =
+            ["requested", "active"].map(|n| dir.path().join(n).display().to_string());
+        private(&pending)?;
+        assert!(pass(&pending, &active, || bail!("failure")).is_err());
+        assert!(Path::new(&pending).exists());
+        pass(&pending, &active, || {
+            private(&pending)?;
+            Ok(Scan::default())
+        })?;
+        assert!(marker([&pending, &active])?);
+        pass(&pending, &active, || Ok(Scan::default()))?;
+        assert!(!marker([&pending, &active])?);
+        private(&active)?;
+        pass(&pending, &active, || Ok(Scan::default()))?;
+        assert!(!marker([&pending, &active])?);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_scan_fails_but_only_failed_bindings_requeue_a_rebuild() -> Result<()> {
+        let dir = super::super::tests::tmp()?;
+        let [pending, active] =
+            ["requested", "active"].map(|n| dir.path().join(n).display().to_string());
+        for (unavailable, unverified, failed_bindings) in
+            [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
+        {
+            private(&pending)?;
+            let error = pass(&pending, &active, || {
+                Ok(Scan {
+                    unavailable,
+                    unverified,
+                    failed_bindings,
+                })
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("domestic scan incomplete"));
+            assert_eq!(Path::new(&pending).exists(), failed_bindings != 0);
+            assert!(!Path::new(&active).exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn ykimg_substitute_is_checked_in_full_and_never_bound() {
@@ -1082,9 +1174,13 @@ mod tests {
         for bad in [None, Some(ips[1])] {
             let mut seen = Vec::new();
             let mut warnings = Vec::new();
-            let targets = scan_targets(
+            let mut report = Scan::default();
+            let targets = report.targets(
                 YK_ROOT,
-                Ok((ips.to_vec(), true)),
+                Ok(Answer {
+                    ips: ips.to_vec(),
+                    verify_only: true,
+                }),
                 |ip| {
                     seen.push(ip);
                     ensure!(Some(ip) != bad, "route drift");
@@ -1094,6 +1190,8 @@ mod tests {
             );
             assert!(targets.is_empty());
             assert_eq!(seen, ips);
+            assert_eq!(report.finish().is_err(), bad.is_some());
+            assert!(!report.needs_rebuild());
             assert_eq!(warnings.len(), usize::from(bad.is_some()));
             if let Some(ip) = bad {
                 assert!(warnings[0].contains(&format!("{ip} source=static.ykimg.com route drift")));
@@ -1106,17 +1204,27 @@ mod tests {
         let ip = Ipv4Addr::new(1, 1, 1, 1);
         for name in [YK_ROOT, "example.org"] {
             let mut warnings = Vec::new();
+            let mut report = Scan::default();
             let mut scan = |answer| {
-                scan_targets(
+                report.targets(
                     name,
                     answer,
                     |_| panic!("unexpected substitute"),
                     |msg| warnings.push(msg),
                 )
             };
-            assert_eq!(scan(Ok((vec![ip], false))), [ip]);
-            assert!(scan(Ok((vec![], false))).is_empty());
+            assert_eq!(
+                scan(Ok(Answer {
+                    ips: vec![ip],
+                    verify_only: false
+                })),
+                [ip]
+            );
+            assert!(scan(Ok(Answer::default())).is_empty());
             assert!(scan(Err(anyhow::anyhow!("timeout"))).is_empty());
+            assert!(report.finish().is_err());
+            assert_eq!(report.unavailable, 2);
+            assert!(!report.needs_rebuild());
             assert_eq!(warnings.len(), 2);
             assert!(warnings.iter().all(|msg| msg.starts_with(&format!("domain lookup unavailable domain={name}"))));
             if name == YK_ROOT {
@@ -1153,11 +1261,18 @@ mod tests {
         let mut policy = Policy::default();
         let mut queries = crate::rejects::RouteQueries::default();
         let start = Instant::now();
-        let answer = scan_lookup(&h, &r, YK_ROOT, || {})?;
-        let count = answer.0.len();
+        let resolver = Resolver {
+            host: &h,
+            dns: r.dns,
+            wired: &r.wired_interface,
+            options: None,
+        };
+        let answer = resolver.lookup(YK_ROOT, start + Duration::from_secs(6), || {})?;
+        let count = answer.ips.len();
         let mut checked = 0;
         let mut warnings = Vec::new();
-        let targets = scan_targets(
+        let mut report = Scan::default();
+        let targets = report.targets(
             YK_ROOT,
             Ok(answer),
             |ip| {
@@ -1172,6 +1287,7 @@ mod tests {
             targets.len(),
             start.elapsed().as_millis()
         );
+        report.finish()?;
         assert!(warnings.is_empty());
         assert_eq!(checked + targets.len(), count);
         Ok(())

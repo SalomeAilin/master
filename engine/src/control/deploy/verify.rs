@@ -392,16 +392,37 @@ pub(super) fn preflight(mac: &Mac, bin: &str, c: &Service) -> Result<()> {
     Ok(())
 }
 
-fn page_check_done(info: &Launch, args: &Value) -> Result<bool> {
+const PAGE_LIMIT: Duration = Duration::from_secs(120);
+
+fn page_poll(
+    info: &Launch,
+    args: &Value,
+    elapsed: Duration,
+    budget: Duration,
+) -> Result<Option<Duration>> {
     ensure!(
         json!(info.args) == *args,
         "unexpected status page verifier arguments"
     );
+    ensure!(elapsed < budget, "status page verifier timed out");
     match info.exit.as_str() {
-        "" | "(never exited)" => Ok(false),
-        "0" => Ok(info.state == "not running" && info.pid == 0),
+        "0" if info.state == "not running" && info.pid == 0 => return Ok(None),
+        "" | "(never exited)" | "0" => {}
         code => bail!("status page verifier exited with {code}"),
     }
+    let remaining = if info.state == "running" && info.pid > 0 {
+        budget - elapsed
+    } else {
+        let start_limit = budget.min(Duration::from_secs(15));
+        ensure!(elapsed < start_limit, "status page verifier did not start");
+        start_limit - elapsed
+    };
+    let delay = if elapsed < Duration::from_secs(1) {
+        100
+    } else {
+        500
+    };
+    Ok(Some(remaining.min(Duration::from_millis(delay))))
 }
 
 pub(in crate::control) fn page_as_user(
@@ -411,6 +432,7 @@ pub(in crate::control) fn page_as_user(
     owner: u32,
     size: usize,
     digest: &str,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     root()?;
     let tmp = tempfile::Builder::new()
@@ -438,16 +460,19 @@ pub(in crate::control) fn page_as_user(
         bin,
     );
     let result = (|| -> Result<()> {
+        let start = Instant::now();
+        let budget = deadline.map_or(PAGE_LIMIT, |end| {
+            end.saturating_duration_since(start).min(PAGE_LIMIT)
+        });
+        ensure!(!budget.is_zero(), "acceptance timeout");
         job.start(h)?;
-        let end = Instant::now() + Duration::from_secs(15);
         loop {
             running()?;
             let current = job.inspect(h)?.context("missing status page verifier")?;
-            if page_check_done(&current, &args)? {
+            let Some(delay) = page_poll(&current, &args, start.elapsed(), budget)? else {
                 return Ok(());
-            }
-            ensure!(Instant::now() < end, "status page verifier timed out");
-            h.wait(Duration::from_millis(100))?;
+            };
+            h.wait(delay)?;
         }
     })();
     if let Err(e) = job.stop(h) {
@@ -458,6 +483,22 @@ pub(in crate::control) fn page_as_user(
     }
     tmp.close()?;
     result.context("status page verification as publishing user")
+}
+
+fn worker_ready(label: &str, info: &Launch) -> Result<bool> {
+    if label == HEALTH && info.exit.parse::<u8>() == Ok(PROBE_PENDING) {
+        return Ok(false);
+    }
+    ensure!(
+        matches!(info.exit.as_str(), "" | "0" | "(never exited)"),
+        "unexpected worker exit {label} ({})",
+        info.exit
+    );
+    if matches!(label, DNS_LABEL | LEGACY_DNS | PROXY_LABEL | OBSERVER) {
+        Ok(info.state == "running" && info.pid > 0)
+    } else {
+        Ok(info.state == "not running" && info.exit == "0")
+    }
 }
 
 fn workers(h: &dyn Host, c: &Service, end: Instant) -> Result<()> {
@@ -472,15 +513,11 @@ fn workers(h: &dyn Host, c: &Service, end: Instant) -> Result<()> {
                 break;
             };
             ensure!(
-                job.matches(&info) && matches!(info.exit.as_str(), "" | "0" | "(never exited)"),
-                "unexpected worker state {}",
+                job.matches(&info),
+                "unexpected worker identity {}",
                 job.label()
             );
-            ready &= if matches!(job.label(), DNS_LABEL | LEGACY_DNS | PROXY_LABEL | OBSERVER) {
-                info.state == "running" && info.pid > 0
-            } else {
-                info.state == "not running" && info.exit == "0"
-            };
+            ready &= worker_ready(job.label(), &info)?;
         }
         if ready {
             return Ok(());
@@ -560,7 +597,8 @@ fn round(h: &Mac, c: &Service, prior: i64, since: OffsetDateTime, end: Instant) 
     }
     for i in 0..46 {
         ensure!(Instant::now() < end, "acceptance timeout");
-        match status::accept(h, BIN, c, Some(since)).context("verify fresh status receipt and page")
+        match status::accept(h, BIN, c, Some((since, end)))
+            .context("verify fresh status receipt and page")
         {
             Ok(true) => break,
             Ok(false) if i == 45 => return Ok(false),
@@ -638,6 +676,24 @@ pub(super) fn accept(
 }
 
 #[test]
+fn probe_failure_requires_a_fresh_success_and_never_hides_a_protection_failure() -> Result<()> {
+    let mut info = Launch {
+        state: "not running".into(),
+        exit: PROBE_PENDING.to_string(),
+        ..Default::default()
+    };
+    assert!(!worker_ready(HEALTH, &info)?);
+    for label in [GUARD, ROUTES, DNS_LABEL, STATUS] {
+        assert!(worker_ready(label, &info).is_err());
+    }
+    info.exit = "1".into();
+    assert!(worker_ready(HEALTH, &info).is_err());
+    info.exit = "0".into();
+    assert!(worker_ready(HEALTH, &info)?);
+    Ok(())
+}
+
+#[test]
 fn page_verifier_must_complete_the_expected_job_successfully() -> Result<()> {
     let args = json!(["bin", "worker", "verify-page"]);
     let mut info = Launch {
@@ -647,15 +703,48 @@ fn page_verifier_must_complete_the_expected_job_successfully() -> Result<()> {
         pid: 42,
         ..Default::default()
     };
-    assert!(!page_check_done(&info, &args)?);
+    let poll =
+        |job: &Launch, seconds| page_poll(job, &args, Duration::from_secs(seconds), PAGE_LIMIT);
+    assert_eq!(poll(&info, 0)?, Some(Duration::from_millis(100)));
     info.exit = "0".into();
-    assert!(!page_check_done(&info, &args)?);
+    assert!(poll(&info, 1)?.is_some());
     info.state = "not running".into();
     info.pid = 0;
-    assert!(page_check_done(&info, &args)?);
-    assert!(page_check_done(&info, &json!(["other"])).is_err());
+    assert!(poll(&info, 53)?.is_none());
+    assert!(page_poll(&info, &json!(["other"]), Duration::ZERO, PAGE_LIMIT).is_err());
     info.exit = "1".into();
-    assert!(page_check_done(&info, &args).is_err());
+    assert!(poll(&info, 0).is_err());
+    Ok(())
+}
+
+#[test]
+fn page_verifier_allows_a_slow_permission_prompt_but_respects_both_deadlines() -> Result<()> {
+    let args = json!(["bin", "worker", "verify-page"]);
+    let mut job = Launch {
+        args: serde_json::from_value(args.clone())?,
+        exit: "(never exited)".into(),
+        ..Default::default()
+    };
+    let poll =
+        |job: &Launch, seconds| page_poll(job, &args, Duration::from_secs(seconds), PAGE_LIMIT);
+    assert!(poll(&job, 15).is_err());
+    job.state = "running".into();
+    job.pid = 42;
+    for elapsed in [15, 41, 53, 119] {
+        assert_eq!(poll(&job, elapsed)?, Some(Duration::from_millis(500)));
+    }
+    assert!(poll(&job, 120).is_err());
+    let remaining = Duration::from_secs(21);
+    assert_eq!(
+        page_poll(
+            &job,
+            &args,
+            remaining - Duration::from_millis(20),
+            remaining
+        )?,
+        Some(Duration::from_millis(20))
+    );
+    assert!(page_poll(&job, &args, remaining, remaining).is_err());
     Ok(())
 }
 

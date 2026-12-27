@@ -1,4 +1,5 @@
 mod deploy;
+mod domains;
 mod evidence;
 mod health;
 mod observer;
@@ -550,6 +551,29 @@ fn installed_worker(rest: &[String]) -> Result<Service> {
     Ok(c)
 }
 
+pub(crate) const PROBE_PENDING: u8 = 75;
+
+#[derive(Debug)]
+pub(crate) struct ProbePending(i64);
+
+impl std::fmt::Display for ProbePending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "domestic probe unhealthy, consecutive failures={}",
+            self.0
+        )
+    }
+}
+
+fn combine_checks<const N: usize>(checks: [Result<()>; N]) -> Result<()> {
+    let mut failures = checks.into_iter().filter_map(Result::err);
+    let Some(first) = failures.next() else {
+        return Ok(());
+    };
+    Err(failures.fold(first, |prior, next| anyhow::anyhow!("{prior:#}, {next:#}")))
+}
+
 fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
     match cmd {
         "service" => service::command(mac, "service", args),
@@ -578,17 +602,7 @@ fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
                     );
                     wired::bridge::recover_exit(mac, &rest[0])
                 }
-                "health" => {
-                    let service = installed_worker(rest)?;
-                    let result = health::run(mac, &service);
-                    if let Err(e) = wired::tick(mac) {
-                        log(
-                            "/var/log/network-split-domestic-health.log",
-                            format!("netdisk protection: {e}"),
-                        );
-                    }
-                    result
-                }
+                "health" => health::run(mac, &installed_worker(rest)?),
                 _ => bail!("unknown worker role"),
             }
         }

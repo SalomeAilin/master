@@ -267,6 +267,11 @@ impl Default for State {
     }
 }
 impl State {
+    fn outcome(&self) -> Result<()> {
+        ensure!(self.failures == 0, ProbePending(self.failures));
+        Ok(())
+    }
+
     fn parse(bytes: &[u8], t: i64) -> Result<Self> {
         ensure!(bytes.len() <= 4096, "oversized health state");
         let mut fields = HashMap::new();
@@ -406,6 +411,15 @@ fn verify(h: &dyn Host, p: &Probe, r: &Routes) -> Result<bool> {
     Ok(actual == want)
 }
 pub(super) fn run(mac: &Mac, c: &Service) -> Result<()> {
+    combine_checks([
+        network(mac, c),
+        wired::tick(mac)
+            .context("netdisk protection")
+            .inspect_err(|e| log(LOG, format!("{e:#}"))),
+    ])
+}
+
+fn network(mac: &Mac, c: &Service) -> Result<()> {
     let Some(_lock) = writer_lock()? else {
         return Ok(());
     };
@@ -417,7 +431,7 @@ pub(super) fn run(mac: &Mac, c: &Service) -> Result<()> {
         .and_then(|v| State::parse(&v, t).ok())
         .unwrap_or_default();
     if state.last != 0 && t - state.last < state.interval {
-        return Ok(());
+        return state.outcome();
     }
     running()?;
     let p = probe(mac, "live.douyin.com", false);
@@ -483,7 +497,14 @@ pub(super) fn run(mac: &Mac, c: &Service) -> Result<()> {
             log(LOG, format!("route recovery request failed: {e}"));
         }
     }
-    atomic(STATE, state.encode().as_bytes(), 0o600, false)
+    atomic(STATE, state.encode().as_bytes(), 0o600, false)?;
+    ensure!(
+        matches!(verified, Ok(true)),
+        "domestic route verification failed ({reason})"
+    );
+    state
+        .outcome()
+        .with_context(|| format!("domestic health check failed ({reason})"))
 }
 
 pub(super) fn temporary(bytes: &[u8]) -> bool {
@@ -527,6 +548,33 @@ pub(super) fn sample() -> Result<(i64, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn health_reports_network_and_protection_failures_independently() {
+        for failures in [0, 1] {
+            let network = State {
+                failures,
+                ..State::default()
+            };
+            for bridge_down in [false, true] {
+                let protection = if bridge_down {
+                    Err(anyhow::anyhow!("bridge unavailable"))
+                } else {
+                    Ok(())
+                };
+                let result =
+                    combine_checks([network.outcome(), protection.context("netdisk protection")]);
+                assert_eq!(result.is_ok(), failures == 0 && !bridge_down);
+                if let Err(e) = result {
+                    assert_eq!(e.is::<ProbePending>(), failures > 0 && !bridge_down);
+                    let detail = format!("{e:#}");
+                    assert_eq!(detail.contains("domestic probe unhealthy"), failures != 0);
+                    assert_eq!(detail.contains("netdisk protection"), bridge_down);
+                    assert_eq!(detail.contains("bridge unavailable"), bridge_down);
+                }
+            }
+        }
+    }
+
     #[test]
     fn health_lock_requires_root_and_a_known_group() -> Result<()> {
         for gid in [0, 1] {
