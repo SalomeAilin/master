@@ -680,6 +680,20 @@ impl Policy {
         }
         Ok(self.ranges.contains(ip))
     }
+    fn verify_wired(
+        &mut self,
+        h: &dyn Host,
+        r: &Routes,
+        queries: &mut crate::rejects::RouteQueries,
+        ip: Ipv4Addr,
+    ) -> Result<()> {
+        ensure!(self.allows([CHINA, EXTRA], ip)?, "outside domestic policy");
+        ensure!(
+            h.confirms_wired(queries, ip, r) || lookup(h, &ip.to_string())? == Some(r.wired()),
+            "wired route not confirmed"
+        );
+        Ok(())
+    }
     pub fn bind(
         &mut self,
         h: &dyn Host,
@@ -740,22 +754,70 @@ pub(super) fn lookup_dns(h: &dyn Host, ip: Ipv4Addr, domain: &str) -> Result<Vec
         .ok()?;
     Ok(data.lines().filter_map(|s| s.trim().parse().ok()).collect())
 }
-fn scan(h: &dyn Host, r: &Routes, mut on_lookup: impl FnMut()) -> Result<()> {
+fn scan_lookup(
+    h: &Mac,
+    r: &Routes,
+    domain: &str,
+    checkpoint: impl FnMut(),
+) -> Result<(Vec<Ipv4Addr>, bool)> {
+    if domain != status::YK_ROOT {
+        return lookup_dns(h, r.dns, domain).map(|ips| (ips, false));
+    }
+    let end = Instant::now() + Duration::from_secs(6);
+    status::lookup_ykimg(h, r.dns, &r.wired_interface, &lines(DNS)?, end, checkpoint)
+}
+
+fn scan_targets(
+    domain: &str,
+    answer: Result<(Vec<Ipv4Addr>, bool)>,
+    mut verify: impl FnMut(Ipv4Addr) -> Result<()>,
+    mut warn: impl FnMut(String),
+) -> Vec<Ipv4Addr> {
+    let (ips, substitute) = match answer {
+        Ok((ips, substitute)) if !ips.is_empty() => (ips, substitute),
+        Err(e) if domain == status::YK_ROOT => {
+            warn(format!(
+                "domain lookup unavailable domain={domain} error={e:#}"
+            ));
+            return Vec::new();
+        }
+        _ => {
+            warn(format!("domain lookup unavailable domain={domain}"));
+            return Vec::new();
+        }
+    };
+    if !substitute {
+        return ips;
+    }
+    for ip in ips {
+        if let Err(e) = verify(ip) {
+            warn(format!(
+                "route failed {domain} {ip} source={} {e:#}",
+                status::YK_STATIC
+            ));
+        }
+    }
+    Vec::new()
+}
+
+fn scan(h: &Mac, r: &Routes, mut on_lookup: impl FnMut()) -> Result<()> {
     let mut policy = Policy::default();
     let mut queries = crate::rejects::RouteQueries::default();
     let mut failed = false;
     for domain in lines(DOMAINS)? {
         running()?;
-        let result = lookup_dns(h, r.dns, &domain);
+        let result = scan_lookup(h, r, &domain, &mut on_lookup);
         running()?;
         on_lookup();
-        let ips = result.unwrap_or_default();
-        if ips.is_empty() {
-            log(
-                GUARD_LOG,
-                format!("domain lookup unavailable domain={domain}"),
-            );
-        }
+        let ips = scan_targets(
+            &domain,
+            result,
+            |ip| {
+                on_lookup();
+                policy.verify_wired(h, r, &mut queries, ip)
+            },
+            |message| log(GUARD_LOG, message),
+        );
         for ip in ips {
             match policy.bind(h, r, &mut queries, ip, true) {
                 Ok(true) => log(
@@ -885,7 +947,7 @@ pub(super) fn recover_0513(h: &Mac, c: &Service) -> Result<()> {
     );
     Ok(())
 }
-pub(super) fn guard(h: &dyn Host, c: &Service) -> Result<()> {
+pub(super) fn guard(h: &Mac, c: &Service) -> Result<()> {
     let Some(_guard) = record_lock(GUARD_LOCK)? else {
         return Ok(());
     };
@@ -1007,4 +1069,111 @@ pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
         ensure!(failed == 0, "{failed} domestic route additions failed");
         running()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use status::YK_ROOT;
+
+    #[test]
+    fn ykimg_substitute_is_checked_in_full_and_never_bound() {
+        let ips = [1, 2, 3].map(|n| Ipv4Addr::new(1, 1, 1, n));
+        for bad in [None, Some(ips[1])] {
+            let mut seen = Vec::new();
+            let mut warnings = Vec::new();
+            let targets = scan_targets(
+                YK_ROOT,
+                Ok((ips.to_vec(), true)),
+                |ip| {
+                    seen.push(ip);
+                    ensure!(Some(ip) != bad, "route drift");
+                    Ok(())
+                },
+                |msg| warnings.push(msg),
+            );
+            assert!(targets.is_empty());
+            assert_eq!(seen, ips);
+            assert_eq!(warnings.len(), usize::from(bad.is_some()));
+            if let Some(ip) = bad {
+                assert!(warnings[0].contains(&format!("{ip} source=static.ykimg.com route drift")));
+            }
+        }
+    }
+
+    #[test]
+    fn ykimg_and_regular_domains_keep_real_answers_and_lookup_warnings() {
+        let ip = Ipv4Addr::new(1, 1, 1, 1);
+        for name in [YK_ROOT, "example.org"] {
+            let mut warnings = Vec::new();
+            let mut scan = |answer| {
+                scan_targets(
+                    name,
+                    answer,
+                    |_| panic!("unexpected substitute"),
+                    |msg| warnings.push(msg),
+                )
+            };
+            assert_eq!(scan(Ok((vec![ip], false))), [ip]);
+            assert!(scan(Ok((vec![], false))).is_empty());
+            assert!(scan(Err(anyhow::anyhow!("timeout"))).is_empty());
+            assert_eq!(warnings.len(), 2);
+            assert!(warnings.iter().all(|msg| msg.starts_with(&format!("domain lookup unavailable domain={name}"))));
+            if name == YK_ROOT {
+                assert!(warnings[1].contains("timeout"));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only DNS and wired route check on an installed Mac"]
+    fn live_ykimg_scan() -> Result<()> {
+        let h = Mac::new()?;
+        let mut r = super::super::tests::config().routes;
+        r.wired_interface = crate::config::Config::load(Path::new(PROXY))?
+            .domestic
+            .interface;
+        r.dns = h
+            .run(&["/usr/sbin/ipconfig", "getifaddr", &r.wired_interface])?
+            .trim()
+            .parse()?;
+        let (wired, via) = parse(&h.run(&[
+            ROUTE,
+            "-n",
+            "get",
+            "-ifscope",
+            &r.wired_interface,
+            "default",
+        ])?)?;
+        ensure!(
+            via && !wired.reject && wired.interface == r.wired_interface,
+            "no wired default"
+        );
+        r.wired_gateway = wired.gateway.parse()?;
+        let mut policy = Policy::default();
+        let mut queries = crate::rejects::RouteQueries::default();
+        let start = Instant::now();
+        let answer = scan_lookup(&h, &r, YK_ROOT, || {})?;
+        let count = answer.0.len();
+        let mut checked = 0;
+        let mut warnings = Vec::new();
+        let targets = scan_targets(
+            YK_ROOT,
+            Ok(answer),
+            |ip| {
+                policy.verify_wired(&h, &r, &mut queries, ip)?;
+                checked += 1;
+                Ok(())
+            },
+            |msg| warnings.push(msg),
+        );
+        println!(
+            "answers={count} wired={checked} warnings={warnings:?} targets={} elapsed_ms={}",
+            targets.len(),
+            start.elapsed().as_millis()
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(checked + targets.len(), count);
+        Ok(())
+    }
 }

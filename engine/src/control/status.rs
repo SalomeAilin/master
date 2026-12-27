@@ -141,8 +141,8 @@ fn resolvers(raw: &str, ip: &str) -> bool {
     found
 }
 
-const YK_ROOT: &str = "ykimg.com";
-const YK_STATIC: &str = "static.ykimg.com";
+pub(super) const YK_ROOT: &str = "ykimg.com";
+pub(super) const YK_STATIC: &str = "static.ykimg.com";
 
 fn checked_a(query: &Message, answer: &Message) -> Result<Option<Vec<Ipv4Addr>>> {
     ensure!(
@@ -249,6 +249,31 @@ fn ykimg(
     ips.sort_unstable();
     ips.dedup();
     Ok((ips, true))
+}
+
+pub(super) fn lookup_ykimg(
+    h: &Mac,
+    dns: Ipv4Addr,
+    wired_if: &str,
+    opts: &[String],
+    end: Instant,
+    mut checkpoint: impl FnMut(),
+) -> Result<(Vec<Ipv4Addr>, bool)> {
+    ykimg(dns, opts, |ip, host| {
+        running()?;
+        checkpoint();
+        let left = end
+            .checked_duration_since(Instant::now())
+            .context("DNS lookup timed out")?;
+        h.local(async {
+            timeout(
+                left.min(Duration::from_secs(3)),
+                query_a(ip, (ip != dns).then_some(wired_if), host),
+            )
+            .await?
+        })
+        .with_context(|| format!("query {host} via {ip}"))
+    })
 }
 
 fn domain_route(actual: &Route, wired: &Route, allowed: bool, substitute: bool) -> &'static str {
@@ -468,17 +493,7 @@ impl Snapshot {
         for name in domains.into_iter().take(256) {
             deadline()?;
             let (ips, substitute) = if name == YK_ROOT {
-                ykimg(dns, &opts, |ip, host| {
-                    deadline()?;
-                    h.local(async {
-                        timeout(
-                            Duration::from_secs(3),
-                            query_a(ip, (ip != dns).then_some(wired_if), host),
-                        )
-                        .await?
-                    })
-                })
-                .unwrap_or_default()
+                lookup_ykimg(h, dns, wired_if, &opts, end, || {}).unwrap_or_default()
             } else {
                 (resolve(&name), false)
             };
