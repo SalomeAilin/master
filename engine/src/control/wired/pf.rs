@@ -268,6 +268,33 @@ pub(super) fn release(h: &Mac, s: &mut State, name: &str) -> Result<()> {
     s.phase("released")
 }
 #[test]
+fn managed_guard_stays_independent_of_the_extension() -> Result<()> {
+    let mut s = State {
+        version: 3,
+        boot_id: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE".into(),
+        phase: "active".into(),
+        ..fixture()
+    };
+    let original = rules(&s)?;
+    s.managed = true;
+    let guarded = rules(&s)?;
+    assert_eq!(guarded, original);
+    for line in guarded.lines().filter(|line| line.starts_with("pass out")) {
+        ensure!(
+            line.contains(" on lo0 ") && line.contains("17891")
+                || line.contains(" on en9 inet proto tcp "),
+            "unexpected egress"
+        );
+    }
+    for protocol in ["tcp", "udp"] {
+        ensure!(guarded.contains(&format!(
+            "block drop out quick proto {protocol} all user = 501 group = 62000 "
+        )));
+    }
+    assert!(same_rules(&guarded.replace("on en9", "on en8"), &s, "example").is_err());
+    Ok(())
+}
+#[test]
 fn full_rule_validation_and_token_boundaries() -> Result<()> {
     let s = fixture();
     let generated = rules(&s)?;

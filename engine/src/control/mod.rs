@@ -570,7 +570,17 @@ fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
             match role.as_str() {
                 "guard" => routes::guard(mac, &installed_worker(rest)?),
                 "routes" => routes::rebuild(mac, &installed_worker(rest)?),
-                "health" => health::run(mac, &installed_worker(rest)?),
+                "health" => {
+                    let service = installed_worker(rest)?;
+                    let result = health::run(mac, &service);
+                    if let Err(e) = wired::bridge::tick(mac) {
+                        log(
+                            "/var/log/network-split-domestic-health.log",
+                            format!("netdisk protection: {e}"),
+                        );
+                    }
+                    result
+                }
                 _ => bail!("unknown worker role"),
             }
         }

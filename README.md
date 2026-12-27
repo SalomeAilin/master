@@ -2,6 +2,8 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
+**0.5.32 增加可选的[网盘托管启动](#网盘托管启动)。** 现有健康任务负责启动和恢复 ProxyBridge，有线保护会话在网盘启动前生效。升级本身不会启用托管。
+
 **0.5.31 已将网盘的有线入口并入主代理。** [主代理](engine/src/proxy.rs)同时监听两个本机端口。17890 按原有规则分流，17891 只用有线，有线不可用时拒绝请求。已保存该 HTTP 代理地址的百度网盘可以普通启动并加载文件列表。要同时限制辅助进程的直连流量，请使用[有线保护入口](#百度网盘的有线保护入口)。
 
 **2026-12-26，Rust 0.5.31 轻量版已部署。** macOS 上的 `network-domain-engine` 包含 [HTTP、CONNECT、WebSocket 和 SOCKS5 代理](engine/src/proxy.rs)、[系统 DNS](engine/src/system_dns/)、[服务管理和双线路由](engine/src/control/)、[应用有线保护](engine/src/control/wired/)与[安装和回退](engine/src/control/deploy/)。轻量版由配套的 `network-domain-resident` 运行主控、DNS 和观察进程，代理仍使用完整程序。命令、配置路径和 launchd 任务名不变。
@@ -469,6 +471,23 @@ sudo /usr/local/libexec/network-domain-engine wired-app open -app feishu -uid "$
 ```
 
 只支持签名和发布者匹配的 `/Applications/Lark.app`。启动时传入专用 HTTP 代理和禁用 QUIC 的参数。代理出网绑定有线，受控进程直接发起的 IPv4 TCP 只能在有线接口收发。原生连接选到 Wi-Fi 时会被拦截，UDP 和 IPv6 也会被拦截，通话、会议及部分辅助服务可能受影响。外部代发进程不在此保证范围内。需要用 `wired-app evidence` 在实际使用期间核对进程、连接和流量，不能仅凭启动参数认定所有请求都走有线。恢复或释放飞书会话时，给下文的 `recover`、`recover-reboot` 或 `release` 加上 `-app feishu`。
+
+### 网盘托管启动
+
+适用于已安装并批准 ProxyBridge 4.3.0 系统扩展的 Mac。先确认网盘没有传输任务，退出网盘、辅助进程和 ProxyBridge 图形界面，核对旧保护会话已安全结束。首次启用会暂停已启用的网盘登录助手，并立即尝试受保护启动。只有用户选择托管后才执行这一操作。
+
+```sh
+sudo /usr/local/libexec/network-domain-engine wired-app bridge-enable -uid "$(id -u)"
+sudo /usr/local/libexec/network-domain-engine wired-app bridge-status -uid "$(id -u)"
+```
+
+Rust 以登录用户身份运行原版 ProxyBridge 命令行控制端。通过标准输入提供四条网盘规则，关闭该扩展的 DNS 代理。命令行控制端与图形界面只能运行一个。启动时依次核对签名、扩展进程、四条规则的回执、本机有线端口、PF 规则及引用，确认后才以专用组启动原版网盘。网盘和控制端启动后，临时启动器退出。
+
+已有的健康任务每 30 秒调度一次。检查发现控制端或扩展退出后重建连接，重新核对规则。调度、握手和重试都需要时间。等待期间由原有 PF 规则限制专用组的 TCP 和 UDP，规则或归属校验失败时保留会话。状态输出中的规则数来自当前控制端的启动回执。实测扩展退出时应同时核对原进程退出、受控网盘进程及辅助进程的组、PF 拦截计数、Wi-Fi 字节变化和恢复后的新进程。
+
+每次图形登录自动启动一次。主动退出后，用 `sudo /usr/local/libexec/network-domain-engine wired-app open -uid "$(id -u)"` 再次受保护启动。直接点击原版图标新建的进程、独立更新器和外部代发进程可能不在专用组中。发现已有普通实例时会报错，不能将它认作受保护的实例。
+
+停用时先退出网盘，等健康检查确认没有受控进程及套接字并释放会话。执行 `sudo /usr/local/libexec/network-domain-engine wired-app bridge-disable -uid "$(id -u)"`，只停止本次托管的控制端，并恢复启用前已开启、目前仍被暂停的网盘登录助手。切回旧版前先停用托管，核对会话和登录助手状态。
 
 ### 百度网盘普通启动的网络扩展
 

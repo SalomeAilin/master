@@ -13,7 +13,7 @@ use std::{
     os::unix::process::CommandExt,
     process::{Child, Command},
 };
-fn command(bin: &str) -> Command {
+pub(super) fn command(bin: &str) -> Command {
     let mut c = Command::new(bin);
     c.env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -282,10 +282,15 @@ pub(super) fn start_app(
     *gui = Some(child);
     let deadline = Instant::now() + Duration::from_secs(if s.feishu() { 45 } else { 15 });
     while Instant::now() < deadline {
-        ensure!(
-            gui.as_mut().unwrap().try_wait()?.is_none(),
-            "GUI launcher exited"
-        );
+        match gui.as_mut().unwrap().try_wait()? {
+            Some(exit) if s.managed && exit.success() => (),
+            Some(_) => bail!("GUI launcher exited"),
+            None if s.managed => {
+                mac.wait(Duration::from_millis(100))?;
+                continue;
+            }
+            None => (),
+        }
         let snap = inspect(s)?;
         if let Some(app) = snap
             .processes
@@ -293,6 +298,9 @@ pub(super) fn start_app(
             .find(|p| p.matches(a.uid, s.gid, s.executable()))
         {
             s.app = Some(app);
+            if s.managed {
+                s.launcher = None;
+            }
             s.launch_pending = false;
             s.phase("active")?;
             return Ok(());
@@ -322,6 +330,9 @@ pub(super) fn child(h: &Mac, mut s: State, a: &Account) -> Result<()> {
         "GUI launch ownership changed"
     );
     signature(h, &s, a)?;
+    if s.managed {
+        bridge::before_launch(h, &s, a)?;
+    }
     pf::verify(h, &s, &a.name)?;
     let mut cmd = command(s.executable());
     cmd.args(s.args())
@@ -331,6 +342,10 @@ pub(super) fn child(h: &Mac, mut s: State, a: &Account) -> Result<()> {
         .env("TMPDIR", "/tmp/")
         .process_group(0);
     credentials(&mut cmd, a.uid, s.gid, a.groups.clone());
+    if s.managed {
+        cmd.spawn()?;
+        return Ok(());
+    }
     ensure!(cmd.status()?.success(), "application exited with failure");
     Ok(())
 }

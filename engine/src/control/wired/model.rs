@@ -66,6 +66,8 @@ pub(super) struct Snapshot {
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct State {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub managed: bool,
     pub target: String,
     pub version: u8,
     pub boot_id: String,
@@ -171,6 +173,14 @@ impl State {
         matches!(self.phase.as_str(), "releasing" | "cleared" | "released")
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.managed
+                || (self.shared()
+                    && !self.feishu()
+                    && !self.boot_id.is_empty()
+                    && (self.launch_pending || self.launcher.is_none())),
+            "invalid managed session"
+        );
         ensure!(
             matches!(
                 (self.version, self.target.as_str()),
@@ -293,7 +303,8 @@ impl State {
         Ok(n)
     }
     pub fn members(&self, s: &Snapshot) -> Result<()> {
-        for p in [&self.app, &self.proxy, &self.launcher] {
+        let required = [&self.app, &self.proxy, &self.launcher];
+        for p in &required[..if self.managed { 2 } else { 3 }] {
             ensure!(
                 p.as_ref().is_some_and(|id| s.processes.contains(id)),
                 "recorded application or proxy is missing"
@@ -385,7 +396,7 @@ impl State {
         Ok(())
     }
 }
-fn store(create: bool) -> Result<()> {
+pub(super) fn store(create: bool) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if create
         && let Err(e) = fs::DirBuilder::new().mode(0o700).create(DIR)

@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod bridge;
 mod launch;
 #[cfg(test)]
 mod live;
@@ -192,6 +193,9 @@ fn begin(h: &Mac, s: &mut State, a: &Account) -> Result<()> {
     let snap = inspect(s)?;
     s.observe(&snap)?;
     s.members(&snap)?;
+    if s.managed {
+        return Ok(());
+    }
     let instruction = if s.feishu() {
         "Verify Feishu proxy use and helper sockets with actual traffic."
     } else {
@@ -299,7 +303,7 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("-h");
     if matches!(action, "--help" | "-h") {
         println!(
-            "wired-app: plan | preflight | open | start | status | evidence | recover | recover-reboot | release [-uid UID] [-app baidu|feishu]\nStart requires the installed engine and a closed target application. The controller runs in the foreground."
+            "wired-app: plan | preflight | open | start | status | evidence | recover | recover-reboot | release [-uid UID] [-app baidu|feishu]\nNetdisk: bridge-enable | bridge-status | bridge-disable [-uid UID]. Managed open returns after verifying protection."
         );
         return Ok(());
     }
@@ -307,6 +311,10 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
         matches!(
             action,
             "plan"
+                | "bridge-enable"
+                | "bridge-status"
+                | "bridge-disable"
+                | "_bridge"
                 | "preflight"
                 | "open"
                 | "start"
@@ -320,7 +328,16 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
         "unknown wired-app action"
     );
     let rest = &args[1..];
-    let options: &[&str] = if matches!(action, "status" | "evidence" | "_launch") {
+    let options: &[&str] = if matches!(
+        action,
+        "status"
+            | "evidence"
+            | "_launch"
+            | "bridge-enable"
+            | "bridge-status"
+            | "bridge-disable"
+            | "_bridge"
+    ) {
         &["-uid"]
     } else {
         &["-uid", "-app"]
@@ -381,6 +398,12 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     if action == "_launch" {
         return launch::child(mac, State::read()?, &Account::lookup(id)?);
     }
+    if action.starts_with("bridge-") || action == "_bridge" {
+        return bridge::command(mac, action, id);
+    }
+    if matches!(action, "open" | "start") && !intent.feishu() && bridge::enabled()? {
+        return bridge::command(mac, "open", id);
+    }
     if action == "open"
         && let Some(s) = optional(State::read())?
     {
@@ -398,40 +421,11 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     let existing = optional(State::read())?;
     if matches!(action, "open" | "start" | "preflight") {
         ensure!(existing.is_none(), "inspect the existing session first");
-        let a = Account::lookup(id)?;
-        let snap = inspect(&intent)?;
-        intent.gid = a.select(&snap)?;
-        intent.wired = launch::wired(mac, true)?;
-        intent.phase = "reserved".into();
-        intent.boot_id = process::boot(mac)?.0;
         ensure!(
-            !snap
-                .processes
-                .iter()
-                .any(|p| intent.matches_app(p) || p.has(intent.gid))
-                && !snap.sockets.iter().any(|(_, p)| p.has(intent.gid)),
-            "existing application or group collision"
+            intent.feishu() || action == "preflight" || !bridge::enabled()?,
+            "bridge changed, retry open"
         );
-        launch::preflight(mac, &intent, &a)?;
-        if action == "preflight" {
-            println!(
-                "{}",
-                json!({"preflight":"passed","application":intent.executable(),"uid":a.uid,"candidate_gid":intent.gid,
-                "unresolved_paths":snap.unresolved,"system_changed":false,"live_disconnect_test":"not_run"})
-            );
-            return Ok(());
-        }
-        let before = inspect(&intent)?;
-        ensure!(
-            !before
-                .processes
-                .iter()
-                .any(|p| intent.matches_app(p) || p.has(intent.gid))
-                && intent.counts(&before)?.remaining == 0,
-            "session group collision"
-        );
-        intent.save()?;
-        return begin(mac, &mut intent, &a).map_err(|e| intent.hold(e));
+        return start(mac, &mut intent, action == "preflight");
     }
     let mut s = existing.context("no wired session")?;
     ensure!(s.target == intent.target, "specify the session application");
@@ -443,10 +437,55 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
         );
         return Ok(());
     }
+    ensure!(
+        !s.managed || action == "release",
+        "managed recovery belongs to bridge"
+    );
     let result = if action == "recover" {
         recover(mac, &mut s, &a)
     } else {
         release(mac, &mut s, &a, None)
     };
     result.map_err(|e| s.hold(e))
+}
+fn prepare(mac: &Mac, intent: &mut State, a: &Account) -> Result<Snapshot> {
+    let snap = inspect(intent)?;
+    intent.gid = a.select(&snap)?;
+    intent.wired = launch::wired(mac, true)?;
+    intent.phase = "reserved".into();
+    intent.boot_id = process::boot(mac)?.0;
+    ensure!(
+        !snap
+            .processes
+            .iter()
+            .any(|p| intent.matches_app(p) || p.has(intent.gid))
+            && !snap.sockets.iter().any(|(_, p)| p.has(intent.gid)),
+        "existing application or group collision"
+    );
+    launch::preflight(mac, intent, a)?;
+    Ok(snap)
+}
+fn start(mac: &Mac, intent: &mut State, preflight: bool) -> Result<()> {
+    let a = Account::lookup(intent.uid)?;
+    let snap = prepare(mac, intent, &a)?;
+    if preflight {
+        println!(
+            "{}",
+            json!({"preflight":"passed","application":intent.executable(),"uid":a.uid,"candidate_gid":intent.gid,
+                "unresolved_paths":snap.unresolved,"system_changed":false,"live_disconnect_test":"not_run"})
+        );
+        return Ok(());
+    }
+    drop(snap);
+    let before = inspect(intent)?;
+    ensure!(
+        !before
+            .processes
+            .iter()
+            .any(|p| intent.matches_app(p) || p.has(intent.gid))
+            && intent.counts(&before)?.remaining == 0,
+        "session group collision"
+    );
+    intent.save()?;
+    begin(mac, intent, &a).map_err(|e| intent.hold(e))
 }
