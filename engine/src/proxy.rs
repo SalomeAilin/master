@@ -13,6 +13,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    os::fd::AsFd,
     rc::Rc,
     time::Duration,
 };
@@ -489,9 +490,26 @@ impl Engine {
             idle_limit,
         });
         let mut failures = 0;
+        let mut saturated_at = usize::MAX;
         let mut remaining = ClientSlot::burst(&pending);
         loop {
-            let accepted = ClientSlot::next(&pending, &listener, &mut remaining).await;
+            let slot = if Rc::strong_count(&capacity) >= saturated_at {
+                tokio::task::yield_now().await;
+                if Rc::strong_count(&capacity) >= saturated_at {
+                    listener
+                        .as_fd()
+                        .try_clone_to_owned()
+                        .map(|_| saturated_at = usize::MAX)
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            };
+            let accepted = match slot {
+                Ok(()) => ClientSlot::next(&pending, &listener, &mut remaining).await,
+                Err(e) => Err(e),
+            };
             let (client, from) = match accepted {
                 Ok(pair) => pair,
                 Err(error) => {
@@ -501,6 +519,9 @@ impl Engine {
                     };
                     if failures == 0 {
                         self.log.emit(Event::AcceptRetry { errno });
+                    }
+                    if matches!(errno, libc::EMFILE | libc::ENFILE) {
+                        saturated_at = Rc::strong_count(&capacity);
                     }
                     failures += 1;
                     remaining = ClientSlot::burst(&pending);
