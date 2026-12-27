@@ -73,6 +73,18 @@ fn masked_controller() -> Result<()> {
     );
     assert!(!blocked(libc::SIGCHLD) && blocked(libc::SIGUSR1));
     assert_eq!(mac.exec(&["/usr/bin/false"], 4)?.code, 1);
+    let start = Instant::now();
+    let interrupted = mac
+        .pipe_until(
+            &["/bin/sleep", "5"],
+            &[],
+            start + Duration::from_secs(3),
+            Some(&|| bail!("lost Wi-Fi during command")),
+        )
+        .unwrap_err();
+    assert_eq!(interrupted.to_string(), "lost Wi-Fi during command");
+    assert!(start.elapsed() < Duration::from_secs(2));
+    println!("interrupted_query_ms={}", start.elapsed().as_millis());
     let err = mac.exec(&["/bin/sleep", "5"], 1).unwrap_err();
     assert!(err.to_string().contains("deadline exceeded"));
     assert_eq!(
@@ -160,6 +172,14 @@ struct Network {
     link_lost: Cell<bool>,
     media_error: Cell<bool>,
     lookup_error: Cell<Option<&'static str>>,
+    drop_during: Cell<Option<&'static str>>,
+    gateway_queries: Cell<usize>,
+    stale_lease: Cell<bool>,
+    query_deadlines: RefCell<Vec<Instant>>,
+    lease_queries: Cell<usize>,
+    dns_before: Cell<Option<&'static str>>,
+    dns_after: Cell<Option<&'static str>>,
+    host_readback_timeout: Cell<bool>,
     blocks_at_gateway_query: RefCell<Option<Blocks>>,
     fail: Cell<Option<(&'static str, usize)>>,
     mutations: RefCell<Vec<String>>,
@@ -173,6 +193,16 @@ struct Network {
     waits: Cell<usize>,
 }
 impl Host for Network {
+    fn query_until(
+        &self,
+        args: &[&str],
+        end: Instant,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Response> {
+        self.query_deadlines.borrow_mut().push(end);
+        check()?;
+        self.exec(args, 1)
+    }
     fn wait(&self, delay: Duration) -> Result<()> {
         if delay == Duration::from_millis(50) {
             std::thread::sleep(delay);
@@ -204,10 +234,26 @@ impl Host for Network {
         Ok(self.blocks.borrow().clone())
     }
     fn exec(&self, a: &[&str], _: u64) -> Result<Response> {
+        let drop_link = |step| {
+            if self.drop_during.get() == Some(step) {
+                self.drop_during.set(None);
+                self.up.set(false);
+                self.default.replace(Some(config().routes.wired()));
+            }
+        };
         if let [ROUTE, "-n", "get", target] = a {
+            if *target == "default" && self.drop_during.get() == Some("default") {
+                drop_link("default");
+                return route(&wifi());
+            }
             if *target == "198.51.100.99" {
+                self.gateway_queries.set(self.gateway_queries.get() + 1);
+                drop_link("gateway");
                 self.blocks_at_gateway_query
                     .replace(Some(self.blocks.borrow().clone()));
+            }
+            if *target == "208.67.222.222" && self.blocks.borrow().iter().all(Option::is_none) {
+                drop_link("verification");
             }
             ensure!(
                 self.lookup_error.get() != Some(*target),
@@ -216,9 +262,24 @@ impl Host for Network {
         }
         match a {
             [NETSETUP, "-listallnetworkservices"] => ok("Wi-Fi\nEthernet"),
-            [NETSETUP, "-getdnsservers", _] => ok("192.0.2.100"),
+            [NETSETUP, "-getdnsservers", name] => {
+                let changed = self.mutations.borrow().iter().any(|s| s == name);
+                let value = if changed {
+                    self.dns_after.get()
+                } else {
+                    self.dns_before.get()
+                };
+                match value {
+                    Some("error") => bail!("read failed"),
+                    Some(s) => ok(s),
+                    None => ok("192.0.2.100"),
+                }
+            }
             [NETSETUP, "-setdnsservers", name, _] => {
                 self.mutations.borrow_mut().push(name.to_string());
+                if self.dns_after.get().is_some() {
+                    return ok("");
+                }
                 bail!("restore failed");
             }
             [BIN, "version"] => ok("network-domain-engine 0.5.13\n"),
@@ -231,8 +292,23 @@ impl Host for Network {
             ["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"] => {
                 ok("12345678-1234-1234-1234-123456789ABC")
             }
-            ["/usr/sbin/ipconfig", "getpacket", "en8"] => ok("router (ip_mult): {198.51.100.99}"),
+            ["/usr/sbin/ipconfig", "getpacket", "en8"] => {
+                self.lease_queries.set(self.lease_queries.get() + 1);
+                drop_link("lease");
+                if self.stale_lease.get() {
+                    return ok("router (ip_mult): {198.51.100.99, 198.51.100.99}");
+                }
+                ok("router (ip_mult): {198.51.100.99}")
+            }
             [ROUTE, "-n", "get", "192.0.2.1"] => ok("interface: en7\nflags: <UP,HOST>"),
+            [ROUTE, "-n", "get", "198.51.100.99"] if self.stale_lease.get() => Ok(Response {
+                code: 1,
+                err: "route: not in table".into(),
+                ..Default::default()
+            }),
+            [ROUTE, "-n", "get", "198.51.100.1"] if self.stale_lease.get() => {
+                ok("interface: en8\nflags: <UP,HOST>")
+            }
             [ROUTE, "-n", "get", "198.51.100.99"] => ok("interface: en8\nflags: <UP,HOST>"),
             [ROUTE, "-n", "get", target] => {
                 if let Some(i) = ["8.8.8.8", "208.67.222.222"]
@@ -267,6 +343,15 @@ impl Host for Network {
                     reject: false,
                 }));
                 ok("")
+            }
+            [ROUTE, "-n", "add", "-host", target, ..] => {
+                self.mutations.borrow_mut().push(a.join(" "));
+                if self.host_readback_timeout.get() {
+                    assert_eq!(*target, "223.5.5.5");
+                    self.lookup_error.set(Some("223.5.5.5"));
+                    return ok("");
+                }
+                bail!("injected host repair failure")
             }
             [ROUTE, "-n", op, "-net", prefix, gw, ..] => {
                 let i = ["0.0.0.0/1", "128.0.0.0/1"]
@@ -507,6 +592,84 @@ fn wifi_events_drive_the_guard_through_disconnect_and_rebind() -> Result<()> {
     assert_eq!(*h.default.borrow(), Some(wifi()));
     assert!(!file.exists());
     assert_eq!(h.mutations.borrow().len(), 8);
+    Ok(())
+}
+
+#[test]
+fn wifi_loss_during_discovery_stops_before_the_next_query_and_rearms() -> Result<()> {
+    let mut r = config().routes;
+    r.wifi_gateway = rebound().gateway;
+    for (stage, leases, probes) in [
+        ("default", 0, 0),
+        ("lease", 1, 0),
+        ("gateway", 1, 1),
+        ("verification", 1, 1),
+    ] {
+        let d = tmp()?;
+        let file = d.path().join("fallback");
+        let h = Network::default();
+        h.up.set(true);
+        h.default.replace(Some(wifi()));
+        h.drop_during.set(Some(stage));
+        let mut guard = Guard::new(&h, &r, &file);
+        assert!(guard.foreign().is_err(), "{stage}");
+        assert_eq!(h.lease_queries.get(), leases, "{stage}");
+        assert_eq!(h.gateway_queries.get(), probes, "{stage}");
+        assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+        assert_eq!(*h.default.borrow(), Some(r.wired()));
+        assert_eq!(h.mutations.borrow().len(), 2);
+        assert!(file.is_file());
+        h.up.set(true);
+        assert!(guard.foreign()?);
+        assert_eq!(h.blocks()?, [None, None]);
+        assert_eq!(*h.default.borrow(), Some(wifi()));
+        assert!(!file.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_stale_routers_share_a_deadline_and_do_not_hide_a_valid_gateway() -> Result<()> {
+    let dir = tmp()?;
+    let h = Network::default();
+    let r = config().routes;
+    let expected = Route {
+        gateway: r.wifi_gateway.to_string(),
+        ..wifi()
+    };
+    h.default.replace(Some(expected.clone()));
+    h.up.set(true);
+    h.stale_lease.set(true);
+    let start = Instant::now();
+    assert!(Guard::new(&h, &r, &dir.path().join("fallback")).foreign()?);
+    assert_eq!(h.gateway_queries.get(), 1);
+    assert_eq!(*h.default.borrow(), Some(expected));
+    let deadlines = h.query_deadlines.borrow();
+    assert!(deadlines[..4].iter().all(|t| *t == deadlines[0]));
+    assert!(deadlines[0] <= start + Duration::from_millis(1100));
+    assert!(h.mutations.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn gateway_timeout_is_not_repeated_for_lease_default_and_config() -> Result<()> {
+    let d = tmp()?;
+    let file = d.path().join("fallback");
+    let mut r = config().routes;
+    r.wifi_gateway = rebound().gateway;
+    let h = Network::default();
+    h.up.set(true);
+    h.default.replace(Some(wifi()));
+    h.lookup_error.set(Some("198.51.100.99"));
+    let mut guard = Guard::new(&h, &r, &file);
+    assert!(guard.foreign().is_err());
+    assert_eq!(h.gateway_queries.get(), 1);
+    assert_eq!(h.blocks()?, [Some(local()), Some(local())]);
+    h.lookup_error.set(None);
+    assert!(guard.foreign()?);
+    h.mutations.borrow_mut().clear();
+    assert!(guard.foreign()?);
+    assert!(h.mutations.borrow().is_empty());
     Ok(())
 }
 
@@ -755,6 +918,34 @@ fn failed_gateway_change_preserves_working_wifi_default() -> Result<()> {
     Ok(())
 }
 #[test]
+fn dns_read_failures_and_unrecognized_output_never_authorize_a_write() -> Result<()> {
+    let h = Network::default();
+    for input in ["error", "", "networksetup failed", "192.0.2.100\n?"] {
+        h.dns_before.set(Some(input));
+        assert!(routes::ensure_dns(&h, &config()).is_err(), "{input}");
+        assert!(h.mutations.borrow().is_empty(), "{input}");
+    }
+    h.dns_before.set(Some("192.0.2.10\n"));
+    routes::ensure_dns(&h, &config())?;
+    assert!(h.mutations.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn dns_writes_require_a_matching_readback() {
+    for after in ["192.0.2.10", "192.0.2.100", "error", ""] {
+        let h = Network::default();
+        h.dns_before.set(Some("192.0.2.100\n2001:db8::1"));
+        h.dns_after.set(Some(after));
+        assert_eq!(
+            routes::ensure_dns(&h, &config()).is_ok(),
+            after == "192.0.2.10"
+        );
+        assert_eq!(h.mutations.take(), ["Wi-Fi", "Ethernet"]);
+    }
+}
+
+#[test]
 fn dns_restore_reports_both_failures_and_attempts_both_services() {
     let h = Network::default();
     let error = routes::ensure_dns(&h, &config()).unwrap_err();
@@ -783,20 +974,62 @@ fn domestic_route_timeout_is_distinct_from_confirmed_drift() -> Result<()> {
 }
 
 #[test]
+fn binding_distinguishes_an_unreadable_route_from_an_attempted_repair() -> Result<()> {
+    use routes::Binding;
+    let dir = tmp()?;
+    let [china, extra, lock, pending] =
+        ["china", "extra", "lock", "pending"].map(|p| dir.path().join(p).display().to_string());
+    fs::write(&china, "223.5.5.0/24\n")?;
+    fs::write(&extra, "")?;
+    let mut policy = routes::Policy::new([&china, &extra], &lock, &pending);
+    let h = Network::default();
+    let r = config().routes;
+    let mut queries = crate::rejects::RouteQueries::default();
+    let ip = "223.5.5.5".parse()?;
+    let mut bind = |ip| policy.bind(&h, &r, &mut queries, ip, true);
+    let verify = |result, rebuild, deferred| {
+        let mut report = routes::Scan::default();
+        assert!(report.record(result, "example.net", ip).is_some());
+        assert_eq!(report.needs_rebuild(), rebuild);
+        assert_eq!(report.finish().unwrap_err().is::<ProbePending>(), deferred);
+    };
+    h.default.replace(Some(r.wired()));
+    h.lookup_error.set(Some("223.5.5.5"));
+    let guard = exclusive(&lock)?;
+    verify(bind(ip), false, true);
+    drop(guard);
+    fs::write(&pending, "")?;
+    verify(bind(ip), false, true);
+    fs::remove_file(&pending)?;
+    verify(bind(ip), false, false);
+    h.lookup_error.set(None);
+    assert_eq!(bind(ip)?, Binding::Verified);
+    assert_eq!(bind("1.1.1.1".parse()?)?, Binding::Excluded);
+    assert!(h.mutations.borrow().is_empty());
+    h.default.replace(Some(wifi()));
+    verify(bind(ip), true, false);
+    assert_eq!(h.mutations.borrow().len(), 1);
+    h.host_readback_timeout.set(true);
+    verify(bind(ip), false, false);
+    assert_eq!(h.mutations.borrow().len(), 2);
+    Ok(())
+}
+
+#[test]
 fn invalidated_address_policy_cannot_use_a_stale_match() -> Result<()> {
     let dir = tmp()?;
     let paths = ["policy", "extra"].map(|n| dir.path().join(n).display().to_string());
     fs::write(&paths[0], "223.5.5.0/24\n")?;
     fs::write(&paths[1], "")?;
-    let mut policy = routes::Policy::default();
     let files = paths.each_ref().map(|p| p.as_str());
+    let mut policy = routes::Policy::new(files, BIND_LOCK, PENDING);
     let ip = "223.5.5.5".parse()?;
-    assert!(policy.allows(files, ip)?);
+    assert!(policy.allows(ip)?);
     atomic(&paths[0], b"not an address\n", 0o600, false)?;
-    assert!(policy.allows(files, ip).is_err());
+    assert!(policy.allows(ip).is_err());
     fs::write(&paths[0], "1.1.1.0/24\n")?;
-    assert!(!policy.allows(files, ip)?);
-    assert!(!policy.allows(files, Ipv4Addr::LOCALHOST)?);
+    assert!(!policy.allows(ip)?);
+    assert!(!policy.allows(Ipv4Addr::LOCALHOST)?);
     Ok(())
 }
 #[test]

@@ -2,6 +2,7 @@ use super::*;
 use domains::{Resolver, YK_ROOT, YK_STATIC};
 use routes::{Route, lookup};
 use service::{Launch, escape};
+const DNS_TIMEOUT: &str = "DNS lookup timed out";
 const SAMPLES: [&str; 5] = [
     "google.com",
     "baidu.com",
@@ -311,7 +312,15 @@ impl Snapshot {
         let mut resolve = |name: &str| {
             lookups
                 .entry(name.to_owned())
-                .or_insert_with(|| resolver.lookup(name, end, || {}).unwrap_or_default())
+                .or_insert_with(|| {
+                    resolver.lookup(name, end, || {}).map_err(|e| {
+                        if domains::timed_out(&e) {
+                            DNS_TIMEOUT
+                        } else {
+                            "DNS lookup failed"
+                        }
+                    })
+                })
                 .clone()
         };
         let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("cannot create DNS nonce"))?;
@@ -340,7 +349,7 @@ impl Snapshot {
                 !s.contains("status: NOERROR,")
                     && !s.lines().any(|l| !l.is_empty() && !l.starts_with(';'))
             })
-            && !resolve("baidu.com").ips.is_empty()
+            && resolve("baidu.com").is_ok_and(|answer| !answer.ips.is_empty())
         {
             self.entry(
                 "negative-dns",
@@ -351,7 +360,7 @@ impl Snapshot {
             self.add("negative-dns", negative, "reserved nonexistent name");
         }
         let mut policy = routes::Policy::default();
-        let mut allow = |ip| policy.allows([CHINA, EXTRA], ip);
+        let mut allow = |ip| policy.allows(ip);
         let control = allow(Ipv4Addr::new(223, 5, 5, 5)).unwrap_or(false);
         self.add("address-policy", control, "domestic resolver control");
         let domains = domains::lines(DOMAINS).unwrap_or_default();
@@ -366,17 +375,19 @@ impl Snapshot {
             let domains::Answer {
                 ips,
                 verify_only: substitute,
-            } = resolve(&name);
-            if ips.is_empty() {
-                self.domains.push(Row {
-                    name,
-                    state: "unknown".into(),
-                    detail: "DNS lookup failed".into(),
-                    ..Default::default()
-                });
-                self.state = "BAD".into();
-                continue;
-            }
+            } = match resolve(&name) {
+                Ok(answer) => answer,
+                Err(reason) => {
+                    self.domains.push(Row {
+                        name,
+                        state: "unknown".into(),
+                        detail: reason.into(),
+                        ..Default::default()
+                    });
+                    self.state = "BAD".into();
+                    continue;
+                }
+            };
             for ip in ips {
                 deadline()?;
                 let address = ip.to_string();
@@ -417,10 +428,19 @@ impl Snapshot {
         );
         for name in SAMPLES {
             deadline()?;
-            let ips = resolve(name).ips;
+            let result = resolve(name);
+            let ips = result
+                .as_ref()
+                .map(|a| a.ips.as_slice())
+                .unwrap_or_default();
             let mut ok = !ips.is_empty();
-            let mut detail = "DNS and IP-route sample".to_owned();
-            for ip in &ips {
+            let mut detail = result
+                .as_ref()
+                .err()
+                .copied()
+                .unwrap_or("DNS and IP-route sample")
+                .to_owned();
+            for ip in ips {
                 deadline()?;
                 if !crate::addresses::public_network(*ip, 32) {
                     public = false;
@@ -603,7 +623,9 @@ impl Snapshot {
                 continue;
             }
             ensure!(
-                r.state == "bad" && URLS.contains(&r.name.as_str()),
+                r.state == "bad"
+                    && (URLS.contains(&r.name.as_str())
+                        || (SAMPLES.contains(&r.name.as_str()) && r.detail == DNS_TIMEOUT)),
                 "failed status check {}",
                 r.name
             );
@@ -614,7 +636,7 @@ impl Snapshot {
                 continue;
             }
             ensure!(
-                r.state == "unknown" && r.detail == "DNS lookup failed",
+                r.state == "unknown" && r.detail == DNS_TIMEOUT,
                 "failed domain route {}",
                 r.name
             );
@@ -855,6 +877,42 @@ mod tests {
         fs::remove_file(&alias)?;
         std::os::unix::fs::symlink(&path, &alias)?;
         assert!(verify_page(home, uid(), &alias, 2, &digest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_dns_timeouts_are_retryable_and_never_count_as_success() -> Result<()> {
+        let mut snap = Snapshot {
+            state: "BAD".into(),
+            domains: vec![Row {
+                name: "example.net".into(),
+                state: "unknown".into(),
+                detail: DNS_TIMEOUT.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for name in checks(true) {
+            snap.add(name, true, "");
+        }
+        snap.coverage(true, &["example.net".to_owned()])?;
+        assert!(!snap.outcome()?);
+        snap.domains[0].detail = "DNS lookup failed".into();
+        assert!(snap.outcome().is_err());
+        snap.domains[0].state = "wired".into();
+        let sample = snap
+            .checks
+            .iter()
+            .position(|v| v.name == "baidu.com")
+            .unwrap();
+        snap.checks[sample].state = "bad".into();
+        snap.checks[sample].detail = DNS_TIMEOUT.into();
+        assert!(!snap.outcome()?);
+        snap.checks[sample].detail = "unexpected route".into();
+        assert!(snap.outcome().is_err());
+        snap.checks[sample].detail = DNS_TIMEOUT.into();
+        snap.checks[0].state = "bad".into();
+        assert!(snap.outcome().is_err());
         Ok(())
     }
 

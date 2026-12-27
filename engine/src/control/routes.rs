@@ -6,6 +6,7 @@ use crate::{
 use domains::{Answer, Resolver, YK_STATIC};
 const NETWORKS: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 const SAMPLES: [&str; 2] = ["8.8.8.8", "208.67.222.222"];
+const WIFI_QUERY_LIMIT: Duration = Duration::from_secs(1);
 pub(super) const MARKER: &str = "/var/db/china-route-force-rebuild";
 const ACTIVE: &str = "/var/db/china-route-force-rebuild.in-progress";
 pub(super) const RECEIPT: &str = "/var/db/network-split-guard.flock.fallback";
@@ -85,7 +86,9 @@ fn absent(r: &Response) -> bool {
     r.suffix("not in table") || r.suffix("No such process")
 }
 pub(super) fn lookup(h: &dyn Host, target: &str) -> Result<Option<Route>> {
-    let r = h.exec(&[ROUTE, "-n", "get", target], 8)?;
+    route_result(h.exec(&[ROUTE, "-n", "get", target], 8)?, target)
+}
+fn route_result(r: Response, target: &str) -> Result<Option<Route>> {
     if absent(&r) {
         return Ok(None);
     }
@@ -303,9 +306,9 @@ impl<'a> Guard<'a> {
         );
         Ok(())
     }
-    fn default_is(&self, want: &Route) -> Result<()> {
+    fn default_is(&self, want: &Route, end: Instant) -> Result<()> {
         ensure!(
-            lookup(self.h, "default")?.as_ref() == Some(want),
+            self.wifi_route("default", end)?.as_ref() == Some(want),
             "Wi-Fi default changed during recovery"
         );
         Ok(())
@@ -342,7 +345,7 @@ impl<'a> Guard<'a> {
                         self.h.wifi_ready(&want.interface)?,
                         "Wi-Fi disconnected during recovery"
                     );
-                    self.default_is(&want)?;
+                    self.default_is(&want, Instant::now() + WIFI_QUERY_LIMIT)?;
                     let current = self.h.blocks()?;
                     if current[..i].iter().any(Option::is_some) || current[i..] != before[i..] {
                         for j in 0..2 {
@@ -370,21 +373,24 @@ impl<'a> Guard<'a> {
                     }
                 }
             }
-            self.default_is(&want)?;
+            let end = Instant::now() + WIFI_QUERY_LIMIT;
+            self.default_is(&want, end)?;
             ensure!(self.h.blocks()? == [None, None], "fallback still active");
-            for i in 0..2 {
-                ensure!(self.sample(i)? == want, "incorrect route after recovery");
-            }
-            if any {
+            for target in SAMPLES {
                 ensure!(
-                    self.h.wifi_ready(&want.interface)?,
-                    "Wi-Fi disconnected during recovery"
+                    self.wifi_route(target, end)?.as_ref() == Some(&want),
+                    "incorrect route after recovery"
                 );
             }
             Ok(())
         })();
         if let Err(e) = result {
-            if withdrawing || self.default_is(&want).is_err() {
+            if withdrawing
+                || !any
+                || self
+                    .default_is(&want, Instant::now() + WIFI_QUERY_LIMIT)
+                    .is_err()
+            {
                 self.block(Some(gw))
                     .with_context(|| format!("failed to rearm fallback after {e}"))?;
             }
@@ -410,38 +416,54 @@ impl<'a> Guard<'a> {
             Err(arm) => error.context(format!("could not verify fallback protection ({arm:#})")),
         }
     }
-    fn gateway(&mut self, current: Option<&Route>) -> Result<Option<Ipv4Addr>> {
+    fn probe(&self, args: &[&str], end: Instant) -> Result<Response> {
+        ensure!(Instant::now() < end, "Wi-Fi discovery timed out");
+        let check = || {
+            ensure!(
+                self.h.wifi_ready(&self.r.wifi_interface)?,
+                "Wi-Fi disconnected during query"
+            );
+            Ok(())
+        };
+        let result = self.h.query_until(args, end, &check)?;
+        check()?;
+        ensure!(Instant::now() < end, "Wi-Fi discovery timed out");
+        Ok(result)
+    }
+    fn wifi_route(&self, target: &str, end: Instant) -> Result<Option<Route>> {
+        route_result(self.probe(&[ROUTE, "-n", "get", target], end)?, target)
+    }
+    fn gateway(
+        &self,
+        current: Option<&Route>,
+        default: Option<Ipv4Addr>,
+        end: Instant,
+    ) -> Result<Option<Ipv4Addr>> {
         let iface = &self.r.wifi_interface;
-        let default = current
-            .filter(|r| !r.reject && r.interface == *iface)
-            .and_then(|r| r.gateway.parse::<Ipv4Addr>().ok());
-        if default.is_none() {
-            self.arm(None)?;
-        }
-        let packet = self.lease().unwrap_or_default();
+        let packet = self
+            .probe(&["/usr/sbin/ipconfig", "getpacket", iface], end)?
+            .ok()
+            .unwrap_or_default();
+        let mut seen = smallvec::SmallVec::<[Ipv4Addr; 4]>::new();
         let candidates = Self::dhcp_routers(&packet)
             .chain(default)
             .chain([self.r.wifi_gateway]);
-        let mut error = None;
         for ip in candidates {
-            let result = (|| -> Result<bool> {
-                let out = self.h.exec(&[ROUTE, "-n", "get", &ip.to_string()], 8)?;
-                if absent(&out) {
-                    return Ok(false);
-                }
-                let (r, via) = parse(&out.ok()?)?;
-                Ok(!r.reject
-                    && r.interface == *iface
-                    && (!via || (current == Some(&r) && r == self.r.wireless(ip))))
-            })();
-            match result {
-                Ok(true) => return Ok(Some(ip)),
-                Err(e) => error = Some(e),
-                _ => {}
+            if seen.contains(&ip) {
+                continue;
             }
-        }
-        if let Some(e) = error {
-            return Err(self.protect_error(e));
+            seen.push(ip);
+            let out = self.probe(&[ROUTE, "-n", "get", &ip.to_string()], end)?;
+            if absent(&out) {
+                continue;
+            }
+            let (r, via) = parse(&out.ok()?)?;
+            if !r.reject
+                && r.interface == *iface
+                && (!via || (current == Some(&r) && r == self.r.wireless(ip)))
+            {
+                return Ok(Some(ip));
+            }
         }
         Ok(None)
     }
@@ -466,7 +488,7 @@ impl<'a> Guard<'a> {
                 "unexpected fallback sample"
             );
         }
-        self.default_is(&self.r.wireless(gw))?;
+        self.default_is(&self.r.wireless(gw), Instant::now() + WIFI_QUERY_LIMIT)?;
         let table = self.h.blocks()?;
         ensure!(
             table.iter().all(|b| b.as_ref() == Some(&expected)),
@@ -566,11 +588,24 @@ impl<'a> Guard<'a> {
             self.block(None)?;
             ready?;
         }
-        let current = lookup(self.h, "default").map_err(|e| self.protect_error(e))?;
-        let gw = if up {
-            self.gateway(current.as_ref())?
+        let (current, gw) = if up {
+            let end = Instant::now() + WIFI_QUERY_LIMIT;
+            let current = self
+                .wifi_route("default", end)
+                .map_err(|e| self.protect_error(e))?;
+            let default = current
+                .as_ref()
+                .filter(|r| !r.reject && r.interface == self.r.wifi_interface)
+                .and_then(|r| r.gateway.parse::<Ipv4Addr>().ok());
+            if default.is_none() {
+                self.arm(None)?;
+            }
+            let gw = self
+                .gateway(current.as_ref(), default, end)
+                .map_err(|e| self.protect_error(e))?;
+            (current, gw)
         } else {
-            None
+            (lookup(self.h, "default")?, None)
         };
         if let Some(gw) = gw {
             let want = self.r.wireless(gw);
@@ -624,13 +659,29 @@ pub(super) fn cidr(p: addresses::Prefix) -> String {
     format!("{}/{}", Ipv4Addr::from(p.0), (p.0 ^ p.1).leading_zeros())
 }
 pub(super) fn pending() -> bool {
-    !matches!(fs::symlink_metadata(PENDING),Err(e) if e.kind()==io::ErrorKind::NotFound)
+    update_pending(PENDING).unwrap_or(true)
 }
-pub(super) fn ensure_host(h: &dyn Host, ip: &str, want: &Route) -> Result<bool> {
-    let before = lookup(h, ip)?;
-    if before.as_ref() == Some(want) {
-        return Ok(false);
+fn update_pending(path: &str) -> Result<bool> {
+    Ok(optional(fs::symlink_metadata(path).map_err(Into::into))?.is_some())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Binding {
+    Verified,
+    Restored,
+    Excluded,
+    Deferred,
+}
+
+#[derive(Debug)]
+struct RepairFailed;
+impl std::fmt::Display for RepairFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("host route repair failed")
     }
+}
+
+fn repair_host(h: &dyn Host, ip: &str, before: Option<Route>, want: &Route) -> Result<()> {
     let args = |action: &str| {
         h.exec(
             &[
@@ -649,20 +700,27 @@ pub(super) fn ensure_host(h: &dyn Host, ip: &str, want: &Route) -> Result<bool> 
     let added = args("add");
     let after = lookup(h, ip)?;
     if after.as_ref() == Some(want) {
-        return Ok(true);
+        return Ok(());
     }
     if before == after && added.as_ref().is_ok_and(|v| v.suffix("File exists")) {
         let _ = args("change");
         if lookup(h, ip)?.as_ref() == Some(want) {
-            return Ok(true);
+            return Ok(());
         }
     }
-    bail!("host route verification failed for {ip}")
+    bail!(RepairFailed)
 }
-#[derive(Default)]
-pub(super) struct Policy {
+pub(super) struct Policy<'a> {
+    paths: [&'a str; 2],
+    lock: &'a str,
+    pending: &'a str,
     signature: Option<[Signature; 2]>,
     ranges: crate::rules::Ranges,
+}
+impl Default for Policy<'_> {
+    fn default() -> Self {
+        Self::new([CHINA, EXTRA], BIND_LOCK, PENDING)
+    }
 }
 #[derive(Eq, PartialEq, Clone, Copy)]
 pub(super) struct Signature(u64, u64, i64, i64, i64, i64, u64);
@@ -684,11 +742,21 @@ impl Signature {
         ))
     }
 }
-impl Policy {
-    pub fn allows(&mut self, paths: [&str; 2], ip: Ipv4Addr) -> Result<bool> {
+impl<'a> Policy<'a> {
+    pub fn new(paths: [&'a str; 2], lock: &'a str, pending: &'a str) -> Self {
+        Self {
+            paths,
+            lock,
+            pending,
+            signature: None,
+            ranges: Default::default(),
+        }
+    }
+    pub fn allows(&mut self, ip: Ipv4Addr) -> Result<bool> {
         if !addresses::public_network(ip, 32) {
             return Ok(false);
         }
+        let paths = self.paths;
         let sig = || -> Result<_> { Ok([Signature::read(paths[0])?, Signature::read(paths[1])?]) };
         let current = sig()?;
         if self.signature != Some(current) {
@@ -715,7 +783,7 @@ impl Policy {
         queries: &mut crate::rejects::RouteQueries,
         ip: Ipv4Addr,
     ) -> Result<()> {
-        ensure!(self.allows([CHINA, EXTRA], ip)?, "outside domestic policy");
+        ensure!(self.allows(ip)?, "outside domestic policy");
         ensure!(
             h.confirms_wired(queries, ip, r) || lookup(h, &ip.to_string())? == Some(r.wired()),
             "wired route not confirmed"
@@ -729,19 +797,27 @@ impl Policy {
         queries: &mut crate::rejects::RouteQueries,
         ip: Ipv4Addr,
         scan: bool,
-    ) -> Result<bool> {
-        let Some(_guard) = lock(BIND_LOCK, true)? else {
-            return Ok(false);
+    ) -> Result<Binding> {
+        let Some(_guard) = lock(self.lock, true)? else {
+            return Ok(Binding::Deferred);
         };
-        if pending() || !self.allows([CHINA, EXTRA], ip)? {
-            return Ok(false);
+        if update_pending(self.pending)? {
+            return Ok(Binding::Deferred);
+        }
+        if !self.allows(ip)? {
+            return Ok(Binding::Excluded);
         }
         if h.confirms_wired(queries, ip, r) {
-            return Ok(false);
+            return Ok(Binding::Verified);
         }
         let ip = ip.to_string();
-        let changed = ensure_host(h, &ip, &r.wired())?;
-        if changed && scan {
+        let before = lookup(h, &ip)?;
+        let want = r.wired();
+        if before.as_ref() == Some(&want) {
+            return Ok(Binding::Verified);
+        }
+        repair_host(h, &ip, before, &want)?;
+        if scan {
             let _ = h.run(&[
                 ROUTE,
                 "-n",
@@ -753,12 +829,14 @@ impl Policy {
                 &r.wifi_gateway.to_string(),
             ]);
         }
-        Ok(changed)
+        Ok(Binding::Restored)
     }
 }
 #[derive(Default)]
-struct Scan {
+pub(super) struct Scan {
     unavailable: usize,
+    timeouts: usize,
+    deferred: usize,
     unverified: usize,
     failed_bindings: usize,
 }
@@ -774,7 +852,11 @@ impl Scan {
         let answer = match answer {
             Ok(answer) if !answer.ips.is_empty() => answer,
             other => {
-                self.unavailable += 1;
+                if other.as_ref().is_err_and(domains::timed_out) {
+                    self.timeouts += 1;
+                } else {
+                    self.unavailable += 1;
+                }
                 let reason = other
                     .err()
                     .map(|e| format!("{e:#}"))
@@ -799,23 +881,75 @@ impl Scan {
         Vec::new()
     }
 
-    fn needs_rebuild(&self) -> bool {
+    pub(super) fn record(
+        &mut self,
+        result: Result<Binding>,
+        domain: &str,
+        ip: Ipv4Addr,
+    ) -> Option<String> {
+        match result {
+            Ok(Binding::Verified | Binding::Excluded) => None,
+            Ok(Binding::Restored) => {
+                Some(format!("domestic route restored domain={domain} ip={ip}"))
+            }
+            Ok(Binding::Deferred) => {
+                self.deferred += 1;
+                (self.deferred == 1).then(|| {
+                    format!("address update in progress, route deferred domain={domain} ip={ip}")
+                })
+            }
+            Err(e) => {
+                if e.is::<RepairFailed>() {
+                    self.failed_bindings += 1;
+                } else {
+                    self.unverified += 1;
+                }
+                Some(format!("route failed {domain} {ip} {e:#}"))
+            }
+        }
+    }
+
+    pub(super) fn needs_rebuild(&self) -> bool {
         self.failed_bindings != 0
     }
 
-    fn finish(&self) -> Result<()> {
+    pub(super) fn finish(&self) -> Result<()> {
         ensure!(
             self.unavailable == 0 && self.unverified == 0 && !self.needs_rebuild(),
-            "domestic scan incomplete: DNS failures={}, unverified routes={}, binding failures={}",
+            "domestic scan incomplete: DNS failures={}, DNS timeouts={}, unverified routes={}, binding failures={}, deferred bindings={}",
             self.unavailable,
+            self.timeouts,
             self.unverified,
-            self.failed_bindings
+            self.failed_bindings,
+            self.deferred
+        );
+        ensure!(
+            self.timeouts == 0 && self.deferred == 0,
+            ProbePending::Scan {
+                timeouts: self.timeouts,
+                deferred: self.deferred
+            }
         );
         Ok(())
     }
 }
 
-fn scan(h: &Mac, r: &Routes, mut on_lookup: impl FnMut()) -> Result<Scan> {
+fn retry_once<T>(
+    budget: &mut usize,
+    mut check: impl FnMut() -> Result<T>,
+    transient: impl FnOnce(&Result<T>) -> bool,
+    wait: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    let first = check();
+    if *budget == 0 || !transient(&first) {
+        return first;
+    }
+    *budget -= 1;
+    wait()?;
+    check()
+}
+
+fn scan(h: &Mac, r: &Routes, mut retries: usize, mut on_lookup: impl FnMut()) -> Result<Scan> {
     let mut policy = Policy::default();
     let mut queries = crate::rejects::RouteQueries::default();
     let mut report = Scan::default();
@@ -832,8 +966,24 @@ fn scan(h: &Mac, r: &Routes, mut on_lookup: impl FnMut()) -> Result<Scan> {
     );
     for domain in names {
         running()?;
-        let end = Instant::now() + Duration::from_secs(6);
-        let result = resolver.lookup(&domain, end, &mut on_lookup);
+        let result = retry_once(
+            &mut retries,
+            || {
+                resolver.lookup(
+                    &domain,
+                    Instant::now() + Duration::from_secs(6),
+                    &mut on_lookup,
+                )
+            },
+            |v| v.as_ref().is_err_and(domains::timed_out),
+            || {
+                log(
+                    GUARD_LOG,
+                    format!("retrying timed out DNS query domain={domain}"),
+                );
+                h.wait(Duration::from_millis(250))
+            },
+        );
         running()?;
         on_lookup();
         let ips = report.targets(
@@ -846,16 +996,14 @@ fn scan(h: &Mac, r: &Routes, mut on_lookup: impl FnMut()) -> Result<Scan> {
             |message| log(GUARD_LOG, message),
         );
         for ip in ips {
-            match policy.bind(h, r, &mut queries, ip, true) {
-                Ok(true) => log(
-                    GUARD_LOG,
-                    format!("domestic route restored domain={domain} ip={ip}"),
-                ),
-                Ok(false) => {}
-                Err(e) => {
-                    report.failed_bindings += 1;
-                    log(GUARD_LOG, format!("route failed {domain} {ip} {e}"));
-                }
+            let binding = retry_once(
+                &mut retries,
+                || policy.bind(h, r, &mut queries, ip, true),
+                |v| matches!(v, Ok(Binding::Deferred)),
+                || h.wait(Duration::from_millis(250)),
+            );
+            if let Some(message) = report.record(binding, &domain, ip) {
+                log(GUARD_LOG, message);
             }
         }
     }
@@ -888,15 +1036,31 @@ pub(super) fn ensure_dns(h: &dyn Host, c: &Service) -> Result<()> {
     let r = &c.routes;
     let ip = r.dns.to_string();
     let services = h.run(&[NETSETUP, "-listallnetworkservices"])?;
+    ensure!(!services.trim().is_empty(), "missing network service list");
     let restore = |name: &str| -> Result<()> {
-        if services.lines().any(|v| v == name)
-            && !h
-                .run(&[NETSETUP, "-getdnsservers", name])
-                .is_ok_and(|v| v.trim() == ip)
-        {
-            h.run(&[NETSETUP, "-setdnsservers", name, &ip])
-                .with_context(|| format!("could not restore DNS {name}"))?;
+        if !services.lines().any(|v| v == name) {
+            return Ok(());
         }
+        let read = || {
+            h.run(&[NETSETUP, "-getdnsservers", name])
+                .with_context(|| format!("could not read DNS {name}"))
+        };
+        let before = read()?;
+        let servers = before.trim();
+        if servers == ip {
+            return Ok(());
+        }
+        ensure!(
+            (!servers.is_empty()
+                && servers
+                    .lines()
+                    .all(|v| v.trim().parse::<std::net::IpAddr>().is_ok()))
+                || servers == format!("There aren't any DNS Servers set on {name}."),
+            "unrecognized DNS settings for {name}"
+        );
+        h.run(&[NETSETUP, "-setdnsservers", name, &ip])
+            .with_context(|| format!("could not restore DNS {name}"))?;
+        ensure!(read()?.trim() == ip, "DNS verification failed for {name}");
         Ok(())
     };
     combine_checks([restore(&r.wifi_service), restore(&r.wired_service)])
@@ -988,7 +1152,7 @@ pub(super) fn recover_0513(h: &Mac, c: &Service) -> Result<()> {
 }
 pub(super) fn guard(h: &Mac, c: &Service) -> Result<()> {
     let Some(_guard) = record_lock(GUARD_LOCK)? else {
-        return Ok(());
+        bail!(ProbePending::Busy(GUARD));
     };
     let r = &c.routes;
     let mut g = Guard::new(h, r, Path::new(RECEIPT));
@@ -998,7 +1162,7 @@ pub(super) fn guard(h: &Mac, c: &Service) -> Result<()> {
     let fixed = fixed(h, r, EXTRA, Some(addresses::GUARD));
     let mut checked = Instant::now();
     let mut wifi = Ok(());
-    let scan = scan(h, r, || {
+    let scan = scan(h, r, 0, || {
         if checked.elapsed() >= Duration::from_secs(2) {
             if let Err(e) = g.foreign() {
                 log(GUARD_LOG, format!("Wi-Fi check during scan failed: {e}"));
@@ -1012,12 +1176,12 @@ pub(super) fn guard(h: &Mac, c: &Service) -> Result<()> {
         private(MARKER)?;
     }
     g.foreign()?;
-    if (marker([MARKER, ACTIVE])? || update::due())
-        && service::Launch::read(h, ROUTES)?.is_none_or(|j| j.state != "running")
-    {
-        h.run(&[LAUNCH, "kickstart", &format!("system/{ROUTES}")])?;
+    if marker([MARKER, ACTIVE])? || update::due() {
+        if service::Launch::read(h, ROUTES)?.is_none_or(|j| j.state != "running") {
+            h.run(&[LAUNCH, "kickstart", &format!("system/{ROUTES}")])?;
+        }
+        g.foreign()?;
     }
-    g.foreign()?;
     combine_checks([
         fixed.and_then(|matches| {
             ensure!(matches, "domestic route drift, rebuild requested");
@@ -1044,7 +1208,7 @@ fn pass(m: &str, active: &str, work: impl FnOnce() -> Result<Scan>) -> Result<()
 }
 pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
     let Some(_guard) = record_lock(CHINA_LOCK)? else {
-        return Ok(());
+        bail!(ProbePending::Busy(ROUTES));
     };
     let r = &c.routes;
     if pending() {
@@ -1054,6 +1218,7 @@ pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
     for p in [CHINA, EXTRA] {
         prefixes.extend(addresses::prefixes(&load(p, 4 << 20, None)?)?);
     }
+    let verify_domains = || scan(h, r, 2, || {});
     for n in 0..=24 {
         if r.wired_ready(h).unwrap_or(false) {
             break;
@@ -1070,7 +1235,7 @@ pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
                 return Err(e);
             }
         }
-        return scan(h, r, || {})?.finish();
+        return verify_domains()?.finish();
     }
     pass(MARKER, ACTIVE, || {
         let gw = r.wired_gateway.to_string();
@@ -1104,7 +1269,7 @@ pub(super) fn rebuild(h: &Mac, c: &Service) -> Result<()> {
                 failed += 1;
             }
         }
-        let report = scan(h, r, || {})?;
+        let report = verify_domains()?;
         log(
             CHINA_LOG,
             format!(
@@ -1158,6 +1323,7 @@ mod tests {
                     unavailable,
                     unverified,
                     failed_bindings,
+                    ..Scan::default()
                 })
             })
             .unwrap_err();
@@ -1166,6 +1332,84 @@ mod tests {
             assert!(!Path::new(&active).exists());
         }
         Ok(())
+    }
+
+    #[test]
+    fn scheduled_checks_defer_and_one_shot_checks_share_a_bounded_retry_budget() -> Result<()> {
+        for (mut budget, attempts) in [(0, 0), (2, 2)] {
+            let mut calls = 0;
+            for expected in [true, false, false] {
+                let binding = retry_once(
+                    &mut budget,
+                    || {
+                        calls += 1;
+                        Ok(if expected {
+                            Binding::Verified
+                        } else {
+                            Binding::Deferred
+                        })
+                    },
+                    |v| matches!(v, Ok(Binding::Deferred)),
+                    || Ok(()),
+                )?;
+                assert_eq!(binding == Binding::Verified, expected);
+            }
+            assert_eq!(calls, 3 + attempts);
+            assert_eq!(budget, 0);
+        }
+        let mut budget = 2;
+        let mut first = true;
+        let result = retry_once(
+            &mut budget,
+            || {
+                if std::mem::take(&mut first) {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+                }
+                Ok(42)
+            },
+            |r| r.as_ref().is_err_and(domains::timed_out),
+            || Ok(()),
+        )?;
+        assert_eq!(result, 42);
+        let err = retry_once::<()>(
+            &mut budget,
+            || bail!("invalid DNS proof"),
+            |r| r.as_ref().is_err_and(domains::timed_out),
+            || panic!(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "invalid DNS proof");
+        assert_eq!(budget, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dns_timeout_is_pending_unless_a_real_failure_is_also_present() {
+        let mut report = Scan::default();
+        let err = io::Error::new(io::ErrorKind::TimedOut, "resolver timeout");
+        let mut warnings = Vec::new();
+        let mut failed = |report: &mut Scan, error| {
+            assert!(
+                report
+                    .targets(
+                        "example.net",
+                        Err(error),
+                        |_| panic!(),
+                        |s| warnings.push(s)
+                    )
+                    .is_empty()
+            );
+        };
+        failed(&mut report, err.into());
+        assert!(report.finish().unwrap_err().is::<ProbePending>());
+        let mixed = combine_checks([report.finish(), Err(anyhow::anyhow!("protection failed"))])
+            .unwrap_err();
+        assert!(!mixed.is::<ProbePending>());
+        assert!(mixed.to_string().contains("protection failed"));
+        failed(&mut report, anyhow::anyhow!("invalid DNS response"));
+        assert!(!report.finish().unwrap_err().is::<ProbePending>());
+        assert!(!report.needs_rebuild());
+        assert_eq!(warnings.len(), 2);
     }
 
     #[test]

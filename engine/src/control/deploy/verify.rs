@@ -486,7 +486,7 @@ pub(in crate::control) fn page_as_user(
 }
 
 fn worker_ready(label: &str, info: &Launch) -> Result<bool> {
-    if label == HEALTH && info.exit.parse::<u8>() == Ok(PROBE_PENDING) {
+    if matches!(label, HEALTH | GUARD | ROUTES) && info.exit.parse::<u8>() == Ok(PROBE_PENDING) {
         return Ok(false);
     }
     ensure!(
@@ -682,14 +682,21 @@ fn probe_failure_requires_a_fresh_success_and_never_hides_a_protection_failure()
         exit: PROBE_PENDING.to_string(),
         ..Default::default()
     };
-    assert!(!worker_ready(HEALTH, &info)?);
-    for label in [GUARD, ROUTES, DNS_LABEL, STATUS] {
+    for label in [HEALTH, GUARD, ROUTES] {
+        assert!(!worker_ready(label, &info)?);
+    }
+    for label in [DNS_LABEL, LEGACY_DNS, STATUS, OBSERVER, PROXY_LABEL] {
         assert!(worker_ready(label, &info).is_err());
     }
-    info.exit = "1".into();
-    assert!(worker_ready(HEALTH, &info).is_err());
-    info.exit = "0".into();
-    assert!(worker_ready(HEALTH, &info)?);
+    for label in [HEALTH, GUARD, ROUTES] {
+        info.exit = "1".into();
+        assert!(worker_ready(label, &info).is_err());
+        info.exit = "0".into();
+        info.state = "running".into();
+        assert!(!worker_ready(label, &info)?);
+        info.state = "not running".into();
+        assert!(worker_ready(label, &info)?);
+    }
     Ok(())
 }
 

@@ -12,22 +12,35 @@ pub(super) fn lines(path: &str) -> Result<Vec<String>> {
         .map(String::from)
         .collect())
 }
+pub(super) fn timed_out(error: &anyhow::Error) -> bool {
+    error.is::<tokio::time::error::Elapsed>()
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+}
+
 fn lookup_dns(h: &dyn Host, ip: Ipv4Addr, domain: &str) -> Result<Vec<Ipv4Addr>> {
     crate::config::checked(domain)?;
-    let data = h
-        .exec(
-            &[
-                "/usr/bin/dig",
-                "+time=6",
-                "+tries=1",
-                "+short",
-                "A",
-                &format!("@{ip}"),
-                domain,
-            ],
-            7,
-        )?
-        .ok()?;
+    let data = h.exec(
+        &[
+            "/usr/bin/dig",
+            "+time=6",
+            "+tries=1",
+            "+short",
+            "A",
+            &format!("@{ip}"),
+            domain,
+        ],
+        7,
+    )?;
+    dns_addresses(data)
+}
+
+fn dns_addresses(data: Response) -> Result<Vec<Ipv4Addr>> {
+    if data.code == 9 {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "DNS server did not reply").into());
+    }
+    let data = data.ok()?;
     Ok(data.lines().filter_map(|s| s.trim().parse().ok()).collect())
 }
 
@@ -179,7 +192,7 @@ impl Resolver<'_> {
             checkpoint();
             let left = end
                 .checked_duration_since(Instant::now())
-                .context("DNS lookup timed out")?;
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))?;
             self.host
                 .local(async {
                     timeout(
@@ -200,6 +213,26 @@ mod tests {
         Record,
         rdata::{A, CNAME, SOA},
     };
+
+    #[test]
+    fn only_a_missing_reply_or_deadline_is_a_dns_timeout() -> Result<()> {
+        for code in [1, 8, 9, 10, -1] {
+            let error = dns_addresses(Response {
+                code,
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_eq!(timed_out(&error), code == 9);
+        }
+        let empty = dns_addresses(Response::default())?;
+        let error = Answer::new(empty, false)
+            .err()
+            .context("expected no answers")?;
+        assert!(!timed_out(&error));
+        let error = io::Error::from(io::ErrorKind::TimedOut);
+        assert!(timed_out(&anyhow::Error::new(error).context("query")));
+        Ok(())
+    }
 
     #[test]
     fn no_address_requires_matching_question_and_zone_soa() -> Result<()> {

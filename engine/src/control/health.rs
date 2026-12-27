@@ -268,7 +268,7 @@ impl Default for State {
 }
 impl State {
     fn outcome(&self) -> Result<()> {
-        ensure!(self.failures == 0, ProbePending(self.failures));
+        ensure!(self.failures == 0, ProbePending::Health(self.failures));
         Ok(())
     }
 

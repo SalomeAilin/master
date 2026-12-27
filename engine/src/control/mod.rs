@@ -338,6 +338,14 @@ trait Host {
     fn wifi_ready(&self, iface: &str) -> Result<bool> {
         self.up(iface, None)
     }
+    fn query_until(
+        &self,
+        args: &[&str],
+        _end: Instant,
+        _check: &dyn Fn() -> Result<()>,
+    ) -> Result<Response> {
+        self.exec(args, 1)
+    }
 }
 struct ChildSignal {
     was_blocked: bool,
@@ -401,7 +409,25 @@ impl Mac {
         LocalSet::new().block_on(self.runtime()?, f)
     }
     fn pipe(&self, args: &[&str], seconds: u64, stdin: &[u8]) -> Result<Response> {
+        self.pipe_until(
+            args,
+            stdin,
+            Instant::now() + Duration::from_secs(seconds),
+            None,
+        )
+    }
+    fn pipe_until(
+        &self,
+        args: &[&str],
+        stdin: &[u8],
+        end: Instant,
+        recheck: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<Response> {
         use tokio::io::AsyncWriteExt;
+        let expired = || io::Error::new(io::ErrorKind::TimedOut, "command deadline exceeded");
+        if Instant::now() >= end {
+            return Err(expired().into());
+        }
         ensure!(
             !args.is_empty() && Path::new(args[0]).is_absolute(),
             "absolute command required"
@@ -456,15 +482,29 @@ impl Mac {
                     send
                 )
             };
-            let (exit, out, err, _) = match timeout(Duration::from_secs(seconds), work).await {
-                Ok(Ok(values)) => values,
-                result => {
+            let result = {
+                tokio::pin!(work);
+                let limit = tokio::time::sleep_until(end.into());
+                tokio::pin!(limit);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut limit => break Err(expired().into()),
+                        result = &mut work => break result.map_err(Into::into),
+                        _ = tokio::time::sleep(Duration::from_millis(25)), if recheck.is_some() => {
+                            if let Some(check) = recheck && let Err(e) = check() {
+                                break Err(e);
+                            }
+                        }
+                    }
+                }
+            };
+            let (exit, out, err, _) = match result {
+                Ok(values) => values,
+                Err(e) => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
-                    return Err(match result {
-                        Ok(Err(e)) => e.into(),
-                        _ => anyhow::anyhow!("command deadline exceeded"),
-                    });
+                    return Err(e);
                 }
             };
             let string = |buf: Vec<u8>| {
@@ -492,6 +532,14 @@ impl Host for Mac {
     }
     fn exec(&self, args: &[&str], seconds: u64) -> Result<Response> {
         self.pipe(args, seconds, &[])
+    }
+    fn query_until(
+        &self,
+        args: &[&str],
+        end: Instant,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Response> {
+        self.pipe_until(args, &[], end, Some(check))
     }
     fn blocks(&self) -> Result<crate::rejects::Blocks> {
         crate::rejects::blocks()
@@ -554,15 +602,22 @@ fn installed_worker(rest: &[String]) -> Result<Service> {
 pub(crate) const PROBE_PENDING: u8 = 75;
 
 #[derive(Debug)]
-pub(crate) struct ProbePending(i64);
+pub(crate) enum ProbePending {
+    Health(i64),
+    Busy(&'static str),
+    Scan { timeouts: usize, deferred: usize },
+}
 
 impl std::fmt::Display for ProbePending {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "domestic probe unhealthy, consecutive failures={}",
-            self.0
-        )
+        match self {
+            Self::Health(n) => write!(f, "domestic probe unhealthy, consecutive failures={n}"),
+            Self::Busy(label) => write!(f, "verification deferred, worker busy: {label}"),
+            Self::Scan { timeouts, deferred } => write!(
+                f,
+                "domestic scan incomplete: DNS timeouts={timeouts}, deferred bindings={deferred}"
+            ),
+        }
     }
 }
 

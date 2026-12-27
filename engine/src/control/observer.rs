@@ -256,10 +256,12 @@ pub(super) fn run(h: &dyn Host, c: &Service) -> Result<()> {
                     && let Some((domain, ip)) = correlator.process(line, Instant::now())
                 {
                     match policy.bind(h, &c.routes, &mut queries, ip, false) {
-                        Ok(true) => log(LOG, format!("route bound domain={domain} ip={ip}")),
+                        Ok(routes::Binding::Restored) => {
+                            log(LOG, format!("route bound domain={domain} ip={ip}"))
+                        }
                         Err(e) => log(
                             LOG,
-                            format!("route bind failed domain={domain} ip={ip} error={e}"),
+                            format!("route bind failed domain={domain} ip={ip} error={e:#}"),
                         ),
                         _ => {}
                     }
