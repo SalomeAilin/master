@@ -1,5 +1,5 @@
 use super::*;
-pub(super) mod bridge;
+pub(super) mod guard;
 mod launch;
 #[cfg(test)]
 mod live;
@@ -37,6 +37,10 @@ pub(super) fn verify_shared(h: &Mac, iface: &str) -> Result<u32> {
 
 pub(super) fn upgrade_lock(h: &Mac, reboot: bool) -> Result<File> {
     let lock = session_lock()?;
+    ensure!(
+        !guard::enabled()?,
+        "disable NetdiskGuard before replacing its engine"
+    );
     if let Some(state) = optional(State::read())? {
         ensure!(reboot, "active wired protection blocks upgrade");
         Account::lookup(state.uid)?;
@@ -303,18 +307,24 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("-h");
     if matches!(action, "--help" | "-h") {
         println!(
-            "wired-app: plan | preflight | open | start | status | evidence | recover | recover-reboot | release [-uid UID] [-app baidu|feishu]\nNetdisk: bridge-enable | bridge-status | bridge-disable [-uid UID]. Managed open returns after verifying protection."
+            "wired-app: plan | preflight | open | start | status | evidence | recover | recover-reboot | release [-uid UID] [-app baidu|feishu]\nNetdisk: guard-enable | guard-status | guard-disable [-uid UID]. Use guard-check from the signed bundle."
         );
+        return Ok(());
+    }
+    if action == "guard-check" {
+        ensure!(args.len() == 1, "guard-check accepts no arguments");
+        guard::check_package(mac)?;
+        println!("NetdiskGuard signed package and engine pair verified");
         return Ok(());
     }
     ensure!(
         matches!(
             action,
             "plan"
-                | "bridge-enable"
-                | "bridge-status"
-                | "bridge-disable"
-                | "_bridge"
+                | "guard-enable"
+                | "guard-status"
+                | "guard-disable"
+                | "_guard"
                 | "preflight"
                 | "open"
                 | "start"
@@ -328,15 +338,11 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
         "unknown wired-app action"
     );
     let rest = &args[1..];
-    let options: &[&str] = if matches!(
+    let options: &[&str] = if action == "_guard" {
+        &["-uid", "-op", "-nonce"]
+    } else if matches!(
         action,
-        "status"
-            | "evidence"
-            | "_launch"
-            | "bridge-enable"
-            | "bridge-status"
-            | "bridge-disable"
-            | "_bridge"
+        "status" | "evidence" | "_launch" | "guard-enable" | "guard-status" | "guard-disable"
     ) {
         &["-uid"]
     } else {
@@ -398,11 +404,19 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     if action == "_launch" {
         return launch::child(mac, State::read()?, &Account::lookup(id)?);
     }
-    if action.starts_with("bridge-") || action == "_bridge" {
-        return bridge::command(mac, action, id);
+    if action == "_guard" {
+        return guard::child(
+            mac,
+            id,
+            flag(rest, "-op").context("missing guard operation")?,
+            flag(rest, "-nonce").context("missing guard nonce")?,
+        );
     }
-    if matches!(action, "open" | "start") && !intent.feishu() && bridge::enabled()? {
-        return bridge::command(mac, "open", id);
+    if action.starts_with("guard-") {
+        return guard::command(mac, action, id);
+    }
+    if matches!(action, "open" | "start") && !intent.feishu() && guard::enabled()? {
+        return guard::command(mac, "open", id);
     }
     if action == "open"
         && let Some(s) = optional(State::read())?
@@ -422,8 +436,8 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     if matches!(action, "open" | "start" | "preflight") {
         ensure!(existing.is_none(), "inspect the existing session first");
         ensure!(
-            intent.feishu() || action == "preflight" || !bridge::enabled()?,
-            "bridge changed, retry open"
+            intent.feishu() || action == "preflight" || !guard::enabled()?,
+            "guard changed, retry open"
         );
         return start(mac, &mut intent, action == "preflight");
     }
@@ -439,7 +453,7 @@ pub(super) fn command(mac: &Mac, args: &[String]) -> Result<()> {
     }
     ensure!(
         !s.managed || action == "release",
-        "managed recovery belongs to bridge"
+        "managed recovery belongs to NetdiskGuard"
     );
     let result = if action == "recover" {
         recover(mac, &mut s, &a)

@@ -14,6 +14,43 @@ private func check(_ condition: @autoclosure () -> Bool, line: Int = #line) {
     }
 }
 
+private func readiness() {
+    let state = ProviderReadiness()
+    let nonce = "0123456789abcdef0123456789abcdef"
+    let query = Data(nonce.utf8)
+    func proof(_ accepting: Bool = true) -> GuardProof {
+        guard let data = state.reply(query, accepting: accepting),
+              let value = try? JSONDecoder().decode(GuardProof.self, from: data) else { exit(1) }
+        return value
+    }
+    for invalid in [Data(), Data(nonce.uppercased().utf8), Data(nonce.dropFirst().utf8),
+                    Data(repeating: 255, count: 32), query + Data([0])] {
+        check(state.reply(invalid, accepting: true) == nil)
+    }
+    let first = UUID(), second = UUID()
+    check(!proof().filter)
+    state.start(first)
+    check(!proof().filter)
+    state.applied(first, success: false)
+    check(!proof().filter)
+    state.start(second)
+    state.applied(first, success: true)
+    check(!proof().filter)
+    state.applied(second, success: true)
+    state.stop(first)
+    let current = proof()
+    check(current.pid == getpid() && current.filter && current.proxy && current.listener == 17891)
+    check(current.ready(for: nonce, identifier: current.provider, release: current.version))
+    check(!current.ready(for: String(nonce.reversed()), identifier: current.provider, release: current.version))
+    check(!current.ready(for: nonce, identifier: "other", release: current.version))
+    check(!current.ready(for: nonce, identifier: current.provider, release: "old"))
+    check(!proof(false).ready(for: nonce, identifier: current.provider, release: current.version))
+    state.stop(second)
+    state.applied(second, success: true)
+    check(!proof().filter)
+    print("PASS readiness rejects stale callbacks, missing providers and stale replies")
+}
+
 private func attribution() {
     for id in ["com.baidu.netdisk", "com.baidu.netdisk.helper", "com.baidu.netdisk.helper.GPU",
                "com.baidu.netdisk.helper.Renderer", "com.baidu.netdisk.helper.Plugin",
@@ -244,6 +281,7 @@ private func testRust(_ port: Endpoint.Port) {
 private enum Checks {
     static func main() {
         signal(SIGPIPE, SIG_IGN)
+        readiness()
         attribution()
         policy()
         DispatchQueue.concurrentPerform(iterations: Scenario.allCases.count) { i in

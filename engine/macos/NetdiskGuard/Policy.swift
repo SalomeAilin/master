@@ -2,6 +2,25 @@ import Foundation
 import Network
 import Security
 
+struct GuardProof: Codable {
+    let nonce: String
+    let provider: String
+    let version: String
+    let pid: Int32
+    let filter: Bool
+    let proxy: Bool
+    let listener: UInt16
+
+    static func valid(_ nonce: String) -> Bool {
+        nonce.utf8.count == 32 && nonce.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    func ready(for challenge: String, identifier: String, release: String) -> Bool {
+        Self.valid(challenge) && nonce == challenge && provider == identifier && version == release
+            && pid > 1 && filter && proxy && listener == Netdisk.port.rawValue
+    }
+}
+
 enum Netdisk {
     static let bundle = "/Applications/BaiduNetdisk.app/Contents/"
     static let team = "LKD5676Y5W"

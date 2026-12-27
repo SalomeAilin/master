@@ -573,7 +573,7 @@ fn command_line(mac: &Mac, cmd: &str, args: &[String]) -> Result<()> {
                 "health" => {
                     let service = installed_worker(rest)?;
                     let result = health::run(mac, &service);
-                    if let Err(e) = wired::bridge::tick(mac) {
+                    if let Err(e) = wired::guard::tick(mac) {
                         log(
                             "/var/log/network-split-domestic-health.log",
                             format!("netdisk protection: {e}"),

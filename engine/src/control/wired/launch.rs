@@ -331,7 +331,7 @@ pub(super) fn child(h: &Mac, mut s: State, a: &Account) -> Result<()> {
     );
     signature(h, &s, a)?;
     if s.managed {
-        bridge::before_launch(h, &s, a)?;
+        guard::before_launch(h, &s, a)?;
     }
     pf::verify(h, &s, &a.name)?;
     let mut cmd = command(s.executable());
@@ -343,6 +343,7 @@ pub(super) fn child(h: &Mac, mut s: State, a: &Account) -> Result<()> {
         .process_group(0);
     credentials(&mut cmd, a.uid, s.gid, a.groups.clone());
     if s.managed {
+        controller()?;
         cmd.spawn()?;
         return Ok(());
     }

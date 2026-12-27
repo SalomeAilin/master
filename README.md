@@ -2,7 +2,7 @@
 
 境外走 Wi-Fi，国内走有线；代理连接失败时不换到另一条线路。
 
-**0.5.32 增加可选的[网盘托管启动](#网盘托管启动)。** 现有健康任务负责启动和恢复 ProxyBridge，有线保护会话在网盘启动前生效。升级本身不会启用托管。
+**0.5.33 将[网盘托管启动](#网盘托管启动)接入自研网络扩展。** 已完成离线验证，签名和实机验收尚未完成。原有的分流服务可独立运行。
 
 **0.5.31 已将网盘的有线入口并入主代理。** [主代理](engine/src/proxy.rs)同时监听两个本机端口。17890 按原有规则分流，17891 只用有线，有线不可用时拒绝请求。已保存该 HTTP 代理地址的百度网盘可以普通启动并加载文件列表。要同时限制辅助进程的直连流量，请使用[有线保护入口](#百度网盘的有线保护入口)。
 
@@ -474,24 +474,36 @@ sudo /usr/local/libexec/network-domain-engine wired-app open -app feishu -uid "$
 
 ### 网盘托管启动
 
-适用于已安装并批准 ProxyBridge 4.3.0 系统扩展的 Mac。先确认网盘没有传输任务，退出网盘、辅助进程和 ProxyBridge 图形界面，核对旧保护会话已安全结束。首次启用会暂停已启用的网盘登录助手，并立即尝试受保护启动。只有用户选择托管后才执行这一操作。
+**0.5.33 仅完成离线检查。** [Rust 控制端](engine/src/control/wired/guard.rs)通过 [NetdiskGuard](engine/macos/NetdiskGuard) 管理百度网盘。一个应用包包含系统扩展、短时运行的宿主、完整和轻量两个 Rust 程序。宿主完成操作后退出。健康检查复用原有任务，系统负责运行扩展。网盘拦截和转发不再调用 ProxyBridge。
+
+先按[轻量常驻程序](#轻量常驻程序)的步骤构建配对程序。下面的离线示例针对 Apple 芯片，在仓库根目录运行。`STAGE` 是配对程序所在的绝对路径，`OUT` 是本次构建专用的空目录。
 
 ```sh
-sudo /usr/local/libexec/network-domain-engine wired-app bridge-enable -uid "$(id -u)"
-sudo /usr/local/libexec/network-domain-engine wired-app bridge-status -uid "$(id -u)"
+xcodebuild -project engine/macos/NetdiskGuard.xcodeproj -target NetdiskGuard \
+  -configuration Release -parallelizeTargets ARCHS=arm64 CODE_SIGNING_ALLOWED=NO \
+  SPLIT_PAIR_DIR="$STAGE" SYMROOT="$OUT/products" OBJROOT="$OUT/obj"
+APP="$OUT/products/Release/NetdiskGuard.app"
+"$APP/Contents/Helpers/network-domain-engine" check-resident
 ```
 
-Rust 以登录用户身份运行原版 ProxyBridge 命令行控制端。通过标准输入提供四条网盘规则，关闭该扩展的 DNS 代理。命令行控制端与图形界面只能运行一个。启动时依次核对签名、扩展进程、四条规则的回执、本机有线端口、PF 规则及引用，确认后才以专用组启动原版网盘。网盘和控制端启动后，临时启动器退出。
+正式构建需要同一开发团队的两个 App ID、[网络扩展权限](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.networkextension)、宿主的系统扩展安装权限，以及与 [Mach 服务名前缀匹配的应用组](https://developer.apple.com/forums/thread/776759)。如需自定义 `GUARD_ID`，两次 Rust 构建前都要导出同一个值，并将它传给 Xcode。给宿主和扩展分别配置描述文件。使用 Developer ID 分发时将 `NE_PROFILE_SUFFIX` 设成 `-systemextension`。签名材料留在本机。
 
-已有的健康任务每 30 秒调度一次。检查发现控制端或扩展退出后重建连接，重新核对规则。调度、握手和重试都需要时间。等待期间由原有 PF 规则限制专用组的 TCP 和 UDP，规则或归属校验失败时保留会话。状态输出中的规则数来自当前控制端的启动回执。实测扩展退出时应同时核对原进程退出、受控网盘进程及辅助进程的组、PF 拦截计数、Wi-Fi 字节变化和恢复后的新进程。
+正式构建要启用签名。先签轻量程序再计算摘要，随后构建并签名完整程序，最后由 Xcode 签署扩展和宿主。复制配对程序时保持字节不变。运行 `"$APP/Contents/Helpers/network-domain-engine" wired-app guard-check`，核对版本、配对摘要、签名、团队、权限和两个提供者。离线未签名包应被拒绝。从应用包内运行系统预检或升级时也会执行这项检查。
 
-每次图形登录自动启动一次。主动退出后，用 `sudo /usr/local/libexec/network-domain-engine wired-app open -uid "$(id -u)"` 再次受保护启动。直接点击原版图标新建的进程、独立更新器和外部代发进程可能不在专用组中。发现已有普通实例时会报错，不能将它认作受保护的实例。
+安装和启用须单独确认。将签名包安装到 `/Applications/NetdiskGuard.app`，目录和可执行文件由 root 持有，普通用户不可写。按[授权上线](#授权上线)操作，将 `STAGE` 指向该应用的 `Contents/Helpers`。升级只替换 Rust 服务程序，不会自行启用扩展。回退前要停用托管，独立保留原应用包和原保护方案。
 
-停用时先退出网盘，等健康检查确认没有受控进程及套接字并释放会话。执行 `sudo /usr/local/libexec/network-domain-engine wired-app bridge-disable -uid "$(id -u)"`，只停止本次托管的控制端，并恢复启用前已开启、目前仍被暂停的网盘登录助手。切回旧版前先停用托管，核对会话和登录助手状态。
+切换前确认没有传输任务，退出网盘和辅助进程，安全结束旧保护会话。如已启用 0.5.32 的托管，先用旧版 `wired-app bridge-disable` 停用。切换时避免两套扩展同时接管，验收前保留原版 ProxyBridge 供回退。网盘处于关闭状态时才启用新扩展，并在系统设置中完成授权。
+
+```sh
+sudo /usr/local/libexec/network-domain-engine wired-app guard-enable -uid "$(id -u)"
+sudo /usr/local/libexec/network-domain-engine wired-app guard-status -uid "$(id -u)"
+```
+
+托管启动先核对过滤和转发的实时回执，再暂停原先已启用的网盘登录助手。启动原版客户端前还会核对有线端口、专用组、PF 规则和当前扩展进程。每次登录尝试启动一次。用户主动退出后可用 `wired-app open` 重新启动。已从原版图标启动时，不会另开实例。`outside_session` 统计专用组会话以外识别出的网盘进程，`barrier_verified` 仅表示已核实托管会话的 PF 保护。
+
+已有健康任务每 30 秒检查一次。收到已登记服务未就绪的答复时，每轮最多尝试恢复一次。签名、归属或回执不符时停止启动。恢复期间，独立的 PF 保护只覆盖保留专用组凭据的进程和套接字。停用前退出网盘，等受控进程和套接字清空、保护会话安全释放后，运行 `sudo /usr/local/libexec/network-domain-engine wired-app guard-disable -uid "$(id -u)"`。程序先停转发再停过滤，按原记录恢复登录助手，保留已安装的系统扩展。
 
 ### 百度网盘普通启动的网络扩展
-
-**2026-12-27，仅完成离线验证。** [NetdiskGuard](engine/macos/NetdiskGuard) 是可选的 macOS 系统扩展。现有 Rust 升级流程不会安装或启用它。完成签名、系统授权和实机验收前，仍需从下方的有线保护入口启动网盘。
 
 扩展按系统提供的审计令牌核对网盘应用及实际发起连接的进程，识别原版应用包下的辅助程序和网盘签名标识。过滤器只放行该应用向 `127.0.0.1:17891` 发起的 IPv4 TCP 连接。透明代理将接管到的其他网盘 TCP 连接经回环接口交给该端口的 SOCKS5 服务。完成握手后才读取应用数据。UDP、IPv6、其他回环端口和无法建立的有线连接均拒绝。其他应用不转发，DNS、系统 HTTP 代理、域名表、IP 表与 PF 配置均沿用原设置。
 
@@ -503,11 +515,7 @@ Rust 以登录用户身份运行原版 ProxyBridge 命令行控制端。通过�
 cargo test --manifest-path engine/Cargo.toml --offline --locked --test proxy -- --exact netdisk_guard_wired_only --nocapture
 ```
 
-打包检查需另用 Xcode 构建 [NetdiskGuard](engine/macos/NetdiskGuard.xcodeproj) 的 Release 版本。离线检查可设 `CODE_SIGNING_ALLOWED=NO`，核对 `Contents/Library/SystemExtensions` 下的扩展和两个提供者类。正式构建需要同一开发团队的两个 App ID、[网络扩展权限](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.networkextension)、宿主的系统扩展安装权限，以及与 [Mach 服务名前缀匹配的应用组](https://developer.apple.com/forums/thread/776759)。在 Xcode 中配置团队、`GUARD_ID` 和描述文件。使用 Developer ID 分发时将 `NE_PROFILE_SUFFIX` 设成 `-systemextension`。签名材料留在本机。
-
-安装需要单独确认。启停前先关闭网盘和辅助进程，安全结束已有保护会话，核实主代理已接管 17891。宿主可执行文件 `NetdiskGuard.app/Contents/MacOS/NetdiskGuard` 接受 `enable`、`status` 和 `disable`。启用时先保存并回读过滤配置，再启动转发。转发失败会保留过滤配置。停用时顺序相反，保留已安装的扩展。无参数运行不会修改设置。
-
-配置已启用只说明系统接受了设置。实机验收须直接启动原版应用，核对文件列表、实际下载、代理源地址和辅助进程首批 TCP、UDP 流量。还需确认系统将原生 TCP 交给转发组件、有线断开后没有 Wi-Fi 收发、其他应用仍按原规则分流。若系统先拦截原生 TCP，下载可能失败，不能放宽过滤条件来通过验收。
+配置已启用只说明系统接受了设置。实机验收须直接启动原版应用，核对文件列表、实际下载、代理源地址和辅助进程首批 TCP、UDP 流量。还需确认系统将原生 TCP 交给转发组件、有线断开后没有 Wi-Fi 收发、其他应用仍按原规则分流。若系统先拦截原生 TCP，下载可能失败，不能放宽过滤条件来通过验收。 扩展异常退出要另测一次，确认原 PID 消失、专用组和 PF 仍有效、网盘及辅助进程在 Wi-Fi 上没有收发，并核对恢复后新进程的实时回执。直接启动的进程需单独验收。
 
 ### 百度网盘的有线保护入口
 

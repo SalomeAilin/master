@@ -385,6 +385,13 @@ pub(in crate::control) fn upgrade(
         unsafe { libc::getegid() } == 0,
         "administrator group required"
     );
+    let bin = std::env::current_exe()?.canonicalize()?;
+    if bin
+        .ancestors()
+        .any(|p| p.extension().is_some_and(|ext| ext == "app"))
+    {
+        wired::guard::check_package(h)?;
+    }
     let _session = if preflight_only {
         None
     } else {
@@ -420,7 +427,6 @@ pub(in crate::control) fn upgrade(
         }
         c.validate()?;
     }
-    let bin = std::env::current_exe()?.canonicalize()?;
     let bin = bin.to_str().context("invalid executable path")?;
     let expected = digest(bin)?;
     verify::preflight(h, bin, &c)?;
