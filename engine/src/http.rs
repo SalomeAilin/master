@@ -53,6 +53,7 @@ struct Entry {
     dest: SocketAddrV4,
     ip: Ipv4Addr,
     link: Rc<Interface>,
+    reused: bool,
     peer_limit: Duration,
     until: Instant,
 }
@@ -95,8 +96,9 @@ impl Pool {
             }
             true
         });
-        let entry = self.entries.remove(ready?)?;
+        let mut entry = self.entries.remove(ready?)?;
         if engine.current_link(p.line, &entry.link) {
+            entry.reused = true;
             return Some(entry);
         }
         self.entries.retain(|e| !Rc::ptr_eq(&e.link, &entry.link));
@@ -109,8 +111,16 @@ impl Pool {
         let now = Instant::now();
         let mut oldest = 0;
         let mut matching = 0;
+        let mut cold = None;
+        let mut matching_cold = None;
         self.retain_live(now, |index, e| {
+            if !e.reused {
+                cold.get_or_insert(index);
+            }
             if e.matches(entry.line, &entry.host, entry.port) {
+                if !e.reused {
+                    matching_cold.get_or_insert(index);
+                }
                 if matching == 0 {
                     oldest = index;
                 }
@@ -119,9 +129,9 @@ impl Pool {
             true
         });
         if matching >= 8 {
-            self.entries.remove(oldest);
+            self.entries.remove(matching_cold.unwrap_or(oldest));
         } else if self.entries.len() >= self.limit {
-            self.entries.pop_front();
+            self.entries.remove(cold.unwrap_or(0));
         }
         entry.until = now + ttl;
         self.entries.push_back(entry);
@@ -259,7 +269,6 @@ async fn request(
     } else {
         None
     };
-    let reused = cached.is_some();
     let mut conn = if let Some(entry) = cached {
         engine.log.emit(Event::Connected {
             id,
@@ -286,6 +295,7 @@ async fn request(
             dest: socket.destination,
             ip: socket.ip,
             link: socket.link,
+            reused: false,
             peer_limit: Duration::from_secs(90),
             until: Instant::now(),
         }
@@ -309,7 +319,7 @@ async fn request(
         });
     } else if share && !reply.headers().contains_key(header::WWW_AUTHENTICATE) {
         conn.peer_limit = peer_limit(reply.headers(), conn.peer_limit);
-        let ttl = if reused {
+        let ttl = if conn.reused {
             conn.peer_limit
         } else {
             conn.peer_limit.min(Duration::from_secs(30))
@@ -460,7 +470,7 @@ mod tests {
         let link = Rc::new(Interface::read("lo0")?);
         let mut peers = vec![];
         let ttl = Duration::from_secs(60);
-        for port in 1..=11 {
+        for port in 1..=12 {
             let (a, b) = tokio::io::duplex(128);
             let (tx, conn) = http1::handshake(TokioIo::new(a)).await?;
             peers.push((b, conn));
@@ -478,6 +488,7 @@ mod tests {
                 dest: source,
                 ip: Ipv4Addr::LOCALHOST,
                 link: link.clone(),
+                reused: port == 4,
                 peer_limit: ttl,
                 until: Instant::now(),
             };
@@ -485,15 +496,79 @@ mod tests {
             if port == 1 {
                 pool.entries[0].until = Instant::now();
             }
+            if port == 11 {
+                assert_eq!(pool.entries[1].source.port(), 4);
+            }
         }
         assert_eq!(
             pool.entries
                 .iter()
                 .map(|e| e.source.port())
                 .collect::<Vec<_>>(),
-            [2, 4, 5, 6, 7, 8, 9, 10, 11]
+            [2, 4, 6, 7, 8, 9, 10, 11, 12]
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn warm_origin_survives_single_use_connections() -> Result<()> {
+        use crate::tests::{fixture, headers};
+        use std::cell::Cell;
+        use tokio::net::TcpListener;
+        tokio::task::LocalSet::new()
+            .run_until(timeout(Duration::from_secs(8), async {
+                let root = tempfile::tempdir()?;
+                let (cfg, rules, log) = fixture(root.path())?;
+                let mut engine = Engine::new(cfg, rules, log)?;
+                let origin = TcpListener::bind("127.0.0.1:0").await?;
+                let SocketAddr::V4(addr) = origin.local_addr()? else {
+                    unreachable!()
+                };
+                let opened = Rc::new(Cell::new(0));
+                let count = opened.clone();
+                engine.check_dial = Some(Box::new(move |p| {
+                    assert_eq!(p.line, Line::Foreign);
+                    count.set(count.get() + 1);
+                    addr
+                }));
+                let engine = Rc::new(engine);
+                let proxy = TcpListener::bind("127.0.0.1:0").await?;
+                let endpoint = proxy.local_addr()?;
+                let worker = spawn_local(engine.clone().accept(proxy, 8));
+                let mut client = TcpStream::connect(endpoint).await?;
+                let server = spawn_local(async move {
+                    while let Ok((mut peer, _)) = origin.accept().await {
+                        spawn_local(async move {
+                            while let Ok(request) = headers(&mut peer).await {
+                                assert!(request.starts_with("HEAD / HTTP/1.1"));
+                                if peer
+                                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                for port in [80, 80, 81, 82, 83, 80, 80, 84, 85, 86, 80, 80] {
+                    let authority = format!("remote.test:{port}");
+                    let req =
+                        format!("HEAD http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+                    client.write_all(req.as_bytes()).await?;
+                    assert!(headers(&mut client).await?.starts_with("HTTP/1.1 204"));
+                    engine.pool.borrow_mut().limit = 3;
+                    assert!(engine.pool.borrow().entries.len() <= 3);
+                }
+                server.abort();
+                let _ = server.await;
+                worker.abort();
+                let _ = worker.await;
+                assert_eq!(opened.get(), 7);
+                Ok::<_, anyhow::Error>(())
+            }))
+            .await?
     }
 
     #[tokio::test]

@@ -255,6 +255,38 @@ async fn h1_bursts_reuse_exclusive_slots_but_h2_takes_precedence() -> Result<()>
 }
 
 #[tokio::test]
+async fn warm_h2_with_an_active_query_is_not_idle() -> Result<()> {
+    LocalSet::new()
+        .run_until(timeout(Duration::from_secs(2), async {
+            let r = fixture()?;
+            let gate = Arc::new(Barrier::new(2));
+            let calls = prime(&r, Some(gate.clone())).await?;
+            let link = Interface::read("lo0")?;
+            let (answer, check) = tokio::join!(r.lookup("flight.test"), async {
+                while calls.load(SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                r.sessions.idle.borrow_mut()[0].used = Instant::now() - REUSE;
+                let (_, reused) = r
+                    .sessions
+                    .acquire("lo0", true, async |_, _| {
+                        mock_dns(true, calls.clone(), None).await
+                    })
+                    .await?;
+                gate.wait().await;
+                Ok::<_, anyhow::Error>(reused)
+            });
+            answer?;
+            assert!(check?);
+            assert_eq!(calls.load(SeqCst), 1);
+            r.sessions.idle.borrow_mut()[0].used = Instant::now() - REUSE;
+            assert!(r.sessions.take(&link).is_none());
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await?
+}
+
+#[tokio::test]
 async fn one_timed_out_query_keeps_a_shared_connection_that_made_progress() -> Result<()> {
     LocalSet::new()
         .run_until(async {
@@ -280,6 +312,40 @@ async fn one_timed_out_query_keeps_a_shared_connection_that_made_progress() -> R
             Ok(())
         })
         .await
+}
+
+#[tokio::test]
+async fn regular_visits_refresh_once_on_the_existing_channel_before_the_next_miss() -> Result<()> {
+    LocalSet::new()
+        .run_until(timeout(Duration::from_secs(2), async {
+            let r = fixture()?;
+            let count = prime(&r, None).await?;
+            let now = Instant::now();
+            let sec = Duration::from_secs;
+            let name = "periodic.test";
+            let original = Ips::One(Ipv4Addr::new(9, 9, 9, 9));
+            {
+                let mut cache = r.answers.borrow_mut();
+                cache.insert(name, now - sec(54), sec(60), original.clone());
+                for ago in [18, 9] {
+                    assert!(cache.get(name, now - sec(ago)).unwrap().1.is_none());
+                }
+            }
+            assert_eq!(r.lookup(name).await?, original);
+            assert_eq!(r.lookup(name).await?, original);
+            while count.load(SeqCst) == 0 || !r.flights.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(count.load(SeqCst), 1);
+            let mut cache = r.answers.borrow_mut();
+            assert_eq!(
+                cache.get(name, now + sec(9)).unwrap().0.as_slice(),
+                [Ipv4Addr::new(8, 8, 4, 4)]
+            );
+            assert!(cache.get(name, now + sec(35)).is_none());
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await?
 }
 
 #[tokio::test]

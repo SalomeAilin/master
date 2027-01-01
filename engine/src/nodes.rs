@@ -12,6 +12,7 @@ use tokio::{net::TcpStream, time::timeout_at};
 const TTL: Duration = Duration::from_secs(300);
 const BUDGET: Duration = Duration::from_secs(10);
 const ATTEMPT: Duration = Duration::from_secs(3);
+const RETEST: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Sample {
@@ -20,6 +21,7 @@ struct Sample {
     tcp_us: u32,
     jitter_us: u32,
     reply_us: u32,
+    reply_jitter_us: u32,
     slow_tcp: bool,
     slow_reply: bool,
     failures: u8,
@@ -29,7 +31,8 @@ type Ranking = smallvec::SmallVec<[Candidate; 2]>;
 
 impl Sample {
     fn score_us(&self) -> Option<u32> {
-        (self.tcp_us != 0).then_some(self.tcp_us + self.jitter_us + self.reply_us)
+        (self.tcp_us != 0)
+            .then_some(self.tcp_us + self.jitter_us + self.reply_us + self.reply_jitter_us)
     }
 
     fn limit(&self) -> u32 {
@@ -40,7 +43,7 @@ impl Sample {
         if self.started.is_some_and(|prev| start < prev) {
             return;
         }
-        self.measured = Some(end);
+        let previous = self.measured.replace(end);
         self.started = Some(start);
         if ok {
             let us = (end - start).min(BUDGET).as_micros().max(1) as u32;
@@ -50,7 +53,10 @@ impl Sample {
                 let prev = self.tcp_us;
                 let limit = self.limit();
                 let repeated = self.slow_tcp && us > prev;
-                if self.slow_tcp && us + limit < prev {
+                if us + limit < prev
+                    && (self.slow_tcp
+                        || previous.is_some_and(|at| start.saturating_duration_since(at) >= RETEST))
+                {
                     self.tcp_us = us + (prev - us).min((us / 4).max(1000)) / 4;
                     self.jitter_us /= 2;
                 } else {
@@ -71,6 +77,7 @@ impl Sample {
             self.tcp_us = 0;
             self.jitter_us = 0;
             self.reply_us = 0;
+            self.reply_jitter_us = 0;
             self.slow_tcp = false;
             self.slow_reply = false;
             self.failures = (self.failures + 1).min(3);
@@ -116,6 +123,11 @@ impl Feedback {
             limit
         };
         let step = excess.min(sample.reply_us + cap);
+        sample.reply_jitter_us = if sample.slow_reply && !slow {
+            0
+        } else {
+            (6 * sample.reply_jitter_us + step.abs_diff(sample.reply_us).min(limit)) / 8
+        };
         sample.reply_us = if sample.slow_reply && !slow && step < sample.reply_us {
             step + (sample.reply_us - step).min(limit) / 4
         } else if repeated || step < sample.reply_us {
@@ -258,16 +270,19 @@ impl History {
                 .iter()
                 .enumerate()
                 .skip(1)
-                .filter(|(_, c)| {
+                .filter_map(|(i, c)| {
+                    if c.rank.0 {
+                        return None;
+                    }
                     let s = c.sample.borrow();
-                    !c.rank.0
-                        && (!(s.slow_tcp || s.slow_reply)
-                            || c.rank.1.saturating_sub(fastest) <= (fastest / 10).max(1000)
-                            || s.measured.is_none_or(|at| {
-                                now.saturating_duration_since(at) >= Duration::from_secs(30)
-                            }))
+                    let gap = c.rank.1.saturating_sub(fastest);
+                    (gap <= (fastest / 10).max(1000)
+                        || (!s.slow_tcp && !s.slow_reply && gap <= (fastest / 4).max(20_000))
+                        || s.measured
+                            .is_none_or(|at| now.saturating_duration_since(at) >= RETEST))
+                    .then_some((i, (s.measured, c.rank)))
                 })
-                .min_by_key(|(_, c)| (c.sample.borrow().measured, c.rank))
+                .min_by_key(|&(_, key)| key)
         {
             ranked[..=i].rotate_right(1);
             reason = "explore";
@@ -461,6 +476,70 @@ pub async fn connect(
 mod tests {
     use super::*;
     const PAIR: [Ipv4Addr; 2] = [Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(1, 1, 1, 1)];
+
+    #[test]
+    fn warm_leader_avoids_repeated_visits_to_a_consistently_slow_node() {
+        let mut n = Nodes::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut slow = 0;
+        let mut at = t;
+        for _ in 0..64 {
+            let (_, choice) = n.select("steady.test", 443, &PAIR, at);
+            let delay = if choice[0].ip == PAIR[1] {
+                slow += 1;
+                ms(620)
+            } else {
+                ms(300)
+            };
+            choice[0].sample.borrow_mut().observe(at, at + delay, true);
+            at += delay;
+        }
+        assert_eq!(slow, 1);
+        assert_eq!(at - t, ms(19_520));
+        for i in 0..8 {
+            let at = t + ms(34_000 + i * 400);
+            let (_, choice) = n.select("steady.test", 443, &PAIR, at);
+            if choice[0].ip == PAIR[1] {
+                choice[0]
+                    .sample
+                    .borrow_mut()
+                    .observe(at, at + ms(210), true);
+                assert_eq!(
+                    n.select("steady.test", 443, &PAIR, at + ms(400)).1[0].ip,
+                    PAIR[1]
+                );
+                return;
+            }
+        }
+        panic!("recovered node was not retried");
+    }
+
+    #[test]
+    fn reply_jitter_can_tip_a_close_race_and_clears_on_failure() {
+        let mut n = Nodes::default();
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let pick = |n: &mut Nodes, at| n.select("jitter.test", 443, &PAIR, at).1;
+        let first = pick(&mut n, t);
+        let a = &first[0].sample;
+        let b = &first[1].sample;
+        a.borrow_mut().observe(t, t + ms(300), true);
+        b.borrow_mut().observe(t, t + ms(310), true);
+        assert_eq!(pick(&mut n, t + ms(500))[0].ip, PAIR[0]);
+        for i in 1..=15 {
+            let start = t + ms(i * 1000);
+            a.borrow_mut().observe(start, start + ms(300), true);
+            Feedback {
+                ticket: a.clone(),
+                start,
+            }
+            .first_reply(ms(if i % 2 == 0 { 300 } else { 372 }));
+        }
+        assert_eq!(pick(&mut n, t + ms(16000))[0].ip, PAIR[1]);
+        a.borrow_mut().observe(t + ms(17000), t + ms(17100), false);
+        assert_eq!(a.borrow().reply_jitter_us, 0);
+    }
 
     #[test]
     fn transient_tcp_spike_is_bounded_and_sustained_jitter_changes_the_leader() {

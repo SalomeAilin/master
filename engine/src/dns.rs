@@ -131,7 +131,12 @@ impl Sessions {
     fn take(&self, link: &Interface) -> Option<Session> {
         let mut idle = self.idle.borrow_mut();
         let now = Instant::now();
-        idle.retain(|s| *s.link == *link && now.duration_since(s.used) < REUSE && !s.closed());
+        idle.retain(|s| {
+            *s.link == *link
+                && !s.closed()
+                && (now.duration_since(s.used) < REUSE
+                    || matches!(s.channel, DnsChannel::Shared(_)) && Rc::strong_count(&s.link) > 1)
+        });
         while let Some(s) = idle.last() {
             match &s.channel {
                 DnsChannel::Shared(tx) if tx.is_ready() => return s.shared(),
@@ -238,8 +243,25 @@ const MAX_ANSWERS: usize = 4096;
 struct Answer {
     until: Instant,
     ips: Ips,
-    seen: bool,
-    renewable: bool,
+    hits: u8,
+    window: u8,
+    previous_left: u8,
+}
+
+impl Answer {
+    fn hit(&mut self, left: Duration) -> bool {
+        self.hits = self.hits.saturating_add(1);
+        if self.window == 0 || left.as_secs() > u64::from(self.window * 2) {
+            return false;
+        }
+        let remaining = left.as_secs() as u8;
+        let gap = self.previous_left.saturating_sub(remaining);
+        self.previous_left = remaining;
+        (self.hits >= 2 && left <= Duration::from_secs(3))
+            || (self.hits >= 3
+                && gap <= self.window
+                && left <= Duration::from_secs(u64::from((gap + 1).min(self.window))))
+    }
 }
 
 #[derive(Default)]
@@ -310,9 +332,7 @@ impl Answers {
         if left.is_zero() {
             return None;
         }
-        let refresh = (entry.renewable && entry.seen && left <= Duration::from_secs(3))
-            .then_some(&entry.until);
-        entry.seen = true;
+        let refresh = entry.hit(left).then_some(&entry.until);
         Some((&entry.ips, refresh))
     }
 
@@ -333,13 +353,24 @@ impl Answers {
         }
     }
 
+    fn make_room(&mut self, now: Instant) {
+        let cold = self.expiry.iter().take(8).find_map(|(until, name)| {
+            (*until <= now || self.entries.get(name)?.hits == 0).then(|| name.clone())
+        });
+        if let Some(name) = cold {
+            self.remove(&name);
+        } else {
+            self.evict();
+        }
+    }
+
     fn insert(&mut self, host: &str, now: Instant, ttl: Duration, ips: Ips) {
         let until = now + ttl;
         let key = if let Some(key) = self.remove(host) {
             key
         } else {
             if self.entries.len() >= MAX_ANSWERS {
-                self.evict();
+                self.make_room(now);
             }
             Rc::from(host)
         };
@@ -349,8 +380,13 @@ impl Answers {
             Answer {
                 until,
                 ips,
-                seen: false,
-                renewable: ttl >= Duration::from_secs(10),
+                hits: 0,
+                window: if ttl.as_secs() < 10 {
+                    0
+                } else {
+                    (ttl.as_secs() / 6).clamp(3, 10) as u8
+                },
+                previous_left: u8::MAX,
             },
         );
     }
@@ -825,6 +861,56 @@ mod tests {
             );
         }
         assert_eq!(cache.get("two", early).unwrap().1, Some(&until));
+    }
+
+    #[test]
+    fn warm_answers_survive_one_off_names_but_not_expiry() {
+        let now = Instant::now();
+        let mut cache = Answers::default();
+        let ip = Ips::One(Ipv4Addr::new(1, 1, 1, 1));
+        let ttl = Duration::from_secs(60);
+        for i in 0..MAX_ANSWERS {
+            cache.insert(&format!("cold-{i}"), now, ttl * 2, ip.clone());
+        }
+        let mut misses = 0;
+        for i in 0..32 {
+            let at = now + Duration::from_secs(i);
+            if cache.get("active", at).is_none() {
+                misses += 1;
+                cache.insert("active", at, ttl, ip.clone());
+            }
+            assert_eq!(cache.get("active", at).unwrap().0, &ip);
+            cache.insert(&format!("scan-{i}"), at, ttl * 2, ip.clone());
+        }
+        assert_eq!(misses, 1);
+        assert_eq!(cache.entries.len(), MAX_ANSWERS);
+        assert_eq!(cache.expiry.len(), MAX_ANSWERS);
+        assert!(cache.get("active", now + ttl).is_none());
+    }
+
+    #[test]
+    fn warm_refresh_tracks_the_recent_query_gap() {
+        let now = Instant::now();
+        let mut cache = Answers::default();
+        let ttl = Duration::from_secs(60);
+        let ip = Ips::One(Ipv4Addr::new(8, 8, 8, 8));
+        for (name, visits, expected) in [
+            ("regular", [36, 45, 54], true),
+            ("burst", [52, 53, 54], false),
+            ("rare", [1, 20, 54], false),
+            ("early", [33, 41, 49], false),
+        ] {
+            cache.insert(name, now, ttl, ip.clone());
+            let results = visits.map(|i| {
+                cache
+                    .get(name, now + Duration::from_secs(i))
+                    .unwrap()
+                    .1
+                    .is_some()
+            });
+            assert_eq!(results, [false, false, expected], "{name}");
+            assert!(cache.get(name, now + ttl).is_none());
+        }
     }
 
     #[test]
