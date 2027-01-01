@@ -304,8 +304,9 @@ impl Engine {
         let mut ips = if let Some(ip) = ip {
             Ips::checked(&[ip])?
         } else {
-            self.outbound(line.unwrap_or(Line::Domestic))?
-                .lookup(&host)
+            let first = line.unwrap_or(Line::Domestic);
+            self.outbound(first)?
+                .lookup(&host, Some(self.log.traffic.meter(first)))
                 .await?
         };
         let line = if let Some(line) = line {
@@ -314,7 +315,10 @@ impl Engine {
             let split = self.split.as_ref().context("missing routing policy")?;
             let chosen = split.rules.borrow_mut().group(&mut ips)?;
             if ip.is_none() && chosen == Line::Foreign {
-                ips = split.foreign.lookup(&host).await?;
+                ips = split
+                    .foreign
+                    .lookup(&host, Some(self.log.traffic.meter(Line::Foreign)))
+                    .await?;
             }
             chosen
         };

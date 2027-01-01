@@ -17,6 +17,7 @@ mod proxy;
 mod rejects;
 mod relay;
 mod rules;
+mod stats;
 #[cfg(test)]
 mod tests;
 
@@ -119,14 +120,17 @@ async fn proxy_tasks(log: &Log, run: impl Future<Output = Result<()>> + 'static)
 }
 
 async fn serve(opts: Options, config: Config, rules: Rules, log: Rc<Log>) -> Result<()> {
-    let run = proxy::run(config, rules, log, opts.fd, opts.wired);
+    let run = proxy::run(config, rules, log.clone(), opts.fd, opts.wired);
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    tokio::select! {
+    let result = tokio::select! {
         r=run=>r,
         _=term.recv()=>Ok(()),
         _=interrupt.recv()=>Ok(()),
-    }
+        _=log.traffic.publish(&log, std::time::Duration::from_secs(60))=>unreachable!(),
+    };
+    log.traffic.flush(&log);
+    result
 }
 
 fn command() -> Result<()> {
@@ -145,6 +149,12 @@ fn command() -> Result<()> {
     }
     if control::COMMANDS.contains(&cmd.as_str()) {
         return control::command(&cmd, args.collect());
+    }
+    if cmd == "proxy-stats" {
+        let path = args.next().unwrap_or_else(|| control::PROXY_LOG.into());
+        ensure!(args.next().is_none(), "usage: proxy-stats [LOG]");
+        println!("{}", stats::report(std::path::Path::new(&path))?);
+        return Ok(());
     }
     if cmd == "check-dns" {
         return dns_policy::check(args);
@@ -165,7 +175,7 @@ fn command() -> Result<()> {
     }
     if matches!(cmd.as_str(), "" | "--help" | "-h") {
         println!(
-            "network-domain-engine: version | service | worker | check-resident | prepare-service | check-service | upgrade | maintenance | status | evidence | wired-app | inspect-blocks | check-dns -c POLICY [NAME ...] | check-addresses BASE EXTRA SOURCE [REFERENCE] | config [options] OUTPUT | check -c CONFIG | run -c CONFIG"
+            "network-domain-engine: version | service | worker | check-resident | prepare-service | check-service | upgrade | maintenance | status | proxy-stats [LOG] | evidence | wired-app | inspect-blocks | check-dns -c POLICY [NAME ...] | check-addresses BASE EXTRA SOURCE [REFERENCE] | config [options] OUTPUT | check -c CONFIG | run -c CONFIG"
         );
         return Ok(());
     }

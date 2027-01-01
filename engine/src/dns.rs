@@ -3,6 +3,7 @@ use crate::{
     net::Interface,
     nodes::Nodes,
     rules::LIMIT,
+    stats::Meter,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
@@ -469,7 +470,7 @@ impl Outbound {
         host: &str,
         mut refresh: Option<Session>,
         deadline: tokio::time::Instant,
-    ) -> Result<(Ips, Duration)> {
+    ) -> Result<((Ips, Duration), bool)> {
         let mut b = Message::new();
         b.set_id(0)
             .set_recursion_desired(true)
@@ -520,7 +521,7 @@ impl Outbound {
             );
             let answer = parse_answers(host, &data)?;
             self.sessions.finish(s);
-            return Ok(answer);
+            return Ok((answer, reused));
         }
     }
 
@@ -559,12 +560,12 @@ impl Outbound {
                 && Instant::now() < until
                 && s.link.is_current(&resolver.iface)
             {
-                let _ = resolver.lookup_miss(&name, Some(s)).await;
+                let _ = resolver.lookup_miss(&name, Some(s), None).await;
             }
         });
     }
 
-    pub async fn lookup(self: &Rc<Self>, host: &str) -> Result<Ips> {
+    pub async fn lookup(self: &Rc<Self>, host: &str, meter: Option<Meter<'_>>) -> Result<Ips> {
         if !self.dns.hosts.is_empty() {
             let ips = self
                 .dns
@@ -575,6 +576,9 @@ impl Outbound {
         }
         let now = Instant::now();
         if let Some((ips, refresh)) = self.answers.borrow_mut().get(host, now) {
+            if let Some(m) = meter {
+                m.dns(true);
+            }
             if let Some(&until) = refresh
                 && self.dns_tls.is_some()
             {
@@ -582,15 +586,26 @@ impl Outbound {
             }
             return Ok(ips.clone());
         }
-        Box::pin(self.lookup_miss(host, None)).await
+        if let Some(m) = meter {
+            m.dns(false);
+        }
+        Box::pin(self.lookup_miss(host, None, meter)).await
     }
 
-    async fn lookup_miss(&self, host: &str, refresh: Option<Session>) -> Result<Ips> {
+    async fn lookup_miss(
+        &self,
+        host: &str,
+        refresh: Option<Session>,
+        meter: Option<Meter<'_>>,
+    ) -> Result<Ips> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         tokio::time::timeout_at(
             deadline,
             self.flights.lookup(host, async {
-                let (ips, ttl) = Box::pin(self.query(host, refresh, deadline)).await?;
+                let ((ips, ttl), reused) = Box::pin(self.query(host, refresh, deadline)).await?;
+                if let Some(m) = meter {
+                    m.doh(reused);
+                }
                 let mut answers = self.answers.borrow_mut();
                 if !ttl.is_zero() {
                     answers.insert(host, Instant::now(), ttl, ips.clone());
@@ -637,7 +652,7 @@ impl Outbound {
             ensure!(secure, "insecure rules endpoint");
             let ips = match address {
                 Ok(ip) => Ips::checked(&[ip])?,
-                Err(_) => self.lookup(host).await?,
+                Err(_) => self.lookup(host, None).await?,
             };
             let mut sender = None;
             for &ip in ips.as_slice() {

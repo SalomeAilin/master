@@ -830,6 +830,18 @@ sudo "$STAGE/network-domain-engine" upgrade -native-dns
 
 ## 数据和日志
 
+### 代理日常统计
+
+源码已加入 [`proxy-stats`](engine/src/stats.rs)，上面记录的已部署版本 `8678d2c1` 不含这项功能。安装含统计功能的版本后，可运行 `sudo /usr/local/libexec/network-domain-engine proxy-stats`。命令只读本机代理日志，也可在末尾指定日志路径。统计和查看结果都不发起网络请求。
+
+代理从进程启动时开始累计，按国内和境外分别统计。计数发生变化后，代理在 60 秒内把汇总写入原有轮转日志，正常退出时补写尚未保存的计数。汇总只含时间、进程号和计数，不含域名或地址。核对 `pid` 和 `as_of` 可确认样本来自哪个进程、更新到什么时间。重启后首次写入前，`as_of` 为 `null`。各项的 `hits` 和 `total` 分别是分子和分母，没有样本时 `percent` 为 `null`。
+
+- `dns_cache` 统计代理查找 DNS 缓存时直接取到有效答案的比例。并发等待同一次解析的请求各计一次未命中。直接访问 IP、静态映射、后台刷新和规则下载不计入。一个请求若先后查询两条线路，两边各计一次。
+- `doh_reuse` 统计成功取得有效答案的前台加密 DNS 查询中，使用已有上游连接的比例。合并查询只算一次，重试以最终成功的连接为准。
+- `http_reuse` 统计允许共享且已收到响应头的普通 HTTP 请求中，实际复用上游连接的比例。排除带授权头的请求、协议升级、CONNECT 和 SOCKS 隧道。代理看不到 HTTPS 隧道内客户端复用了多少次连接。
+
+### 配置和日志保留
+
 代理配置为 `/usr/local/etc/network-domain-proxy.json`，统一服务配置为 `/usr/local/etc/network-split-service.json`。规则种子在 `/usr/local/etc/network-domain-rules-independent/`，缓存仍在 `/var/db/network-domain-proxy/independent-cache/`。这些本机内容及状态页不进 Git。
 
 | 日志 | 保留与回收 |

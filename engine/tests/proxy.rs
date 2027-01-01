@@ -643,7 +643,25 @@ async fn missing_interface_blocks_protected_dns_before_routing() -> Result<()> {
     fs::write(path, serde_json::to_vec(&cfg)?)?;
     let worker = Worker::start(dir, &listener, 1 << 20).await?;
     assert_doh_blocked(dir, listener.local_addr()?, "protected.test").await?;
-    worker.stop().await
+    let log = dir.join("service.log");
+    let stats = || -> Result<Value> {
+        let output = Command::new(EXE).arg("proxy-stats").arg(&log).output()?;
+        ensure!(output.status.success(), "stats command failed");
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    assert!(stats()?["as_of"].is_null());
+    let pid = worker.0.id();
+    worker.stop().await?;
+    let sample = stats()?;
+    assert_eq!(sample["pid"], pid);
+    assert_eq!(
+        sample["foreign"]["dns_cache"],
+        json!({"hits":0,"total":1,"percent":0.0})
+    );
+    assert_eq!(sample["foreign"]["doh_reuse"]["total"], 0);
+    assert_eq!(sample["foreign"]["http_reuse"]["total"], 0);
+    assert!(sample["domestic"]["dns_cache"]["percent"].is_null());
+    Ok(())
 }
 
 #[tokio::test]

@@ -302,6 +302,9 @@ async fn request(
     };
     let mut reply = timeout(Duration::from_secs(20), conn.tx.send_request(req)).await??;
     let upgraded = reply.status() == StatusCode::SWITCHING_PROTOCOLS;
+    if share && !upgraded {
+        engine.log.traffic.meter(conn.line).http(conn.reused);
+    }
     if upgraded {
         let client = client.context("unexpected protocol switch")?;
         ensure!(websocket(reply.headers()), "invalid upstream upgrade");
@@ -566,6 +569,14 @@ mod tests {
                 worker.abort();
                 let _ = worker.await;
                 assert_eq!(opened.get(), 7);
+                engine.log.traffic.flush(&engine.log);
+                let stats = crate::stats::report(&root.path().join("test.log"))?;
+                assert_eq!(
+                    stats["foreign"]["http_reuse"],
+                    serde_json::json!({"hits":5,"total":12,"percent":41.67})
+                );
+                assert_eq!(stats["foreign"]["dns_cache"]["total"], 0);
+                assert!(stats["domestic"]["http_reuse"]["percent"].is_null());
                 Ok::<_, anyhow::Error>(())
             }))
             .await?
@@ -620,6 +631,17 @@ mod tests {
                         entry.until = Instant::now();
                     }
                 }
+                client.write_all(b"GET http://remote.test/x HTTP/1.1\r\nHost: remote.test\r\nAuthorization: test\r\n\r\n").await?;
+                let (mut private, _) = origin.accept().await?;
+                assert!(headers(&mut private).await?.starts_with("GET /x HTTP/1.1"));
+                private.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
+                assert!(headers(&mut client).await?.starts_with("HTTP/1.1 204"));
+                client.write_all(request).await?;
+                assert!(headers(&mut peer).await?.starts_with("GET /x HTTP/1.1"));
+                drop(peer);
+                assert!(headers(&mut client).await?.starts_with("HTTP/1.1 502"));
+                let stats = engine.log.traffic.snapshot(Line::Foreign);
+                assert_eq!(stats["http_reuse"], serde_json::json!({"hits":1,"total":5,"percent":20.0}));
                 worker.abort();
                 let _ = worker.await;
                 Ok::<_, anyhow::Error>(())

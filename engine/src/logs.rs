@@ -28,6 +28,11 @@ pub enum Event<'a> {
     AcceptRetry {
         errno: i32,
     },
+    Traffic {
+        pid: u32,
+        domestic: &'a crate::stats::Counters,
+        foreign: &'a crate::stats::Counters,
+    },
     Incoming {
         id: u64,
         from: SocketAddr,
@@ -81,7 +86,7 @@ struct Private {
     size: u64,
 }
 
-fn slot(path: &Path, n: usize) -> PathBuf {
+pub(crate) fn slot(path: &Path, n: usize) -> PathBuf {
     if n == 0 {
         return path.to_owned();
     }
@@ -229,6 +234,7 @@ impl Timestamp {
 }
 
 pub struct Log {
+    pub traffic: crate::stats::Traffic,
     file: RefCell<Option<Private>>,
     buf: RefCell<Vec<u8>>,
     timestamp: RefCell<Timestamp>,
@@ -248,6 +254,7 @@ impl Log {
             f.rotate()?;
         }
         Ok(Self {
+            traffic: Default::default(),
             file: RefCell::new(file),
             buf: RefCell::new(Vec::with_capacity(1024)),
             timestamp: RefCell::default(),

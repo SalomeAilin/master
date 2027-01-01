@@ -22,6 +22,8 @@ fn fixture() -> Result<Rc<Outbound>> {
 async fn cached_lookup() -> Result<()> {
     use std::hint::black_box;
     let resolver = fixture()?;
+    let stats = crate::stats::Traffic::default();
+    let meter = Some(stats.meter(crate::config::Line::Foreign));
     for count in [1, 2, 4, 8, 64] {
         let ips: Vec<_> = (1..=count).map(|i| Ipv4Addr::new(1, 1, 1, i)).collect();
         resolver.answers.borrow_mut().insert(
@@ -30,10 +32,10 @@ async fn cached_lookup() -> Result<()> {
             Duration::from_secs(300),
             Ips::checked(&ips)?,
         );
-        assert_eq!(resolver.lookup("cached.test").await?.as_slice(), ips);
+        assert_eq!(resolver.lookup("cached.test", meter).await?.as_slice(), ips);
         let start = Instant::now();
         for _ in 0..200_000 {
-            black_box(resolver.lookup(black_box("cached.test")).await?);
+            black_box(resolver.lookup(black_box("cached.test"), meter).await?);
         }
         println!(
             "addresses={count} elapsed_ns={}",
@@ -132,11 +134,13 @@ async fn cold_foreign_queries_share_setup_and_run_in_parallel() -> Result<()> {
             assert_ne!(a.1, b.1);
             assert!(Rc::ptr_eq(&a.0.link, &b.0.link));
             assert_eq!(opens.get(), 1);
+            let stats = crate::stats::Traffic::default();
+            let meter = Some(stats.meter(crate::config::Line::Foreign));
             let (x, y, z) = timeout(Duration::from_secs(2), async {
                 tokio::try_join!(
-                    r.lookup("one.test"),
-                    r.lookup("other.test"),
-                    r.lookup("one.test")
+                    r.lookup("one.test", meter),
+                    r.lookup("other.test", meter),
+                    r.lookup("one.test", meter)
                 )
             })
             .await??;
@@ -145,8 +149,17 @@ async fn cold_foreign_queries_share_setup_and_run_in_parallel() -> Result<()> {
             assert_eq!(y.as_slice(), [Ipv4Addr::new(1, 1, 1, 1)]);
             assert_eq!(calls.load(SeqCst), 2);
             assert!(r.flights.is_empty());
-            assert_eq!(r.lookup("one.test").await?, x);
+            assert_eq!(r.lookup("one.test", meter).await?, x);
             assert_eq!(calls.load(SeqCst), 2);
+            let counts = stats.snapshot(crate::config::Line::Foreign);
+            assert_eq!(
+                counts["dns_cache"],
+                serde_json::json!({"hits":1, "total":4, "percent":25.0})
+            );
+            assert_eq!(
+                counts["doh_reuse"],
+                serde_json::json!({"hits":2, "total":2, "percent":100.0})
+            );
             Ok(())
         })
         .await
@@ -167,8 +180,8 @@ async fn http1_fallback_is_exclusive_and_never_uses_a_closed_stream() -> Result<
                 .await?;
             assert!(!cached && r.sessions.idle.borrow().is_empty());
             r.sessions.finish(s);
-            r.lookup("first.test").await?;
-            r.lookup("other.test").await?;
+            r.lookup("first.test", None).await?;
+            r.lookup("other.test", None).await?;
             assert_eq!(calls.load(SeqCst), 2);
             let d = &r.sessions;
             d.idle.borrow_mut().last_mut().unwrap().used = Instant::now() - REUSE;
@@ -262,7 +275,7 @@ async fn warm_h2_with_an_active_query_is_not_idle() -> Result<()> {
             let gate = Arc::new(Barrier::new(2));
             let calls = prime(&r, Some(gate.clone())).await?;
             let link = Interface::read("lo0")?;
-            let (answer, check) = tokio::join!(r.lookup("flight.test"), async {
+            let (answer, check) = tokio::join!(r.lookup("flight.test", None), async {
                 while calls.load(SeqCst) == 0 {
                     tokio::task::yield_now().await;
                 }
@@ -300,14 +313,14 @@ async fn one_timed_out_query_keeps_a_shared_connection_that_made_progress() -> R
                     while calls.load(SeqCst) == 0 {
                         tokio::task::yield_now().await;
                     }
-                    r.lookup("alive.test").await
+                    r.lookup("alive.test", None).await
                 })
             );
             assert!(slow.unwrap_err().is::<tokio::time::error::Elapsed>());
             live??;
             let new = r.sessions.take(&Interface::read("lo0")?).unwrap();
             assert!(Rc::ptr_eq(&new.link, &before.link));
-            r.lookup("next.test").await?;
+            r.lookup("next.test", None).await?;
             assert_eq!(calls.load(SeqCst), 3);
             Ok(())
         })
@@ -331,12 +344,20 @@ async fn regular_visits_refresh_once_on_the_existing_channel_before_the_next_mis
                     assert!(cache.get(name, now - sec(ago)).unwrap().1.is_none());
                 }
             }
-            assert_eq!(r.lookup(name).await?, original);
-            assert_eq!(r.lookup(name).await?, original);
+            let stats = crate::stats::Traffic::default();
+            let meter = Some(stats.meter(crate::config::Line::Foreign));
+            assert_eq!(r.lookup(name, meter).await?, original);
+            assert_eq!(r.lookup(name, meter).await?, original);
             while count.load(SeqCst) == 0 || !r.flights.is_empty() {
                 tokio::task::yield_now().await;
             }
             assert_eq!(count.load(SeqCst), 1);
+            let counts = stats.snapshot(crate::config::Line::Foreign);
+            assert_eq!(
+                counts["dns_cache"],
+                serde_json::json!({"hits":2,"total":2,"percent":100.0})
+            );
+            assert_eq!(counts["doh_reuse"]["total"], 0);
             let mut cache = r.answers.borrow_mut();
             assert_eq!(
                 cache.get(name, now + sec(9)).unwrap().0.as_slice(),
@@ -364,10 +385,10 @@ async fn refresh_only_on_hot_hits_and_never_extend_invalid_answers() -> Result<(
                         .borrow_mut()
                         .insert(h, until - ttl, ttl, Ips::One(old));
                 }
-                assert_eq!(r.lookup(name).await?.as_slice(), [old]);
+                assert_eq!(r.lookup(name, None).await?.as_slice(), [old]);
                 assert!(r.last_refresh.get().is_none());
                 for h in [name, name, "second.test", "second.test"] {
-                    assert_eq!(r.lookup(h).await?.as_slice(), [old]);
+                    assert_eq!(r.lookup(h, None).await?.as_slice(), [old]);
                 }
                 timeout(Duration::from_secs(1), async {
                     while count.load(SeqCst) == 0 || !r.flights.is_empty() {
@@ -420,7 +441,7 @@ async fn expired_entries_short_ttls_and_absent_sessions_never_start_a_refresh() 
         );
     }
     for _ in 0..3 {
-        assert_eq!(r.lookup("hot.test").await?.as_slice(), [ip]);
+        assert_eq!(r.lookup("hot.test", None).await?.as_slice(), [ip]);
     }
     assert!(r.last_refresh.get().is_none() && r.flights.is_empty());
     Ok(())
@@ -440,7 +461,7 @@ async fn failed_session_cannot_discard_its_replacement() -> Result<()> {
             assert!(r.sessions.idle.borrow().is_empty());
             let count = prime(&r, None).await?;
             r.sessions.discard(&old);
-            assert!(r.lookup("other.test").await.is_ok());
+            assert!(r.lookup("other.test", None).await.is_ok());
             assert_eq!(count.load(SeqCst), 1);
             assert!(r.sessions.take(&Interface::read("lo0")?).is_some());
             Ok(())
@@ -469,14 +490,14 @@ async fn cancelled_handshake_releases_the_gate_and_expired_hits_join_refresh() -
                 Ips::One(ip),
             );
             for _ in 0..2 {
-                assert_eq!(r.lookup(name).await?.as_slice(), [ip]);
+                assert_eq!(r.lookup(name, None).await?.as_slice(), [ip]);
             }
             timeout(Duration::from_secs(2), async {
                 while count.load(SeqCst) == 0 {
                     tokio::task::yield_now().await;
                 }
                 r.answers.borrow_mut().remove(name);
-                let (reply, _) = tokio::join!(biased;r.lookup(name),gate.wait());
+                let (reply, _) = tokio::join!(biased;r.lookup(name,None),gate.wait());
                 assert_eq!(reply?.as_slice(), [Ipv4Addr::new(8, 8, 4, 4)]);
                 assert_eq!(count.load(SeqCst), 1);
                 Ok::<_, anyhow::Error>(())
